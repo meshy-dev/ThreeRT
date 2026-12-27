@@ -335,7 +335,7 @@ fn axis(v: vec3f) -> u32 {
   `}
   let at = emitter.address+k*${columns(plan)+plan.carried.length}u;
   records[at] = vec4u(bitcast<vec3u>(pivot),vertex);
-  ${plan.translated ? "" : "records[at+1u] = vec4u(axis(cross(q.u,q.v)),axis(q.u),axis(q.v),0u);"}
+  ${plan.translated ? "" : "records[at+1u] = vec4u(axis(cross(q.u,q.v)),axis(q.u),axis(q.v),pack2x16float(0.5/max(vec2f(length(q.u),length(q.v)),vec2f(1e-5))));"}
   ${plan.line ? "records[at+2u] = bitcast<vec4u>(q.custom);" : ""}
   ${plan.carried.map((id,j)=>`records[at+${columns(plan)+j}u] = bitcast<vec4u>(col${id});`).join("\n  ")}
 }
@@ -348,6 +348,10 @@ fn axis(v: vec3f) -> u32 {
 export const particleUV = /* wgsl */ `
 fn billboardUV(triangle: u32, b: vec2f) -> vec2f {
   return select(vec2f(b.x+b.y,b.y),vec2f(b.x,b.x+b.y),(triangle & 1u) != 0u);
+}
+// How much of its texture a quad has in a unit of length.
+fn particleDensity(row: MaterialRow, triangle: u32) -> vec2f {
+  return unpack2x16float(triangles[u32(row.geometry.x) + (triangle/2u)*u32(-row.inputs.x) + 1u].w);
 }
 `;
 
@@ -383,6 +387,10 @@ export const readParticle = /* wgsl */ `
     input.object = address+2u;
     input.custom = vec4f(1);
     setChannels(row,primitive,b);
+    let slide = d / min(dot(d,input.n),-0.02);
+    let axis = mat2x3f(input.t,input.b);
+    let density = unpack2x16float(axes.w);
+    uvPixel = mat2x2f((rayPixel[0] - slide*dot(input.n,rayPixel[0]))*axis*density, (rayPixel[1] - slide*dot(input.n,rayPixel[1]))*axis*density);
     return ShadedHit(input,row,st);
   }
 `;

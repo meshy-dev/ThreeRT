@@ -196,7 +196,7 @@ export class HitBuilder extends Builder {
       this.missing(`a node that renders or computes before the draw (${node.type})`);
     const target = node.isAssignNode ? assignmentScope(node.targetNode, this) : undefined;
     this.colorCheck?.visit(node, target);
-    if (this.hybrid?.surfaceFootprint && target) this.assigned.add(target);
+    if (target) this.assigned.add(target);
     if (this.directInputs) {
       // A TSL assignment target is resolved before overrideNodes replaces
       // the corresponding read with an immutable function parameter.
@@ -453,10 +453,7 @@ export class HitBuilder extends Builder {
           if (!attr) return;
           const width = attr.a.size;
           const type = ["float", "vec2", "vec3", "vec4"][width - 1]!;
-          if (attr.a.instanced) {
-            const zero = T.expression(this.generateConst(type), type);
-            return [zero, zero];
-          }
+          if (attr.a.instanced) return this.same(attr.a);
           const p = this.column("position");
           if (!p || p.a.size !== 3 || p.a.instanced) return;
           const at = (axis: number) =>
@@ -468,6 +465,8 @@ export class HitBuilder extends Builder {
           return [at(0), at(1)];
         };
       }
+      if (this.hybrid && this.kind === "hit" && !this.directInputs && (this.carries || overrides.footprint))
+        overrides.pixel = name => this.pixel(name);
       if (this.hybrid && !this.carries && this.kind === "hit") overrides.vertexNormal = () => vertexNormal(this);
       overrides.vertexStage = this.binds;
       if (this.hybrid && this.carries && this.kind === "hit")
@@ -523,6 +522,21 @@ export class HitBuilder extends Builder {
       if (this.readsStorage && used.storage !== "surface") used.storage = scope;
     }
     return flow;
+  }
+  /** What a pixel covers of an attribute that has one value on all of a surface. */
+  private same({ size }: HybridAttribute): [Node, Node] {
+    const type = ["float", "vec2", "vec3", "vec4"][size - 1]!;
+    const zero = T.expression(this.generateConst(type), type);
+    return [zero, zero];
+  }
+  /** What a pixel covers of an attribute, where the hits know that. */
+  private pixel(name: string): [Node, Node] | undefined {
+    const sides = (of: string): [Node, Node] => [T.expression(`${of}[0]`, "vec2"), T.expression(`${of}[1]`, "vec2")];
+    const a = name === "uv" && !this.vertices ? undefined : this.hybrid?.attribute?.(name);
+    if (a && (a.instanced || this.vertices)) return this.same(a);
+    if (name === "uv") return sides("uvPixel");
+    const column = !this.carries && a?.size === 2 && /^uv[1-3]$/.test(name) && this.column(name);
+    if (column) return sides(`attributePixel(hit,${column.index}u)`);
   }
   /** Whether the hit is on a mesh with a matrix of each instance, or with a pose. */
   has(trait: "instances" | "pose") {

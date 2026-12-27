@@ -30,11 +30,13 @@ const math = new Set([
   "dot",
   "distance",
   "negate",
+  "reciprocal",
 ]);
 const operators = new Set(["+", "-", "*", "/", "%"]);
 
 export function surfaceDifferential(
   node: Node,
+  builder: Three.NodeBuilder & { carries?: boolean },
   attribute?: (name: string) => [Node, Node] | undefined,
   locals?: Set<Node>
 ) {
@@ -47,6 +49,8 @@ export function surfaceDifferential(
     if (known) return known;
     if (--budget < 0) return;
     const local = v === T.positionLocal || v === T.positionGeometry;
+    // (That of a particle is where it is on its quad.)
+    if (local && builder.carries) return;
     let pair: [Node, Node];
     if (local || v === T.positionWorld || v === T.positionView) {
       const at = (axis: number) => {
@@ -70,7 +74,12 @@ export function surfaceDifferential(
       const inner = shifted(v.node);
       if (!inner) return;
       pair = inner;
-    } else if (v.isConstNode || (v.isUniformNode && !v.isTextureNode) || v === T.time || v === T.cameraPosition) {
+    } else if (v.isShaderCallNodeInternal && !v.shaderNode.layout) {
+      // What a function does before it returns only shows in its variables, and an assigned one is rejected as above.
+      const inner = shifted(v.getOutputNode(builder).outputNode);
+      if (!inner) return;
+      pair = inner;
+    } else if (v.isConstNode || (v.isUniformNode && !v.isTextureNode) || v === T.time || v === T.cameraPosition || v === T.instanceIndex) {
       pair = [v, v];
     } else if (v instanceof Three.SplitNode || v instanceof Three.ConvertNode) {
       const a = shifted(v.node);

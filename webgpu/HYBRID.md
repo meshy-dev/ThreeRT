@@ -206,7 +206,7 @@ Secondary mesh surfaces can read up to four read-only WebGPU storage buffers per
 
 The values of an object's own space are those of Three.js. `positionGeometry`, `normalLocal` and `attribute("position")` are what the geometry has, also on a mesh with a skin, morph targets, a displacement map or a `positionNode`, where they are attributes of the program. `positionLocal` and a varying of `normalLocal` are what the vertex stage leaves. On an `InstancedMesh` they have the matrix of the instance, and `modelWorldMatrix`, its inverse and `modelScale` are those of the object. A normal stays as the mesh has it on the back of a triangle.
 
-`texture()` reads the [level that a pixel covers](#textures-at-ray-hits) at a hit, for coordinates that are an expression of `uv()`, positions and other inputs. It reads level 0 where that is unknown: with coordinates from `uv(1)` to `uv(3)`, with a variable that the program changes afterwards, and on particles. An offset in texels, a level, a bias and gradients work as in the camera view.
+`texture()` reads the [level that a pixel covers](#textures-at-ray-hits) at a hit, for coordinates that are an expression of `uv()` to `uv(3)`, positions and other inputs, also through a function like `spritesheetUV()`. On particles these are `uv()` and the values of each particle. It reads level 0 where that is unknown, for example with a variable that the program changes afterwards, and in a mesh with a cutout or transparency that has no `opacityNode`. An offset in texels, a level, a bias and gradients work as in the camera view.
 
 Pure expressions over positions, UVs and vertex attributes can estimate derivatives on the local surface plane. Diagnostics record the approximation. An independently computed RGB value can use this estimate on a cutout when the opacity program uses no such approximation. A ray has no matching group of neighboring raster fragments to evaluate arbitrary derivatives. The normal prepass suppresses ordinary application render callbacks. Update transforms and parameters before rendering to make them available during the same frame's ray tracing work.
 
@@ -356,7 +356,9 @@ A ray has no neighbors that tell how much of a texture its pixel covers, so the 
 
 How much of `uv` a unit of length of a triangle has stands next to its tangent, in bits that the record had to spare. It takes no memory of its own, and each triangle has its own number, so one mesh can mix large and small texels. It is there for skinned and morphed meshes too.
 
-These read level 0: maps on `uv1` to `uv3`, particles, the packed layers of textures beyond the bindings, and the test of a cutout on a shadow or occlusion ray.
+The tables for `uv1` to `uv3` have two unused numbers for each vertex. They say where the vertex is, in 21 bits for each axis of the geometry, and the hit works out from the three corners how much of the texture a unit of length has. The places are those without a pose: a skinned or morphed triangle can turn as it likes, but if it also grows, the level is that of its size at rest. A particle has the size of its quad in a word that its record had to spare.
+
+These read level 0: maps on `uv1` to `uv3` of a mesh whose positions are only on the GPU, the packed layers of textures beyond the bindings, and the test of a cutout on a shadow or occlusion ray.
 
 ### Material prewarming
 

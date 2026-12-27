@@ -88,15 +88,13 @@ export class StorageRead extends THREE.Node {
   }
 }
 
-/** What a pixel covers of the texture coordinates. (That of the other sets is unknown.) */
-const uvPixel = (name: string): [Node, Node] | undefined =>
-  name === "uv" ? [T.expression("uvPixel[0]", "vec2"), T.expression("uvPixel[1]", "vec2")] : undefined;
-
 export class Overrides extends Map<Node, Override> {
   depth?: Override;
   /** Called where the footprint of a hit is used: for a `derivative`, or for the level of a texture read. */
   footprint?: (derivative: boolean) => void;
   delta?: (name: string) => [Node, Node] | undefined;
+  /** What a pixel covers of an attribute, for the levels of textures. */
+  pixel?: (name: string) => [Node, Node] | undefined;
   /** What a varying takes to the fragments is a value like any other here. */
   vertexStage = false;
   /** `normalLocal` as a varying has it. */
@@ -138,20 +136,20 @@ export class Overrides extends Map<Node, Override> {
   /** What stands for a node that a rasterizer has from the pixels around, or from the vertices. */
   private derived(node: Node): Node | undefined {
     if (this.footprint && node.isMathNode && /^(fwidth|dFdx|dFdy)$/.test(node.method)) {
-      const value = surfaceDifferential(node, this.delta, this.differentialLocals);
+      const value = surfaceDifferential(node, this.builder, this.delta, this.differentialLocals);
       if (value) this.footprint(true);
       return value;
     }
     // The level of a texture is that of the footprint of the pixel. A bias makes the gradients of this footprint longer.
     const chosen = node.levelNode || node.gradNode || node.compareNode || node.gatherNode || node.sampler === false;
-    if (this.footprint && this.uvLocals && node.isTextureNode && !chosen && isFlat(node.value)) {
+    if (this.pixel && this.uvLocals && node.isTextureNode && !chosen && isFlat(node.value)) {
       const own = node.uvNode ?? node.getDefaultUV(),
         uv = node.updateMatrix ? node.getTransformedUV(own) : own;
-      const pixel = node.biasNode ? this.delta : uvPixel;
-      const [dx, dy] = [T.dFdx(uv), T.dFdy(uv)].map(d => surfaceDifferential(d, pixel, this.uvLocals));
+      const pixel = (node.biasNode && this.delta) || this.pixel;
+      const [dx, dy] = [T.dFdx(uv), T.dFdy(uv)].map(d => surfaceDifferential(d, this.builder, pixel, this.uvLocals));
       if (!dx || !dy) return;
       if (!node.biasNode) return node.grad(dx, dy);
-      this.footprint(false);
+      this.footprint?.(false);
       const scale = T.exp2(node.biasNode);
       const value = node.grad(dx.mul(scale), dy.mul(scale));
       value.biasNode = null;

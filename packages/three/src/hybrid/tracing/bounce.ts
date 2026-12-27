@@ -1044,9 +1044,12 @@ export class BounceMaterials {
     this.shaderKey = Number(this.visibilityOnly) + "|" + this.reflectionKey + "|" + variant + "|" + coverageKey;
     this.dispatch = new SurfaceDispatch(layout, this.functions, this.coverageSlots);
     const { functions, physicalFlags } = this;
-    const tables = tablesWGSL(textures.bindings, !!textures.packed, textures.cubes, textures.volumeLevels, !!corners.bytes, groups, !!attributes.bytes, this.channels, this.fades);
+    // Programs ask by themselves what a pixel covers of uv1 to uv3. (Some may belong to meshes out of view.)
+    const sides = this.channels || Array.from(functions.programs).some(fn =>
+      [fn.code, fn.helpers, fn.afterLighting].some(text => text?.includes("attributePixel(")));
+    const tables = tablesWGSL(textures.bindings, !!textures.packed, textures.cubes, textures.volumeLevels, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
     const inputs = (programs: { helpers: string }[]) => storageWGSL(this.storage.length) + inputsWGSL(
-      programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades);
+      programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides);
     const masked = Array.from(functions.programs).filter(fn => this.coverageSlots.has(fn.slot));
     const custom = this.coverageSlots.size > 0;
     // Tinted shadows consume RGB too. The visibility-only entry has no
@@ -1054,7 +1057,7 @@ export class BounceMaterials {
     const alphaOnly = !this.tintedShadows && !this.visibilityOnly;
     const test = this.candidates ? (custom ? shadeWGSL("candidateSurface",functions.cases(false,this.coverageSlots,alphaOnly)) : "") +
       coverageWGSL({corners:!!corners.bytes, layers:this.layers || this.tintedShadows, custom, particles:this.particles,
-        solidCoverage:this.solidCoverage, spatial:this.spatialCoverage, customBlending:this.customBlending, fades:this.fades}) : "";
+        solidCoverage:this.solidCoverage, spatial:this.spatialCoverage, customBlending:this.customBlending, fades:this.fades, channels:this.channels}) : "";
     this.coverage = test && tables + (custom || this.particles ? inputs(masked) : "") + test;
     if (this.visibilityOnly) return;
     const path: PathLayout = {
@@ -1089,7 +1092,7 @@ export class BounceMaterials {
     return this.hits ? {
       materials: this.rows.buffer,
       properties: this.materials.buffer,
-      ...(!this.visibilityOnly || this.coverageSlots.size) && { triangles: this.normals.buffer },
+      ...(!this.visibilityOnly || this.coverageSlots.size || this.particles) && { triangles: this.normals.buffer },
       ...groups && { groupMaterials: this.groups.buffer },
       ...!!this.corners.bytes && { corners: this.corners.buffer },
       ...!!this.attributes.bytes && { interpolants: this.attributes.buffer },

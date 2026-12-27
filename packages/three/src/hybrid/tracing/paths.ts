@@ -1,7 +1,7 @@
 // What a ray finds: the tables of the materials at its hits, their shading, and the paths that go on from there. The
 // types, tangent normals and BSDF math come from the native GPU library.
 import { traceQuery, softParticleGap } from "../materials/alpha.ts";
-import { attributesWGSL, channelsWGSL } from "../scene/attributes.ts";
+import { attributesWGSL, channelsWGSL, columnPixelWGSL } from "../scene/attributes.ts";
 import { decalsWGSL } from "../scene/decals.ts";
 import { gradientWGSL } from "../lights/environment.ts";
 import { fieldsWGSL } from "../scene/fields.ts";
@@ -108,9 +108,9 @@ fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f)
   var axes = pixel;
   if (transform) {
     let t = transforms[u32(slot)-1u];
-    ${channels ? `// (What a pixel covers of the other channels is unknown.)
-    let channel = (u32(t.x.w) >> 4u)&3u;
-    if (channel != 0u) { xy = uvChannel(uv, channel) + offset; axes = mat2x2f(); }
+    ${channels ? `let channel = (u32(t.x.w) >> 4u)&3u;
+    xy = uvChannel(uv, channel) + offset;
+    axes = channelPixel(channel, pixel);
     ` : ""}let m = mat2x2f(t.x.x, t.y.x, t.x.y, t.y.y);
     xy = m * xy + vec2f(t.x.z, t.y.z);
     axes = m * axes;
@@ -119,17 +119,19 @@ fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f)
   axes = axes * exp2(params.textureBias);
   ${read((image, filter) => `textureSampleGrad(${image}, ${filter}, xy, axes[0], axes[1])`, packed ? "packedMap(slot, xy)" : "vec4f(1)")}
 }
+${channels ? `fn mapPixel(slot: f32) -> mat2x2f { return channelPixel((u32(transforms[u32(slot)-1u].x.w) >> 4u)&3u, uvPixel); }` : ""}
 `;
 }
 
 /** The tables of the materials, for whatever a ray hits. */
-export const tablesWGSL = (textures: number | "table", packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean, fades: boolean) => /* wgsl */ `
+export const tablesWGSL = (textures: number | "table", packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean, sides: boolean, fades: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups, fades)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}
 @group(0) var<storage, read> properties: array<Material>;
 ${packed || cubes ? "@group(0) var linearSampler: sampler;" : ""}
 ${extra ? attributesWGSL : ""}
+${sides ? columnPixelWGSL(extra) : ""}
 ${channels ? channelsWGSL : "fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {}"}
 ${mapsWGSL(textures, packed, channels)}
 ${cubeWGSL(cubes)}

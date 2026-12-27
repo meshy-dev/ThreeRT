@@ -78,9 +78,10 @@ fn spatiallyCovered(row: MaterialRow, triangle: u32, b: vec2f, p: vec3f, d: vec3
 type CoverageLayout = {
   corners: boolean; layers: boolean; custom: boolean; particles: boolean;
   solidCoverage: boolean; spatial: boolean; customBlending: boolean; fades: boolean;
+  channels: boolean;
 };
 
-export function coverageWGSL({corners,layers,custom,particles,solidCoverage,spatial,customBlending,fades}: CoverageLayout) {
+export function coverageWGSL({corners,layers,custom,particles,solidCoverage,spatial,customBlending,fades,channels}: CoverageLayout) {
   return /* wgsl */ `
 ${spatial ? spatialCoverageWGSL(corners) : ""}
 // Specialize all candidate, shadow and continuation tests together. A
@@ -95,8 +96,14 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel:
   var opacity = m.x;
   var coords = vec2f(0);
   var tint = vec3f(1);
-  var covers = mat2x2f();
-  ${particles ? "if (row.inputs.x < 0.0 && row.inputs.z == 0.0) { coords = billboardUV(triangle,b); }" + (corners ? " else {" : "") : ""}
+  var covers = mat2x2f();${channels ? `
+  // The size as below, instead of the sides at the surface that was read last.
+  uvSize = length(pixel[1]) * max(length(inverse[0]),max(length(inverse[1]),length(inverse[2])));` : ""}
+  ${particles ? `if (row.inputs.x < 0.0 && row.inputs.z == 0.0) {
+    coords = billboardUV(triangle,b);
+    let size = length(pixel[1]) * particleDensity(row,triangle);
+    covers = mat2x2f(size.x,0,0,size.y);
+  }` + (corners ? " else {" : "") : ""}
   ${corners ? `
   let colored = row.optics.y < 0.0;
   let textured = row.optics.x >= 0.0;
@@ -120,7 +127,8 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel:
   ${particles && corners ? "}" : ""}
   // r187 MaterialNode.OPACITY converts alphaMap to float (red channel).
   let color = mapGrad(row.maps.x, coords, true, covers, vec2f(0));
-  opacity *= color.a * mapGrad(m.z, coords, true, covers, vec2f(0)).r;
+  opacity *= color.a * mapGrad(m.z, coords, true, covers, vec2f(0)).r;${channels ? `
+  uvSize = -1.0;` : ""}
   return vec4f(color.rgb * tint, saturate(opacity));
 }
 fn coverageOf(row: MaterialRow) -> vec4f {

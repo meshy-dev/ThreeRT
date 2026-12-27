@@ -5,7 +5,7 @@ import * as TSL from "three/tsl";
 import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
 import { compileNodeMaterial } from "../src/tsl.ts";
 
-const { attribute, float, Fn, ivec2, ivec3, modelScale, normalLocal, positionGeometry, positionLocal, texture, texture3D, uv,
+const { attribute, float, Fn, instanceIndex, ivec2, ivec3, modelScale, normalLocal, positionGeometry, positionLocal, spritesheetUV, texture, texture3D, uv,
   varying, vec2, vec3 } = TSL as any;
 const geometry = new T.BoxGeometry();
 const posed = geometry.clone();
@@ -77,11 +77,12 @@ test("the matrix of the object is a value of each instanced mesh", () => {
 
 const image = new T.DataTexture(new Uint8Array(16 * 16 * 4), 16, 16);
 image.minFilter = image.magFilter = T.LinearFilter;
-const compile = (slots: Record<string, unknown>) => {
+const compile = (slots: Record<string, unknown>, particles?: { center: boolean; rect: boolean }) => {
   const surface = compileNodeMaterial(Object.assign(new T.MeshBasicNodeMaterial(), slots), {
+    particles,
     hybrid: {
       extraParameters: true, extraResources: true, surfaceFootprint: true,
-      attribute: name => ({ name, size: name === "position" ? 3 : 2, instanced: false }),
+      attribute: name => ({ name, size: name === "position" ? 3 : 2, instanced: name === "shift" }),
     },
   });
   assert.deepEqual(surface.dropped, []);
@@ -121,6 +122,15 @@ test("gradients say which level a read has, and a bias comes on top of the surfa
     assert.deepEqual(approximations, ["surface derivatives use a projected surface footprint"]);
   }
   // Coordinates that change on the way have no such estimate, and the color stays.
+  // The other coordinates have it as well, and what a function makes of them, or a value of each instance.
+  const sheet = (p: unknown) => texture(image, spritesheetUV(vec2(2, 2), p, float(instanceIndex))).rgb;
+  assert.match(compile({ colorNode: texture(image, uv(2)).rgb }).code, /msample_grad\([^;]*attributePixel\(hit,0u\)\[0\][^;]*attributePixel\(hit,0u\)\[1\]/);
+  assert.match(compile({ colorNode: texture(image, uv().add(attribute("shift", "vec2"))).rgb }).code, /msample_grad\([^;]*uvPixel\[0\]/);
+  assert.match(compile({ colorNode: sheet(uv(1)) }).code, /msample_grad\([^;]*attributePixel\(/);
+  // So do particles, but not for a place on their quad.
+  const quad = { center: true, rect: true };
+  assert.match(compile({ colorNode: sheet(uv()) }, quad).code, /msample_grad\([^;]*uvPixel\[0\]/);
+  assert.doesNotMatch(compile({ colorNode: texture(image, positionLocal.xy).rgb }, quad).code, /msample_grad/);
   const changed = compile({ colorNode: local(true) });
   assert.match(changed.code, /msample_level\([^;]*f32\(1\.0\)\)/);
   assert.deepEqual(changed.approximations, ["the bias of a texture read is taken as its level"]);
