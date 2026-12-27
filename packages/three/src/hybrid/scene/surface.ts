@@ -1,7 +1,8 @@
 import { TriangleTable, type TriangleBlock } from "./triangles.ts";
 import * as THREE from "three/webgpu";
 import type { Resources } from "../graph/graph.ts";
-import { FieldTextures, isField } from "./fields.ts";
+import { FieldTextures } from "./fields.ts";
+import { ownType } from "../../tsl-textures.ts";
 import { ObjectCorners } from "./instance-vertices.ts";
 import { HitTextureArray } from "./textures.ts";
 import { floats, indices, type HitRecords } from "./records.ts";
@@ -260,21 +261,23 @@ export class HitTextures {
   private readonly limit: number;
   private reserved = 0;
   private get samplerLimit() { return this.device.limits.maxSamplersPerShaderStage ?? 16; }
-  private budget(cubes = this.cubes, volumes = this.volumes, reserved = this.reserved) {
+  private get filtersFloats() { return !!this.device.features?.has("float32-filterable"); }
+  private budget(cubes = this.cubes, own = this.own.length, reserved = this.reserved) {
     // Direct textures and fields each use a sampler. Cubes share a single
     // sampler with the overflow bank, independent of their texture count.
-    const textures = this.device.limits.maxSampledTexturesPerShaderStage - 4 - reserved - cubes - volumes;
+    const textures = this.device.limits.maxSampledTexturesPerShaderStage - 4 - reserved - cubes - own;
     if (this.tabled) return textures < 0 ? 0 : this.limit;
-    return Math.max(0, Math.min(this.limit, textures, this.samplerLimit - volumes));
+    return Math.max(0, Math.min(this.limit, textures, this.samplerLimit - own));
   }
-  get volumes() { return this.fields.count; }
-  get volumeLevels(): readonly number[] { return this.fields.levels; }
+  /** Textures with a binding of their own, and the volumes among them. */
+  get own() { return this.fields.fields; }
+  get volumes() { return this.own.filter(({ type }) => type.startsWith("texture_3d")).length; }
   discardFields() { this.fields.begin(); }
   // Reserve any extra sampled views only after accounting for the texture
   // bank. Never evict an existing secondary map to enable a camera guide.
   reserveOrigin() { return this.reserveGuides(1); }
   reserveGuides(extra: number) {
-    const n = this.budget(this.cubes, this.volumes, extra);
+    const n = this.budget(this.cubes, this.own.length, extra);
     if (n < 1 || this.count > n + this.spare) return false;
     this.reserved = extra;
     return true;
@@ -305,7 +308,7 @@ export class HitTextures {
       mipmapFilter: bits & 4 ? "linear" : "nearest",
     });
   }
-  private get directLimit() { return this.samplerLimit - this.volumes - Number(this.cubes > 0); }
+  private get directLimit() { return this.samplerLimit - this.own.length - Number(this.cubes > 0); }
   /** How many layers the array for the rest can have. A table has no rest. */
   private get spare() { return this.tabled ? 0 : Math.max(0, this.bank.limit - 1); }
   get direct() {
@@ -334,11 +337,19 @@ export class HitTextures {
     this.probes.length = this.count = this.skipped = 0;
     this.fields.begin();
   }
-  private filterable(gpu: GPUTexture | undefined, layers: number | "3d"): gpu is GPUTexture {
-    return !!gpu && gpu.sampleCount === 1 && (layers === "3d" ? gpu.dimension === "3d" :
-      gpu.dimension === "2d" && gpu.depthOrArrayLayers === layers) &&
+  /** Whether a texture can have a binding of this type. (One that nothing has drawn into yet is not there.) */
+  private fits(gpu: GPUTexture | undefined, type: string): gpu is GPUTexture {
+    const { sampleCount, dimension, depthOrArrayLayers: layers, usage, format } = gpu ?? {} as Partial<GPUTexture>;
+    return sampleCount === 1 && !!(usage! & GPUTextureUsage.TEXTURE_BINDING) &&
+      dimension === (type.startsWith("texture_3d") ? "3d" : "2d") && (/array|3d/.test(type) || layers === (type.includes("cube") ? 6 : 1)) &&
+      // (Samplers of volumes filter.)
+      (type !== "texture_3d<f32>" || !format!.includes("32float") || this.filtersFloats) &&
+      (type.includes("depth") ? /^depth/ : type.includes("u32") ? /uint$/ : type.includes("i32") ? /sint$/ : /float$|norm(-srgb)?$|^rgb9/).test(format!);
+  }
+  private filterable(gpu: GPUTexture | undefined, layers: number): gpu is GPUTexture {
+    return !!gpu && gpu.sampleCount === 1 && gpu.dimension === "2d" && gpu.depthOrArrayLayers === layers &&
       !!(gpu.usage & GPUTextureUsage.TEXTURE_BINDING) && !unfilterable.test(gpu.format) &&
-      (!gpu.format.includes("32float") || this.device.features.has("float32-filterable"));
+      (!gpu.format.includes("32float") || this.filtersFloats);
   }
   add(t?: THREE.Texture | null) {
     return t ? this.seen.get(t) ?? this.place(t) : 0;
@@ -353,33 +364,34 @@ export class HitTextures {
     // A previously rendered atlas is a regular queue-ordered input. Borrow
     // its resolved view, never initialize a target or sample our own output.
     if ((t as THREE.FramebufferTexture).isFramebufferTexture) return this.skip(t);
+    const current = this.renderer.getRenderTarget?.(), depth = (t as THREE.DepthTexture).isDepthTexture;
+    if (depth && current && (current.depthTexture === t || t.renderTarget === current)) return this.skip(t);
     if (t.isRenderTargetTexture) {
       // CubeRenderTarget in r187 replaces its default texture without
       // populating texture.renderTarget. Check the actual output attachments
       // for feedback even when the reverse link is missing.
-      const current = this.renderer.getRenderTarget?.();
       if (current?.textures.includes(t) || (current && t.renderTarget === current)) return this.skip(t);
       if (!(t as THREE.CubeTexture).isCubeTexture && !t.renderTarget?.textures.includes(t)) return this.skip(t);
     }
-    if (isField(t)) {
-      const remaining = this.budget(this.cubes, this.volumes + 1);
-      const image = t.image as {width?:number;height?:number;depth?:number} | null;
-      if (this.volumes >= 8 || this.volumes + 3 > this.device.limits.maxSamplersPerShaderStage ||
-          remaining < 1 || this.count > remaining + this.spare || t.isRenderTargetTexture ||
-          !image?.width || !image.height || !image.depth) return this.skip(t);
-      this.renderer.initTexture(t);
+    const type = ownType(t, this.filtersFloats);
+    if (type) {
+      const remaining = this.budget(this.cubes, this.own.length + 1);
+      const image = t.image as { width?: number; height?: number; depth?: number } | null;
+      const drawn = t.isRenderTargetTexture || depth;
+      if (this.own.length >= 8 || this.own.length + 3 > this.samplerLimit || remaining < 1 || this.count > remaining + this.spare ||
+          !drawn && !(image?.width && image.height && (image.depth || type.startsWith("texture_2d<")))) return this.skip(t);
+      if (!drawn) this.renderer.initTexture(t);
       const gpu = this.view(t);
-      if (!this.filterable(gpu,"3d")) return this.skip(t);
-      const slot = this.fields.add(this.device,t,gpu);
-      this.seen.set(t,slot);
+      if (!this.fits(gpu, type)) return this.skip(t);
+      const slot = this.fields.add(this.device, t, gpu, type);
+      this.seen.set(t, slot);
       return slot;
     }
     // Negative slots are native cube views. A CubeCamera updates the same
     // resource in the GPU queue. Never upload it again or read it back.
     if ((t as THREE.CubeTexture).isCubeTexture) {
       const remaining = this.budget(this.cubes + 1);
-      if (this.cubes >= 8 || remaining < 1 || this.count > remaining + this.spare ||
-          (t as THREE.DepthTexture).isDepthTexture) return this.skip(t);
+      if (this.cubes >= 8 || remaining < 1 || this.count > remaining + this.spare) return this.skip(t);
       if (!t.isRenderTargetTexture) {
         if (!Array.isArray(t.image) || t.image.length !== 6 || t.image.some(face => !face)) return this.skip(t);
         this.renderer.initTexture(t);
@@ -392,8 +404,7 @@ export class HitTextures {
     }
     const image = t.image as { width?: number; height?: number } | null;
     if (!this.max || this.count >= this.max + this.spare || (!Number.isInteger(t.channel) || t.channel < 0 || t.channel > 3) ||
-        (t as THREE.VideoTexture).isVideoTexture ||
-        (t as THREE.DepthTexture).isDepthTexture || !image?.width || !image?.height) return this.skip(t);
+        (t as THREE.VideoTexture).isVideoTexture || !image?.width || !image?.height) return this.skip(t);
     if (!t.isRenderTargetTexture) this.renderer.initTexture(t);
     const gpu = this.view(t);
     if (!this.filterable(gpu, 1)) return this.skip(t);

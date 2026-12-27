@@ -1024,7 +1024,7 @@ export class BounceMaterials {
     const { textures, corners, attributes } = this;
     // Texture allocation also runs when probing a node that can still fail.
     // An inferred pipeline layout only binds 3D views for reachable programs.
-    if (textures.volumes && !this.functions.usesFields(this.visibilityOnly ? this.coverageSlots : undefined)) {
+    if (textures.own.length && !this.functions.usesFields(this.visibilityOnly ? this.coverageSlots : undefined)) {
       textures.discardFields();
     }
     const mediumLayout = Math.min(2,this.media.count);
@@ -1034,7 +1034,7 @@ export class BounceMaterials {
       // With the radiance cache most rays need no shading, and the others would hold them up. Without it every hit is
       // shaded, which only pays off apart if the materials have programs.
       this.materialBinning = chooseBinning(this.sharesRadiance || this.functions.size > 0);
-    let layout = `${this.lightWriter.finiteLightSpecular},${this.materialBinning},${diffuseBounces},${reflected},${this.sharesRadiance},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.volumeLevels.join("/")},${!!corners.bytes},${groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
+    let layout = `${this.lightWriter.finiteLightSpecular},${this.materialBinning},${diffuseBounces},${reflected},${this.sharesRadiance},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.own.map(({ type, levels }) => type === "texture_3d<f32>" ? levels : type + levels).join("/")},${!!corners.bytes},${groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
     if (this.volumeSlots.size === 1) {
       for (const s of this.volumeSlots) layout += "," + s;
     } else if (this.volumeSlots.size > 1) {
@@ -1063,9 +1063,9 @@ export class BounceMaterials {
     this.dispatch = new SurfaceDispatch(layout, this.functions, this.coverageSlots);
     const { functions, physicalFlags } = this;
     // Programs ask by themselves what a pixel covers of uv1 to uv3. (Some may belong to meshes out of view.)
-    const sides = this.channels || Array.from(functions.programs).some(fn =>
-      [fn.code, fn.helpers, fn.afterLighting].some(text => text?.includes("attributePixel(")));
-    const tables = tablesWGSL(textures.bindings, !!textures.packed, textures.cubes, textures.volumeLevels, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
+    const code = Array.from(functions.programs).flatMap(fn => [fn.code, fn.helpers, fn.afterLighting, fn.directLighting]).join("\n");
+    const sides = this.channels || code.includes("attributePixel(");
+    const tables = tablesWGSL(code, textures.bindings, !!textures.packed, textures.cubes, textures.own, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
     const inputs = (programs: { helpers: string }[]) => storageWGSL(this.storage.length) + inputsWGSL(
       programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides);
     const masked = Array.from(functions.programs).filter(fn => this.coverageSlots.has(fn.slot));

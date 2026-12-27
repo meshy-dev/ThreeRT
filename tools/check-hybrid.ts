@@ -1198,6 +1198,14 @@ if (!log.includes("hardware ray queries: true")) {
   for (const name of ["writable","nested","members","frames","matrices","columns","loop","eight","instances","swapped","particles"]) {
     equivalent("stored-"+name,"stored-"+name+"-plain");
   }
+  await runFixture("hit-textures", /hit texture checks passed/);
+  for (const name of ["layers", "layers-loaded", "layers-gathered", "layers-far", "layers-level", "layers-shifted", "layers-drawn", "integers",
+    "integers-volume", "depths", "depths-compared", "depths-gathered", "depths-cube", "gathered", "written", "stored", "drawn", "floats", "functions",
+    "holes", "swapped"]) {
+    equivalent("hit-" + name, "hit-" + name + "-plain");
+  }
+  // (On some GPUs single pixels of particles lose a channel, at random. A wrong layer would change most of the 290,000 values.)
+  equivalent("hit-particles", "hit-particles-plain", 4, 2, 30_000);
   await runFixture("texture-levels", /texture level checks passed/);
   // On the left the camera sees a panel, on the right a mirror shows one like it. A quarter of a level is the least step.
   for (const name of ["far", "far-perspective", "far-nearest", "far-nearest-perspective", "seam", "seam-perspective", "seam-mirrored",

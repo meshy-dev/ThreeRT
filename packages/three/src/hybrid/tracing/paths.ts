@@ -4,7 +4,7 @@ import { mirrorMask, traceQuery, softParticleGap } from "../materials/alpha.ts";
 import { attributesWGSL, channelsWGSL, columnPixelWGSL } from "../scene/attributes.ts";
 import { decalsWGSL } from "../scene/decals.ts";
 import { gradientWGSL } from "../lights/environment.ts";
-import { fieldsWGSL } from "../scene/fields.ts";
+import { fieldsWGSL, loadedMap, type Field } from "../scene/fields.ts";
 import { textureTable } from "../scene/surface.ts";
 import { diskWGSL } from "../lights/highlights.ts";
 import { hitRowsWGSL } from "../materials/hit-rows.ts";
@@ -32,14 +32,18 @@ fn cubeAt(slot: f32, direction: vec3f, level: f32) -> vec4f {
 `;
 }
 
-function mapsWGSL(count: number | "table", packed: boolean, channels: boolean) {
+// `bare`: floats without a filter, which have a binding of their own and negative numbers. `gathers`: the channels of
+// which a program takes four texels at once.
+function mapsWGSL(count: number | "table", packed: boolean, channels: boolean, bare: boolean, gathers: readonly string[]) {
+  const size = bare ? "rtDimensions_2d_f32(slot,i32(level))" : "vec2u(1)", texel = bare ? "rtLoad_2d_f32(slot,pos,i32(level))" : "vec4f(0)";
   if (!count && !packed) return `
 fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f { return vec4f(1.0); }
 fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f) -> vec4f { return vec4f(1.0); }
-fn mapSize(slot: f32, level: u32) -> vec2u { return vec2u(1); }
+fn mapSize(slot: f32, level: u32) -> vec2u { return ${size}; }
 fn modelTexture(model: vec4f, uv: vec2f, meshUV: bool) -> vec4f { return vec4f(1); }
-fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f { return vec4f(0); }
-`;
+fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f { return ${texel}; }
+${gathers.map(c => `fn gatherAt${c}(slot: f32, uv: vec2f) -> vec4f { return vec4f(0); }
+`).join("")}`;
   const names = Array.from({ length: count === "table" ? 0 : count }, (_, i) => i);
   // One read of the texture with this number: straight from the table, or with a case for each binding.
   const read = (of: (image: string, filter: string) => string, other: string) => count === "table" ? `if (slot <= 0.0) { return ${other}; }
@@ -57,10 +61,10 @@ ${count === "table" ? `@group(1) var images: binding_array<texture_2d<f32>, ${te
 ${packed ? `@group(0) var compactMaps: texture_2d_array<f32>;` : ""}
 
 fn mapSize(slot: f32, level: u32) -> vec2u {
-  ${read(image => `textureDimensions(${image},min(level,textureNumLevels(${image})-1u))`, packed ? "textureDimensions(compactMaps,0)" : "vec2u(1)")}
+  ${read(image => `textureDimensions(${image},min(level,textureNumLevels(${image})-1u))`, packed ? "textureDimensions(compactMaps,0)" : size)}
 }
 fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f {
-  ${read(image => `textureLoad(${image},pos,level)`, packed ? "textureLoad(compactMaps,pos,i32(transforms[u32(slot)-1u].y.w),0)" : "vec4f(0)")}
+  ${read(image => `textureLoad(${image},pos,level)`, packed ? "textureLoad(compactMaps,pos,i32(transforms[u32(slot)-1u].y.w),0)" : texel)}
 }
 fn wrapUV(x: f32, mode: u32) -> f32 {
   if (mode == 2u) { return 1.0 - abs(fract(x * 0.5) * 2.0 - 1.0); }
@@ -82,17 +86,26 @@ fn modelTexture(model: vec4f, uv: vec2f, meshUV: bool) -> vec4f {
   let dims = mapSize(slot,0u);
   return loadAt(slot,vec2i(min(vec2u(st*vec2f(dims)),dims-1u)),0u);
 }
-${packed ? `fn packedMap(slot: f32, uv: vec2f) -> vec4f {
-  let t = transforms[u32(slot)-1u];
-  let flags = u32(t.x.w);
+${packed ? `fn packedUV(slot: f32, uv: vec2f, filtered: bool) -> vec2f {
+  let flags = u32(transforms[u32(slot)-1u].x.w);
   let modes = vec2u(flags, flags >> 2u) & vec2u(3u);
   let st = vec2f(wrapUV(uv.x, modes.x), wrapUV(uv.y, modes.y));
-  let size = textureDimensions(compactMaps,0);
-  if ((flags & 64u) != 0u) { return textureLoad(compactMaps,vec2i(min(vec2u(st*vec2f(size)),size-1u)),i32(t.y.w),0); }
   // The sampler repeats for all of them. Other maps end half a texel before the border.
-  let rim = select(vec2f(0.5) / vec2f(size), vec2f(0), modes == vec2u(1u));
-  return textureSampleLevel(compactMaps, linearSampler, clamp(st, rim, 1.0 - rim), i32(t.y.w), 0.0);
+  let rim = select(vec2f(0.5) / vec2f(textureDimensions(compactMaps,0)), vec2f(0), (modes == vec2u(1u)) | vec2<bool>(!filtered));
+  return clamp(st, rim, 1.0 - rim);
+}
+fn packedMap(slot: f32, uv: vec2f) -> vec4f {
+  let t = transforms[u32(slot)-1u];
+  let size = textureDimensions(compactMaps,0);
+  let nearest = (u32(t.x.w) & 64u) != 0u;
+  let st = packedUV(slot, uv, !nearest);
+  if (nearest) { return textureLoad(compactMaps,vec2i(min(vec2u(st*vec2f(size)),size-1u)),i32(t.y.w),0); }
+  return textureSampleLevel(compactMaps, linearSampler, st, i32(t.y.w), 0.0);
 }` : ""}
+${gathers.map(c => `fn gatherAt${c}(slot: f32, uv: vec2f) -> vec4f {
+  ${read((image, filter) => `textureGather(${c}, ${image}, ${filter}, uv)`,
+    packed ? `textureGather(${c}, compactMaps, linearSampler, packedUV(slot, uv, true), i32(transforms[u32(slot)-1u].y.w))` : "vec4f(0)")}
+}`).join("\n")}
 // Select the map only once. Repeated dynamic mapSize/loadAt switches for
 // nearest and mip interpolation blow up when inlined into every TSL sample.
 fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f {
@@ -124,8 +137,8 @@ ${channels ? `fn mapPixel(slot: f32) -> mat2x2f { return channelPixel((u32(trans
 `;
 }
 
-/** The tables of the materials, for whatever a ray hits. */
-export const tablesWGSL = (textures: number | "table", packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean, sides: boolean, fades: boolean) => /* wgsl */ `
+/** The tables of the materials, for whatever a ray hits. `code` is that of the programs. */
+export const tablesWGSL = (code: string, textures: number | "table", packed: boolean, cubes: number, own: readonly Field[], uv: boolean, groups: boolean, extra: boolean, channels: boolean, sides: boolean, fades: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups, fades)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}
@@ -134,9 +147,9 @@ ${packed || cubes ? "@group(0) var linearSampler: sampler;" : ""}
 ${extra ? attributesWGSL : ""}
 ${sides ? columnPixelWGSL(extra) : ""}
 ${channels ? channelsWGSL : "fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {}"}
-${mapsWGSL(textures, packed, channels)}
+${mapsWGSL(textures, packed, channels, own.some(({ type }) => type === loadedMap), [..."0123"].filter(c => code.includes(`gatherAt${c}(`)))}
 ${cubeWGSL(cubes)}
-${fieldsWGSL(fieldLevels)}
+${fieldsWGSL(own, code)}
 ${uv ? `// How much of uv0 a unit of length of the object has, along u and along v (surface.ts).
 fn uvDensity(word: u32) -> vec2f {
   let code = (vec2u(word) >> vec2u(16u,23u)) & vec2u(127u);
