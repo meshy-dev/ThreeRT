@@ -136,7 +136,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], up?: Vec3)
     if (checked) next.push({ id: fresh(written.op), op: written.op, ...checked.target, values: checked.values, up: up ?? [0, 1, 0] });
   }
   if (problems.length) throw new PlanError(problems);
-  if (up && !plan.add?.some(s => OPERATIONS[s.op].upright)) throw new PlanError([{ step: "plan", message: `--up is for new steps that ask for it (${Object.keys(OPERATIONS).filter(op => OPERATIONS[op].upright).join(", ")}), and this plan has none. Steps that are there already keep their own.` }]);
+  if (up && !plan.add?.some(s => OPERATIONS[s.op].upright)) throw new PlanError([{ step: "plan", message: `--up is for new steps that ask for it (${Object.keys(OPERATIONS).filter(op => OPERATIONS[op].upright).join(", ")}), and this plan has none. Steps that are there already keep the way up that they have.` }]);
   return next;
 }
 

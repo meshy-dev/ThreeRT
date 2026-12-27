@@ -75,8 +75,9 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - A new size leaves the hinges of an animation where they are, so what moves can shift. The answer warns of it.
 - Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and what
-  hangs from it goes along. The boxes around the parts decide this. Where a part shares an edge with another one, there can
-  be a gap, or one can stick out.
+  hangs from it goes along. The boxes around the parts decide this, so it is a guess where parts interlock, as in an engine.
+  One leg of a figure that gets longer lifts the whole body, as one of a table does. Where a part shares an edge with
+  another one, there can be a gap, or one can stick out.
 - Where a part has a picture and also vertex colours that differ, a recolor with an amount below 1 leaves more of their
   light, dark and hue than the amount says, most of all on a dark picture.
 - Parts that are compressed with Draco can't be edited, nor those with meshopt unless the file has a plain copy beside them.

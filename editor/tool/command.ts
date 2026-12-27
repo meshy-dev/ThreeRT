@@ -31,7 +31,7 @@ folder assets, or in the one that threert.json names as "assets".
 Options, with the commands that take them. A command refuses all others.
   --project <dir>   the game project (default: current folder)
   --json            answers as JSON
-  --up <x,y,z>      which way is up, in the asset's own space (default: 0,1,0) (show, and apply for a new scale)
+  --up <x,y,z>      which way is up, in the asset's own space (default: 0,1,0) (show, and apply for a step like scale)
   --dry-run         check a change and say what it would do, without saving it (apply, set)
   --expect <n>      fail when the asset is not at this version (all commands on an asset)
   --note <text>     what to call the change in the history (apply)

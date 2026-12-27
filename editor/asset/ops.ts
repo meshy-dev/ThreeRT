@@ -24,7 +24,7 @@ const clamp = (v: number) => Math.min(1, Math.max(0, v));
 
 export const OPERATIONS: Record<string, Operation> = {
   scale: {
-    doc: "Makes the whole object or one part bigger or smaller. It keeps standing where it stands, and parts on top of a scaled part move with it. width is both horizontal directions.",
+    doc: "Makes the whole object or one part bigger or smaller. It keeps standing where it stands, and parts on top of a scaled part move with it. A part that hangs grows downwards. width is both horizontal directions.",
     says: "bigger, twice as tall, wider, fatter, thinner, squash it", upright: true,
     params: { size: times("in every direction"), height: times("up and down only"), width: times("sideways only") },
     run(job) {
