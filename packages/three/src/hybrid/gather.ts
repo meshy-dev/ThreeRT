@@ -14,6 +14,8 @@ import type { HybridOptions, HybridStats } from "./settings/options.ts";
 import type { ReflectionEmitters } from "./lights/emitter-sampling.ts";
 import type { ReflectionPass } from "./tracing/reflections.ts";
 import { type ParticlePass, particleDraw, type ParticleBatch } from "./scene/particles.ts";
+import type { ParticleSet } from "./scene/particle-sets.ts";
+import type { TSLMaterial } from "../tsl.ts";
 import { effectSettings, unmarkedParticles, type RayEffects } from "./scene/effects.ts";
 import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
@@ -100,6 +102,16 @@ function plainlyDrawn(m: Surface) {
   return m.visible && !m.transparent && m.depthWrite && m.depthTest && m.colorWrite && !m.stencilWrite && !m.polygonOffset &&
     m.blending === THREE.NormalBlending && !m.receivedShadowPositionNode && !m.castShadowNode &&
     !m.userData.threeRTComposite && !m.userData.threeRTDecal && m.onBeforeRender === THREE.Material.prototype.onBeforeRender;
+}
+
+const identity = new THREE.Matrix4();
+const usingObject = new WeakMap<TSLMaterial, boolean>();
+/** Whether a program asks for the space of the object that a ray meets (materials/inputs.ts). */
+function usesObject(fn?: TSLMaterial) {
+  if (!fn) return false;
+  let uses = usingObject.get(fn);
+  if (uses === undefined) usingObject.set(fn, uses = [fn.code, fn.helpers, fn.afterLighting].some(text => /\bobject_|\bray(Model|Inverse)\b/.test(text ?? "")));
+  return uses;
 }
 
 /** One mesh to trace, or the part of it that moves with one material. */
@@ -298,6 +310,8 @@ export class SceneDraws {
   sun?: Light;
   private readonly positionGroups = new PositionGroups();
   private readonly visible: Drawn[] = [];
+  /** The effects among them that rays meet, which share structures. */
+  private readonly traced = new Map<ParticleBatch, Drawn>();
   /** Where in `visible` back faces are, which can be the outline of another mesh. */
   private readonly backs: number[] = [];
   private readonly geometry: RayGeometry;
@@ -1108,7 +1122,7 @@ export class SceneDraws {
             track && vertex === parts[0].vertex
           );
       }
-      if (mask) preview.groups ||= (parts.length > 1 || placed) && !!parts[0].hit;
+      if (mask) preview.groups ||= (parts.length > 1 || placed || !!batch) && !!parts[0].hit;
       return;
     }
     if (effect) stats.effectInstances += batch?.count ?? (o as THREE.InstancedMesh).count;
@@ -1284,15 +1298,22 @@ export class SceneDraws {
           if (part.diagnostic && part.hit)
             hits.describe(inspector, part.diagnostic, part.traced, geometry, part.hit.info);
         }
+      if (particle) {
+        // Its hits are all there is of it. They share ray structures, which are known after the last one.
+        if (!met) continue;
+        this.traced.set(particle, draw);
+        particles.sets.add(particle, met, particle.moves || usesObject(parts[0].hit!.info.fn));
+        continue;
+      }
       const p = geometry.getAttribute("position") as THREE.BufferAttribute;
       const placed = deformed?.instances;
       // Its vertices are finite, so the triangles stay the same ones. The
       // native side separately checks topology and indices.
       // The shapes that the objects of a batch share are like those of any other geometry.
-      const deforming = !!deformed && !particle && (!batched || !!placed);
-      const idx = particle ? null : (placed?.index ?? geometry.index);
-      if (mask) this.geometry.track(o.geometry, particle || deformed ? undefined : p, idx);
-      const positions = mask ? (particle?.buffer ?? deformed?.buffer ?? attributeBuffer(renderer, p, 1)) : null;
+      const deforming = !!deformed && (!batched || !!placed);
+      const idx = placed?.index ?? geometry.index;
+      if (mask) this.geometry.track(o.geometry, deformed ? undefined : p, idx);
+      const positions = mask ? (deformed?.buffer ?? attributeBuffer(renderer, p, 1)) : null;
       const indices = mask && idx ? attributeBuffer(renderer, idx, 2) : null;
       const instances = o instanceof THREE.InstancedMesh ? o : null;
       const tint = instances?.instanceColor;
@@ -1303,7 +1324,7 @@ export class SceneDraws {
       const first = parts[0];
       const seen = this.input.visible;
       let emitter: ReturnType<ReflectionEmitters["prepare"]>, glow = 0;
-      if (emitters && (met & 4) && parts.length === 1 && !deformed && !particle && first.hit) {
+      if (emitters && (met & 4) && parts.length === 1 && !deformed && first.hit) {
         const { values, info } = first.hit;
         // Spend directional samples on HDR sources. Ordinary surface
         // colours and weak self-lighting keep the same sample pattern
@@ -1326,14 +1347,14 @@ export class SceneDraws {
       const history = first.history;
       // The parts of a mesh move as one.
       const pose: Part["history"] = history ?? tracks?.values().next().value;
-      if (view.velocity && motion && !shadowOnly && !deformed && !particle && !placed && this.receivers.has(o)) {
+      if (view.velocity && motion && !shadowOnly && !deformed && !placed && this.receivers.has(o)) {
         for (const part of parts) if (part.history)
           view.velocity.add(o, count, part.history.offset, view.seedVelocity ? part.history.instances : undefined,
             part.history.prevWorlds);
       }
       // DynamicDrawUsage re-uploads even if the attribute version did not change.
       const latest =
-        particle?.revision ?? deformed?.revision ?? (p.usage === THREE.DynamicDrawUsage ? this.frame : p.version);
+        deformed?.revision ?? (p.usage === THREE.DynamicDrawUsage ? this.frame : p.version);
       const pv = deforming && !placed && this.input.distantRefits
         ? this.pose(o, geometry, latest, camera, this.input.distantRefits) : latest;
       // A camera ray goes through a figure whose traced pose is an old one. It hides other surfaces than the drawn one.
@@ -1371,7 +1392,6 @@ export class SceneDraws {
       const native =
         !moving &&
         (!deformed || (batched && !placed)) &&
-        !particle &&
         instances &&
         owner === o &&
         o.count === count &&
@@ -1483,7 +1503,7 @@ export class SceneDraws {
         continue;
       }
       const batch =
-        !moving && !deformed && !particle && owner === o && o.count === count &&
+        !moving && !deformed && owner === o && o.count === count &&
         (positions ? rays.retain : history && !instances?.morphTexture)
           ? this.instances.begin(o, this.frame, geometry, positions, indices, met, history, sections, tracks)
           : undefined;
@@ -1617,7 +1637,7 @@ export class SceneDraws {
           slot = rays.add(
             base + i,
             positions,
-            particle ? particle.vertices : p.count,
+            p.count,
             deformed ? pv : shape?.positions ?? pv,
             indices,
             idx?.count ?? 0,
@@ -1649,6 +1669,8 @@ export class SceneDraws {
       if (glow && batch) emitters!.placeObjects(batched!, geometry, glow, batch.slots);
       stats.triangles += batched ? batched.triangles : triangles * (stats.instances - start);
     }
+    for (const set of particles.sets.arrange(this.input.device)) this.addParticles(view, set);
+    this.traced.clear();
     stats.rayChunks = chunks?.submit((slot, chunk) => this.input.visible?.chunk(slot, chunk)) ?? 0;
     if (view.velocity && view.rasterPoses) for (const mesh of view.rasterPoses) view.velocity.rigid(mesh);
     emitters?.feedback?.end();
@@ -1659,6 +1681,20 @@ export class SceneDraws {
     particles.end();
     this.geometry.end();
     stats.preparedVertexBytes = this.geometry.preparedBytes;
+  }
+
+  private addParticles({ hits, stats }: View, { key, buffer, vertices, revision, mask, world, sections, members }: ParticleSet) {
+    const { matrixWorld } = members[0].mesh;
+    const slot = this.input.rays.add(key, buffer!, vertices, revision, null, 0, 0, 0, mask, (world ? identity : matrixWorld).elements, sections);
+    // Always a group, so that a second effect needs no other shader.
+    hits.startGroup(slot);
+    for (const batch of members) {
+      const { parts: [part], triangles } = this.traced.get(batch)!;
+      hits.add(hits.surface(part.hit!, 0, undefined, part.side, part.layer), slot, undefined, 0, 0, true);
+      stats.triangles += triangles;
+    }
+    this.input.visible?.occupy(slot, 0);
+    stats.instances++;
   }
 
   /** The objects of a batch that have vertices of their own: one ray structure, with a section and a record for each. */

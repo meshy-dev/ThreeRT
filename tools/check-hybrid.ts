@@ -774,6 +774,10 @@ if (!log.includes("hardware ray queries: true")) {
   for (const effects of ["marked", "world"]) for (const kind of ["marked", "excluded"]) split(`unmarked-${kind}-default`, `unmarked-${kind}-${effects}`, false, false);
   split("unmarked-many-default", "unmarked-many-marked", false, false);
   split("unmarked-many-default", "unmarked-many-world", true, true);
+  await runFixture("shared-effects", /shared effect checks passed/);
+  for (const step of ["first", "moved", "rested", "turned", "grown", "left", "faded", "quiet", "aside"]) {
+    equivalent(`effects-shared-${step}`, `effects-apart-${step}`);
+  }
   await runFixture("vfx-volume",/volume graph checks passed/);
   equivalent("vfx-volume-dark","vfx-volume-empty");
   equivalent("vfx-volume-unlit","vfx-volume-skip");

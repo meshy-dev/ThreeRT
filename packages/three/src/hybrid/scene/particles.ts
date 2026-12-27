@@ -1,6 +1,7 @@
 // Compute the actual billboards of a draw on the same device as Three.
-// One BLAS per draw. A placement reads CPU attributes once per edit and
-// GPU attributes in place. The camera continues to draw the original object.
+// A placement reads CPU attributes once per edit and GPU attributes in place.
+// Draws share ray structures, see particle-sets.ts. The camera continues to
+// draw the original object.
 import * as T from "three/webgpu";
 import { Kernels, Shader, type ErrorOf, type Kernel } from "../graph/shader.ts";
 import { array, f32, mat4x4f, struct, u32, vec2f, vec3f, vec4f } from "../graph/struct.ts";
@@ -9,6 +10,7 @@ import { compileLine, lineHit, segmentRange } from "./lines.ts";
 import { billboardAxes, compileNodeMaterial, translatedOffset, type TSLMaterial } from "../../tsl.ts";
 import { geometryIssue } from "./sections.ts";
 import { divisor, writeAttribute } from "./attributes.ts";
+import { ParticleSets } from "./particle-sets.ts";
 import type { HybridEffect } from "./effects.ts";
 import type { HybridAttribute, NodeMaterialContext, NodeMaterialFrame } from "../../types.ts";
 import type { TriangleBlock } from "./triangles.ts";
@@ -25,6 +27,7 @@ const Emitter = struct("Emitter", {
   /** What the material's own program reads. */
   params: array(vec4f, 8),
   model: mat4x4f,
+  /** From the world to the space of the ray structure. */
   inverse: mat4x4f,
   camera: vec3f,
   clock: f32,
@@ -39,6 +42,8 @@ const Emitter = struct("Emitter", {
   /** The first vertex, and the vertices of one particle. */
   first: u32,
   corners: u32,
+  /** Where its triangles begin in the vertices of the ray structure. */
+  start: u32,
 });
 
 export function particleDraw(o: Source, m: T.Material) {
@@ -286,9 +291,10 @@ ${fn.code}
   return o;
 }
 fn corner(id: u32, p: vec3f) {
-  positions[id*3u] = p.x;
-  positions[id*3u+1u] = p.y;
-  positions[id*3u+2u] = p.z;
+  let at = (emitter.start+id)*3u;
+  positions[at] = p.x;
+  positions[at+1u] = p.y;
+  positions[at+2u] = p.z;
 }
 fn axis(v: vec3f) -> u32 {
   let t = v * inverseSqrt(max(dot(v,v),1e-28));
@@ -397,6 +403,8 @@ export const readParticle = /* wgsl */ `
   }
 `;
 
+const identity = new T.Matrix4();
+
 export class ParticleBatch {
   readonly mesh: T.Mesh;
   readonly plan: Plan;
@@ -418,12 +426,19 @@ export class ParticleBatch {
   private address = -1;
   private table?: GPUBuffer;
   block?: TriangleBlock;
-  buffer?: GPUBuffer;
+  /** The vertices of its ray structure. */
+  private buffer?: GPUBuffer;
+  /** Whether these are in world space. */
+  private world = false;
   count = 0;
   corners = 0;
   get vertices() { return this.count*(this.corners || 6); }
+  /** Copies of a mesh keep its vertices and normals, which stand for those in the world only without a transform. */
+  get moves() { return !!this.corners && !this.mesh.matrixWorld.equals(identity); }
   revision = 0;
   frame = 0;
+  /** For how many frames it has not changed. */
+  rested = 0;
   constructor(plan: Plan) {
     this.plan = plan;
     // The proxy supplies only material and world transform to the common
@@ -462,7 +477,9 @@ export class ParticleBatch {
     try { next.params.set(fn.params(frame)); }
     catch (e) { return fail("effect-input","uniform",String(e)); }
     world.toArray(next.model);
-    this.inverse.copy(world).invert().toArray(next.inverse);
+    this.inverse.copy(world).invert();
+    (this.world ? identity : this.inverse).toArray(next.inverse);
+    next.start = this.emitter.start;
     position.toArray(next.camera);
     next.clock = fn.inputs.time ? frame.time : 0;
     forward.toArray(next.forward);
@@ -488,11 +505,6 @@ export class ParticleBatch {
     }
     const kernel = particleKernel(kernels,plan,l,device);
     if (!kernel) return fail("effect-input");
-    if (!this.buffer || this.buffer.size !== bytes) {
-      this.buffer?.destroy();
-      this.buffer = device.createBuffer({size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.VERTEX});
-      this.pending = true;
-    }
     this.uniform ??= device.createBuffer({size:Emitter.size,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
     let uploaded = 0;
     if (inputBytes) {
@@ -551,11 +563,24 @@ export class ParticleBatch {
     if (kernel !== this.kernel) this.group = undefined;
     this.kernel = kernel;
     this.streams = streams;
+    this.rested = changed ? 0 : this.rested+1;
     if (changed) { this.revision++; this.pending = true; }
     return uploaded;
   }
 
-  dispatch(device: GPUDevice, encoder: ()=>GPUCommandEncoder, table: GPUBuffer) {
+  /** Its triangles go into the vertices of a ray structure, from `start` on. */
+  place(buffer: GPUBuffer, start: number, world: boolean) {
+    const {emitter} = this;
+    if (this.buffer === buffer && emitter.start === start && this.world === world) return;
+    this.buffer = buffer;
+    emitter.start = start;
+    this.world = world;
+    (world ? identity : this.inverse).toArray(emitter.inverse);
+    this.revision++;
+    this.pending = true;
+  }
+
+  dispatch(device: GPUDevice, commands: ()=>GPUComputePassEncoder, table: GPUBuffer) {
     const block = this.block!;
     if (!this.pending && this.address === block.offset && this.table === table) return 0;
     this.emitter.address = block.offset;
@@ -566,11 +591,10 @@ export class ParticleBatch {
       this.bindings = buffers;
       this.group = kernel.group(device,buffers);
     }
-    const pass = encoder().beginComputePass();
+    const pass = commands();
     pass.setPipeline(kernel.pipeline(device));
     pass.setBindGroup(0,this.group);
     pass.dispatchWorkgroups(Math.ceil(this.count/64),Math.max(1,Math.ceil(this.corners/tile)));
-    pass.end();
     this.address = block.offset;
     this.table = table;
     this.pending = false;
@@ -579,13 +603,13 @@ export class ParticleBatch {
 
   dispose() {
     this.mesh.geometry.dispose();
-    this.buffer?.destroy();
     this.inputs?.destroy();
     this.uniform?.destroy();
   }
 }
 
 export class ParticlePass {
+  readonly sets = new ParticleSets();
   private readonly entries = new Map<Source,ParticleBatch>();
   private readonly kernels: Kernels;
   private frame = 0;
@@ -611,6 +635,7 @@ export class ParticlePass {
     this.width = width;
     this.height = height;
     this.bytes = this.dispatched = 0;
+    this.sets.begin(this.device?.limits);
     this.frame++;
   }
 
@@ -658,18 +683,20 @@ export class ParticlePass {
 
   dispatch(table: GPUBuffer) {
     const device = this.device!;
-    let encoder: GPUCommandEncoder | undefined;
-    const commands = () => encoder ??= device.createCommandEncoder();
-    for (const batch of this.entries.values()) {
+    let encoder: GPUCommandEncoder | undefined, pass: GPUComputePassEncoder | undefined;
+    const commands = () => pass ??= (encoder = device.createCommandEncoder()).beginComputePass();
+    for (const {members} of this.sets.all()) for (const batch of members) {
       const bytes = batch.dispatch(device,commands,table);
       this.bytes += bytes;
       if (bytes) this.dispatched += batch.count;
     }
+    pass?.end();
     if (encoder) device.queue.submit([encoder.finish()]);
   }
 
   dispose() {
     for (const batch of this.entries.values()) batch.dispose();
+    this.sets.dispose();
     this.entries.clear();
     this.kernels.clear();
   }
