@@ -288,6 +288,11 @@ test("the source file counts as changed only when it has changed", () => {
   assert.equal(s.changedSource(rock), false);
   s.apply(rock, BIG);
   assert.equal(s.changedSource(rock), false);
+  // One that is replaced while the first edit is worked out is another one than the edit was made for.
+  s.move(rock, -1);
+  during(s, "commit", () => cpSync(join(dir, "assets/lantern.glb"), join(dir, rock)));
+  s.apply(rock, BIG);
+  assert.equal(s.changedSource(rock), true);
 });
 
 test("a step whose part is gone from the file warns and changes nothing", () => {

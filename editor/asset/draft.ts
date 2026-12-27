@@ -204,11 +204,11 @@ export class Drafts {
 
   private now(draft: Draft) { return draft.versions.find(v => v.id === draft.current)?.steps ?? []; }
 
-  /** Adds a version after the current one. The caller has checked the steps. */
-  private commit(draft: Draft, steps: Step[], note?: string) {
+  /** Adds a version after the current one. The caller has checked the steps, on the source file with this hash. */
+  private commit(draft: Draft, steps: Step[], source: string, note?: string) {
     const { versions, current } = draft, id = (versions.at(-1)?.id ?? 0) + 1;
     draft.versions = [...versions.slice(0, versions.findIndex(v => v.id === current) + 1), { id, note, steps }];
-    if (!current) draft.source = this.source(draft.asset).hash;
+    if (!current) draft.source = source;
     return draft.current = id;
   }
 
@@ -216,11 +216,11 @@ export class Drafts {
   apply(key: string, plan: Plan, place: Place = {}, how: How = {}) {
     const { note, dry, expect } = how;
     return this.update(key, draft => {
-      const { model } = this.source(key), before = this.now(draft);
+      const { model, hash } = this.source(key), before = this.now(draft);
       if (!model.parts.length) throw new Error(`${key} has ${whyNot(model.skipped)}`);
       const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], place), old = evaluate(model, before).model, now = evaluate(model, steps);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
-      const changed = !isDeepStrictEqual(steps, before), version = changed && !dry ? this.commit(draft, steps, note) : draft.current;
+      const changed = !isDeepStrictEqual(steps, before), version = changed && !dry ? this.commit(draft, steps, hash, note) : draft.current;
       return { key, version, changed, steps, warnings: now.warnings, change: measureChange(old, now.model) };
     }, expect);
   }
