@@ -13,6 +13,8 @@ test("an edit turns a file's own shading with the surface and doesn't make it an
   // The normals of the lantern are up to 36 degrees from the plain ones of its faces.
   const before = loadModel(bytesOf("lantern"));
   for (const p of before.parts) p.tangent = Float32Array.from({ length: p.normal!.length / 3 * 4 }, (_, i) => { const [x, y, z] = p.normal!.subarray((i >> 2) * 3); return i % 4 === 3 ? -1 : normalize(cross([x, y, z], [0.6, 0.1, 0.8]))[i % 4]; });
+  // On the vertices, as in a file with a single node.
+  before.rigged = false;
   const grown = (step: Record<string, number>) => evaluate(before, applyPlan([], { add: [{ op: "scale", ...step }] }, partsOf(before))).model.parts;
   for (const [i, p] of grown({ size: 2 }).entries()) {
     assert.deepEqual(p.normal, before.parts[i].normal);
@@ -225,7 +227,7 @@ test("sparse data is read, and a part scaled to nothing keeps nobody else from c
     const indices = view(new Uint8Array(Uint32Array.from([2]).buffer)), values = view(new Uint8Array(Float32Array.from([0, 0.5, 0]).buffer));
     w.json.meshes![0].primitives[0].targets = [{ POSITION: w.json.accessors!.push({ componentType: 5126, count: 24, type: "VEC3", sparse: { count: 1, indices: { bufferView: indices, componentType: 5125 }, values: { bufferView: values } } }) - 1 }];
   });
-  const { before, after } = edit(bytes, { add: [{ op: "scale", height: 2 }] });
+  const { before, after } = edit(bytes, { add: [{ op: "scale", part: "Box", height: 2 }] });
   assert.deepEqual([...before.parts[0].targets[0].POSITION!.subarray(3, 9)], [0, 0, 0, 0, 0.5, 0]);
   near(after.parts[0].targets[0].POSITION![7], 1, 1e-6, "what a moving face moves by grows with it");
   assert.match(before.skipped.join(), /Helper is scaled to nothing/);
@@ -251,18 +253,30 @@ test("joints and hinges that stay behind are named", () => {
   assert.equal(run("sprout", { add: [{ op: "scale", size: 2 }] }).warnings.length, 0);
   const glb = readGLB(bytesOf("crate"));
   glb.json.animations = [{ channels: [{ sampler: 0, target: { node: glb.json.nodes!.findIndex(n => n.name === "Lid"), path: "rotation" } }], samplers: [] }] as never;
-  assert.match(edit(writeGLB(glb), { add: [{ op: "scale", size: 2 }] }).warnings, /moves Lid around a point/);
+  assert.equal(edit(writeGLB(glb), { add: [{ op: "scale", size: 2 }] }).warnings, "", "the whole crate takes the hinge along");
   // The lid goes up with the body of the crate, and its hinge does not.
   const below = loadModel(writeGLB(glb)).parts.map(p => p.name).filter(n => n !== "Lid" && /moves Lid/.test(edit(writeGLB(glb), { add: [{ op: "scale", part: n, height: 1.5 }] }).warnings));
   assert.ok(below.length, "a part under the lid");
   // A thing of one part, by where it has its hinge: a door at its side, a coin in its middle, a mill on its foot. What slides or moves its face has none.
-  const hung = (at: number[], step: object, path = "rotation") => edit(file([{ name: "Thing", ...box(1, 1, at) }], ({ json }) => { json.animations = [{ channels: [{ sampler: 0, target: { node: 0, path } }], samplers: [] }] as never; }), { add: [{ op: "scale", ...step }] }).warnings;
+  const hung = (at: number[], step: object, path = "rotation") => edit(file([{ name: "Thing", ...box(1, 1, at) }], ({ json }) => { json.animations = [{ channels: [{ sampler: 0, target: { node: 0, path } }], samplers: [] }] as never; }), { add: [{ op: "scale", part: "Thing", ...step }] }).warnings;
   for (const [at, step, path] of [[[0.5, 0.5, 0], { width: 2 }], [[0, 0, 0], { size: 2 }], [[0, 0, 0], { size: 2 }, "scale"]] as [number[], object, string?][]) assert.match(hung(at, step, path), /moves Thing around a point that stays where it was/, JSON.stringify([at, step]));
   for (const [at, step, path] of [[[0.5, 0.5, 0], { height: 2 }], [[0, 0, 0], { width: 2 }], [[0, 0.5, 0], { size: 2 }], [[0.001, 0.5, 0], { size: 0.5 }], [[0, 0, 0], { size: 2 }, "weights"], [[0.5, 0.5, 0], { width: 2 }, "translation"]] as [number[], object, string?][]) assert.equal(hung(at, step, path), "", JSON.stringify([at, step]));
   // A scene can name a node that has another one above it, which is not shown then and moves nothing.
   const inside = new GlbWriter(readGLB(file([{ name: "Thing", ...box(1) }])));
   inside.json.animations = [{ channels: [{ target: { node: inside.json.nodes!.push({ children: [0] }) - 1, path: "rotation" } }] }];
-  assert.equal(edit(inside.finish(), { add: [{ op: "scale", size: 2 }] }).warnings, "");
+  assert.equal(edit(inside.finish(), { add: [{ op: "scale", part: "Thing", size: 2 }] }).warnings, "");
+});
+
+test("in an object of another size, what a game turns or slides by itself goes on doing so in its new size", () => {
+  // The wheel's node is in its middle, the string is made of lines, and the lamp is an empty node.
+  const car = file([{ name: "Body", ...box(1, 1, [0, 0.8, 0]) }, { name: "Wheel", ...box(1, 0.6), node: { translation: [0, 0.3, 0] } }, { name: "String", ...box(1) }], ({ json }) => { json.meshes![2].primitives[0].mode = 1; json.scenes![0].nodes!.push(json.nodes!.push({ name: "Lamp", translation: [0, 1, 0] }) - 1); });
+  const driven = (bytes: Uint8Array) => { const glb = readGLB(bytes); Object.assign(glb.json.nodes![1], { rotation: [1, 0, 0, 0], translation: [0, 0.3, 5] }); return boxOf(loadModel(writeGLB(glb)), "Wheel"); };
+  const { before, after, warnings } = edit(car, { add: [{ op: "scale", size: 2 }, { op: "scale", height: 1.5 }] }), saved = saveModel(car, before, after), { json } = readGLB(saved), [was, now] = [car, saved].map(driven);
+  for (const [k, by] of [2, 3, 2].entries()) for (const end of ["min", "max"] as const) near(now[end][k], was[end][k] * by, 1e-5, `${end} ${k}`);
+  assert.deepEqual([warnings, json.scenes![0].nodes!.map(n => json.nodes![n].children)], ["", [[0, 1, 2, 3]]]);
+  // Games also take the meshes out of a file whose nodes all stand at one place, to show a hundred of its trees.
+  const tree = file([{ name: "Trunk", ...box(1) }, { name: "Crown", ...box(1, 2) }]), big = edit(tree, { add: [{ op: "scale", size: 2 }] });
+  assert.equal(readGLB(saveModel(tree, big.before, big.after)).json.nodes!.length, 2);
 });
 
 test("lighter and darker by the same amount look like the same step, for light and dark colours", () => {

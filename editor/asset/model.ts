@@ -18,12 +18,12 @@ export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
   /** From the vertex data's own space to the asset's. */
   toAsset: number[];
-  /** Bones move it. For each node with top bones of the skeleton: those, and what takes that node's space to the asset's. */
-  bones?: { tops: number[]; frame: number[] }[];
+  /** Bones move it. */
+  bones?: boolean;
   /** The nodes that the file's animation turns or resizes it around: where each of them is, and where its new size wants it. */
   hinges?: [is: Vec3, to: Vec3][];
-  /** How far the whole animated object has been scaled, in the asset's space. `toAsset` has it in it, and the vertices stay
-   *  as they are: a file gets it above the skeleton, or the joints would stay behind. */
+  /** How far the whole of a rigged object has been scaled, in the asset's space. `toAsset` has it in it, and the vertices stay
+   *  as they are: a file gets it above all its nodes, or the joints would stay behind. */
   stretch?: number[];
   /** Absent normals: flat faces. */
   position: Float32Array; normal?: Float32Array; tangent?: Float32Array;
@@ -38,7 +38,7 @@ export interface Part {
   index: Uint32Array;
   look: Look;
 }
-export interface Model { parts: Part[]; skipped: string[]; /** Lights, cameras and empty nodes, which a new size leaves where they are. */ loose?: string[] }
+export interface Model { parts: Part[]; skipped: string[]; /** A new size of the whole goes on a node above all others, and not into the vertices. */ rigged?: boolean }
 
 // ------------------------------------------------------------------------------------------------ matrices
 
@@ -153,17 +153,8 @@ export function loadModel(source: Uint8Array): Model {
     for (const child of nodes[index].children ?? []) place(child, m);
   };
   for (const s of json.scenes ?? []) for (const n of s.nodes ?? []) place(n, IDENTITY);
-  const parent = new Map(nodes.flatMap((n, i) => (n.children ?? []).map(c => [c, i] as const))), joints = new Map<number, number>();
-  for (const [i, s] of (json.skins ?? []).entries()) for (const j of s.joints) joints.set(j, i);
-  // three.js shades a skinned mesh right only where its node is scaled along with its bones. One that a clip lets appear can have no size yet.
-  for (const [i, n] of nodes.entries()) if (n.skin !== undefined && volume(world.get(i) ?? IDENTITY)) joints.set(i, n.skin);
+  const parent = new Map(nodes.flatMap((n, i) => (n.children ?? []).map(c => [c, i] as const))), joints = new Set((json.skins ?? []).flatMap(s => s.joints));
   const above = (node: number) => { const out = [node]; for (let at = parent.get(node); at !== undefined && !out.includes(at); at = parent.get(at)) out.push(at); return out; };
-  // Skins can share a skeleton and each name only some of its top bones. All that stand side by side grow together.
-  const bonesOf = (skin: number, node: number): Part["bones"] => [...new Set([...json.skins![skin].joints, node].filter(j => joints.has(j)).map(j => {
-    const top = above(j).findLast(n => joints.has(n))!;
-    // A root can be in several scenes, with other neighbours in each.
-    return nodes[parent.get(top) ?? -1]?.children ?? (json.scenes?.length === 1 ? json.scenes[0].nodes : undefined) ?? [top];
-  }))].map(beside => ({ tops: beside.filter(n => joints.has(n)), frame: world.get(parent.get(beside[0]) ?? -1) ?? IDENTITY }));
   /** What takes a skinned mesh's vertices to the asset's space in the rest pose: its first joint. */
   const carried = (skin: number) => {
     const { joints: [first], inverseBindMatrices: back } = json.skins![skin], at = world.get(first) ?? IDENTITY;
@@ -171,7 +162,6 @@ export function loadModel(source: Uint8Array): Model {
   };
   // A second buffer is one that a decoder has to fill, also for a skeleton. Not every program lists that as required.
   const meshopt = (list?: string[]) => list?.some(e => /meshopt/.test(e)), packed = meshopt(json.extensionsRequired) || meshopt(json.extensionsUsed) && json.bufferViews?.some(v => v.buffer);
-  model.loose = nodes.flatMap((n, i) => world.has(i) && n.mesh === undefined && !n.children?.length && !above(i).some(a => joints.has(a)) ? [n.name || "a node without a name"] : []);
   const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).filter(c => ["rotation", "scale"].includes(c.target?.path ?? "")).map(c => c.target!.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
   const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
@@ -184,8 +174,7 @@ export function loadModel(source: Uint8Array): Model {
     used.add(name);
     // A skinned mesh ignores its node.
     const skinned = node.skin !== undefined, toAsset = (skinned && !packed ? carried(node.skin!) : undefined) ?? world.get(index)!;
-    const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier, index);
-    const more = bones ? { bones } : skinned ? {} : { hinges: above(index).filter(n => moving.has(n) && world.has(n)).map(n => at(world.get(n)!, 3, 4)).map((v): [Vec3, Vec3] => [v, v]) };
+    const more = skinned || above(index).some(n => joints.has(n)) ? { bones: true } : { hinges: above(index).filter(n => moving.has(n) && world.has(n)).map(n => at(world.get(n)!, 3, 4)).map((v): [Vec3, Vec3] => [v, v]) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
         : p.extensions?.[DRACO] ? "is Draco-compressed"
@@ -198,6 +187,9 @@ export function loadModel(source: Uint8Array): Model {
       try { model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, ...more })); } catch (e) { model.skipped.push(`${name} can't be read (${(e as Error).message})`); }
     }
   }
+  // Bones, lights, lines and the nodes that a clip or the game's own code turns, such as wheels, have to get a new size too.
+  // Where all nodes stand at one place, a game can also use the meshes without them, so there the vertices get it.
+  model.rigged = !!(json.animations?.length || joints.size || model.skipped.length) || nodes.length > 1 && nodes.some(n => n.translation || n.matrix);
   return model;
 }
 
@@ -226,11 +218,11 @@ function widen(rgb: Float32Array): Float32Array {
 
 const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
-/** The scale of a whole animated object as matrices for right above its skeleton's top bones, from the inside out. One is
- *  enough unless the skeleton stands askew. A node can't be sheared, so then there is a turn below a plain scale (Hestenes,
- *  "Inversion of Matrices by Biorthogonalization and Related Results", 1958). */
-function aboveBones(stretch: number[], frame: number[]): number[][] {
-  let scale = multiply(multiply(invert(frame), stretch), frame), turned = IDENTITY;
+/** The scale of a whole object as matrices for nodes above all others, from the inside out. One is enough unless the way up
+ *  was askew. A node can't be sheared, so then there is a turn below a plain scale (Hestenes, "Inversion of Matrices by
+ *  Biorthogonalization and Related Results", 1958). */
+function plainScales(scale: number[]): number[][] {
+  let turned = IDENTITY;
   // Turns two of the axes at a time until they are at right angles.
   for (let n = 0; n < 30; n++) {
     const i = n % 3, j = (n + 1) % 3, a = at(scale, i, 4), b = at(scale, j, 4), ab = dot(a, b);
@@ -254,19 +246,14 @@ export function saveModel(source: Uint8Array, before: Model, after: Model): Uint
   // Lines, strips and whatever else is no part have a look to keep too.
   const ids = new Set(after.parts.map(p => p.id));
   const elsewhere = new Set((glb.json.nodes ?? []).flatMap((n, i) => n.mesh === undefined ? [] : glb.json.meshes![n.mesh].primitives.filter((_, k) => !ids.has(`${i}/${k}`)).map(p => p.material)));
-  const scaled = new Set<number>();
+  // One node above all others. Scenes can share some of their nodes, so where there are several, each root gets its own.
+  const { stretch } = after.parts.find(p => p.stretch) ?? {}, scenes = json.scenes ?? [];
+  for (const under of !stretch ? [] : scenes.length === 1 ? [scenes[0].nodes!] : [...new Set(scenes.flatMap(s => s.nodes ?? []))].map(n => [n])) {
+    const over = plainScales(stretch!).reduce((children, matrix) => [json.nodes!.push({ name: "Scale", matrix, children }) - 1], under);
+    for (const s of scenes) s.nodes = s.nodes?.flatMap(n => n === under[0] ? over : under.includes(n) ? [] : [n]);
+  }
   for (const part of changed) {
     const was = before.parts.find(p => p.id === part.id)!;
-    for (const { tops, frame } of part.stretch && part.bones || []) if (!scaled.has(tops[0])) {
-      const first = json.nodes!.length;
-      let over = tops;
-      for (const matrix of aboveBones(part.stretch!, frame)) over = [json.nodes!.push({ name: "Scale", matrix, children: over }) - 1];
-      for (const list of [...json.nodes!.slice(0, first).map(n => n.children), ...(json.scenes ?? []).map(n => n.nodes)]) {
-        const at = list?.indexOf(tops[0]) ?? -1;
-        if (at >= 0) list!.splice(0, list!.length, ...list!.flatMap((n, i) => i === at ? over : tops.includes(n) ? [] : [n]));
-      }
-      scaled.add(tops[0]);
-    }
     let mesh = newMesh.get(part.node);
     if (mesh === undefined) {
       mesh = part.mesh;
@@ -329,8 +316,8 @@ export class Body {
   /** From the asset's space to one whose y axis is up. */
   private frame = IDENTITY;
 
-  readonly loose: string[];
-  constructor({ parts, loose = [] }: Model) { this.parts = parts.map(p => ({ ...p })); this.loose = loose; }
+  private rigged?: boolean;
+  constructor({ parts, rigged }: Model) { this.parts = parts.map(p => ({ ...p })); this.rigged = rigged; }
 
   orient(up: Vec3) { this.frame = uprightFrame(up); }
 
@@ -352,12 +339,13 @@ export class Body {
   }
 
   /** Scales parts by k = [x, y, z] and moves them by `to`, in the upright frame. `whole`: all of the object, so that its
-   *  skeleton can grow along. */
+   *  bones and hinges can grow along. */
   scaled(parts: Part[], [x, y, z]: Vec3, to: Vec3, whole = false) {
     const m = multiply(multiply(invert(this.frame), [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, ...to, 1]), this.frame);
+    const above = whole && this.rigged, place = (v: Vec3) => turn(m, v).map((c, k) => c + m[12 + k]) as Vec3;
     for (const part of parts) {
-      part.hinges = part.hinges?.map(([is, to]) => [is, turn(m, to).map((v, k) => v + m[12 + k]) as Vec3]);
-      if (whole && part.bones) { part.stretch = multiply(m, part.stretch ?? IDENTITY); part.toAsset = multiply(m, part.toAsset); continue; }
+      part.hinges = part.hinges?.map(([is, to]) => [above ? place(is) : is, place(to)]);
+      if (above) { part.stretch = multiply(m, part.stretch ?? IDENTITY); part.toAsset = multiply(m, part.toAsset); continue; }
       const own = multiply(multiply(invert(part.toAsset), m), part.toAsset), back = invert(own), through = (v: Vec3) => turn(own, v);
       part.position = each(part.position, 3, v => through(v).map((c, k) => c + own[12 + k]) as Vec3);
       part.targets = part.targets.map(t => t.POSITION ? { POSITION: each(t.POSITION, 3, through) } : t);

@@ -56,6 +56,10 @@ A `.gitignore` in it keeps it out of git, whatever the project's own rules say.
 An export is an ordinary GLB. What the edit does not mention comes out as it went in, and without an edit the file is the
 source, byte for byte. A file of that name with something else in it is not written over.
 
+A new size of a whole object that is more than plain meshes at one place goes on a node “Scale” above all others. So wheels
+and doors turn as before, by an animation or by the game's own code. Code that takes one mesh out of such a file, without
+the nodes above it, gets the old size.
+
 New colours cover the hue of a picture and leave its light and dark, so the grain of the wood still shows. glTF can only
 multiply a colour with a picture. So the export paints the picture itself ([colours.ts](tool/colours.ts)), once for each
 paint on it, or more where parts lie on lighter and darker places, and the file grows by that. A picture that can't be
@@ -73,7 +77,8 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 ## Limits
 
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
-- A new size leaves the hinges of an animation where they are, so what moves can shift. The answer warns of it.
+- A new size of a part leaves lights, bones and the point that something turns around where they are, so what moves can
+  shift. The answer warns of an animation, but not of a wheel that only the game's own code turns.
 - Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and what
   hangs from it goes along. The boxes around the parts decide this, so it is a guess where parts interlock, as in an engine.
   What hangs in a room or a frame that is one part grows upwards. One leg of a figure that gets longer lifts the whole body,

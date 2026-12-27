@@ -284,7 +284,9 @@ test("a finished file has nothing of the editor in it, also where the paint coul
     const { bytes, left } = await painted(source, add), { json } = readGLB(bytes), was = readGLB(source).json;
     assert.match(left.join(), says);
     assert.deepEqual([...new Set(attributes(bytes))].filter(a => !attributes(source).includes(a) && a !== "COLOR_0"), []);
-    assert.deepEqual([json.asset, json.extras, json.extensionsUsed, json.nodes], [was.asset, was.extras, was.extensionsUsed, was.nodes]);
+    // The new size of the whole is an ordinary node above the others.
+    const { matrix, ...over } = json.nodes!.pop()!;
+    assert.deepEqual([json.asset, json.extras, json.extensionsUsed, json.nodes, over], [was.asset, was.extras, was.extensionsUsed, was.nodes, { name: "Scale", children: was.scenes![0].nodes }]);
     assert.deepEqual([...words(json)].filter(v => !words(was).has(v)), []);
   }
 });

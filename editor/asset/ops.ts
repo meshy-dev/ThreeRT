@@ -36,7 +36,7 @@ export const OPERATIONS: Record<string, Operation> = {
       const [x, y, z] = [(min[0] + max[0]) / 2, hangs ? max[1] : min[1], (min[2] + max[2]) / 2];
       body.scaled(parts, [wide, tall, wide], [x * (1 - wide), y * (1 - tall), z * (1 - wide)], !target.part);
       for (const { on, by } of moves) body.scaled(on, [1, 1, 1], [0, by, 0]);
-      stiff({ ...job, parts: [...parts, ...moves.flatMap(m => m.on)] });
+      if (target.part) stiff({ ...job, parts: [...parts, ...moves.flatMap(m => m.on)] });
     },
   },
 
@@ -115,15 +115,14 @@ function lit({ parts, warn }: Job) {
   return parts.filter(p => !p.look.unlit);
 }
 
-/** Says when an animation will not fit the new size: hinges stay where the file has them, and bones unless all grows. */
-function stiff({ body, target, parts, warn }: Job) {
+/** Says when an animation will not fit a part's new size: hinges and bones stay where the file has them. */
+function stiff({ body, parts, warn }: Job) {
   const few = (some: Part[]) => namesOf(some).slice(0, 3).join(", ");
   // Nobody sees that a hinge is off by a hundredth of the part's own size.
   const off = (p: Part) => { const { min, max } = body.bounds([p]), far = 0.01 * Math.max(...max.map((v, k) => v - min[k])); return p.hinges!.some(([is, to]) => is.some((v, k) => Math.abs(v - to[k]) > far)); };
-  const boned = few(parts.filter(p => p.bones && target.part)), hinged = few(parts.filter(p => p.hinges?.length && off(p)));
+  const boned = few(parts.filter(p => p.bones)), hinged = few(parts.filter(p => p.hinges?.length && off(p)));
   if (boned) warn(`bones move ${boned}, and they stay where they were, so the animation may bend the new shape in odd places`);
   if (hinged) warn(`the file's animation moves ${hinged} around a point that stays where it was`);
-  if (!target.part && body.loose.length) warn(`${body.loose.slice(0, 3).join(", ")} ${body.loose.length > 1 ? "are" : "is"} no part and ${body.loose.length > 1 ? "stay" : "stays"} in place, such as a light or an empty node`);
 }
 
 /** Gives a part new colours. The material takes the brightest value per channel and the vertices the rest of it, so vertex
