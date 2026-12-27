@@ -161,13 +161,14 @@ export function loadModel(source: Uint8Array | Glb): Model {
   for (const s of json.scenes ?? []) for (const n of s.nodes ?? []) place(n, IDENTITY);
   const parent = new Map(nodes.flatMap((n, i) => (n.children ?? []).map(c => [c, i] as const))), joints = new Map<number, number>();
   for (const [i, s] of (json.skins ?? []).entries()) for (const j of s.joints) joints.set(j, i);
-  // three.js shades a skinned mesh right only where its node is scaled along with its bones.
-  for (const [i, n] of nodes.entries()) if (n.skin !== undefined) joints.set(i, n.skin);
+  // three.js shades a skinned mesh right only where its node is scaled along with its bones. One that a clip lets appear can have no size yet.
+  for (const [i, n] of nodes.entries()) if (n.skin !== undefined && volume(world.get(i) ?? IDENTITY)) joints.set(i, n.skin);
   const above = (node: number) => { const out = [node]; for (let at = parent.get(node); at !== undefined && !out.includes(at); at = parent.get(at)) out.push(at); return out; };
   // Skins can share a skeleton and each name only some of its top bones. All that stand side by side grow together.
-  const bonesOf = (skin: number, node: number): Part["bones"] => [...new Set([...json.skins![skin].joints, node].map(j => {
+  const bonesOf = (skin: number, node: number): Part["bones"] => [...new Set([...json.skins![skin].joints, node].filter(j => joints.has(j)).map(j => {
     const top = above(j).findLast(n => joints.has(n))!;
-    return nodes[parent.get(top) ?? -1]?.children ?? json.scenes!.find(s => s.nodes?.includes(top))?.nodes ?? [top];
+    // Scene roots can occur in several scenes with different neighbours.
+    return nodes[parent.get(top) ?? -1]?.children ?? (json.scenes?.length === 1 ? json.scenes[0].nodes : undefined) ?? [top];
   }))].map(beside => ({ tops: beside.filter(n => joints.has(n)), frame: world.get(parent.get(beside[0]) ?? -1) ?? IDENTITY }));
   /** What takes a skinned mesh's vertices to the asset's space in the rest pose: its first joint. */
   const carried = (skin: number) => {

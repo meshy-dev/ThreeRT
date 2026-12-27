@@ -96,6 +96,24 @@ test("two paints on one place of a picture get a picture each, so that a fine gr
   assert.deepEqual([left, ["Lid", "Box"].map(n => part(bytes, n).look.textured)], [[], [true, true]]);
 });
 
+test("64 identical panels need one coat, not 64 turns round the picture", async () => {
+  const pic = checks([40, 160, 60], [25, 110, 40], 64, ({ data }) => { data[3] = 0; });
+  const w = new GlbWriter(readGLB(pictured({ Lid: pic }))), j = w.json, p = j.meshes![1].primitives[0];
+  j.materials![p.material!].alphaMode = "MASK";
+  p.attributes = {
+    POSITION: w.add(Float32Array.of(0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0), "VEC3", { bounds: true, target: 34962 }),
+    TEXCOORD_0: w.add(Float32Array.of(0, 0, 1, 0, 0, 1, 1, 1), "VEC2", { target: 34962 }),
+  };
+  p.indices = w.add(Uint16Array.of(0, 1, 2, 2, 1, 3), "SCALAR", { target: 34963 });
+  j.nodes = Array.from({ length: 64 }, (_, i) => ({ name: "Tile" + i, mesh: 1, translation: [1.1 * i, 0, 0] }));
+  j.scenes![0].nodes = j.nodes.map((_, i) => i);
+  const source = w.finish(), { bytes, left } = await painted(source, [{ op: "recolor", color: "#d02020", above: 0.5 }]);
+  assert.equal(left.length, 0);
+  assert.equal(pictures(bytes) - pictures(source), 1);
+  const data = await sharp(pictureOf(bytes, "Tile0").bytes).ensureAlpha().raw().toBuffer();
+  assert.ok(data[(53 * 64 + 8) * 4] > 200);
+});
+
 test("one paint on a picture that repeats needs no places on it, also when the part's list has vertices of another part", async () => {
   const glb = readGLB(pictured({ Lid: { bytes: GREEN, extensions: { KHR_texture_transform: { scale: [9, 9] } } } })), w = new GlbWriter(glb), { attributes } = w.json.meshes![part(crate, "Lid").mesh].primitives[0];
   for (const [name, size] of [["POSITION", 3], ["NORMAL", 3], ["TEXCOORD_0", 2]] as const) { const { array } = readFloats(glb, attributes[name]); attributes[name] = w.add(Float32Array.of(...array, ...Array(size).fill(9)), `VEC${size}`, { target: 34962, bounds: size === 3 }); }
@@ -208,6 +226,22 @@ test("only what a material shows of its picture says how light the paint is", as
   }));
   assert.deepEqual([await red("MASK", 100), await red("MASK", 180, 0.6)], [208, 208], "the white is cut off");
   assert.equal(await red("OPAQUE", 0), await red("OPAQUE", 255), "the white is there, whatever its alpha is");
+});
+
+test("the light of an opaque copy does not darken a cutout on the same picture", async () => {
+  const dark = [60, 60, 60], pic = checks(dark, dark, 64, ({ data }) => {
+    for (let i = 0; i < 4096; i++) if (i % 64 >= 16) data.set([255, 255, 255, 0], i * 4);
+  });
+  const w = new GlbWriter(readGLB(pictured({ Box: pic }))), j = w.json, p = j.meshes![0].primitives[0];
+  const mask = j.materials![p.material!];
+  mask.alphaMode = "MASK";
+  j.meshes![1].primitives[0] = { ...p, material: j.materials!.push({ ...mask, alphaMode: "OPAQUE" }) - 1 };
+  j.nodes![1].translation = [2, 0, 0];
+  const src = w.finish(), red = { op: "recolor", color: "#d02020" }, both = await painted(src, [red]);
+  for (const part of ["Box", "Lid"]) {
+    const alone = await painted(src, [{ ...red, part }]);
+    assert.deepEqual(pictureOf(both.bytes, part).bytes, pictureOf(alone.bytes, part).bytes, part);
+  }
 });
 
 test("paint is as light on a floor of 400 tiles as on a single one", async () => {

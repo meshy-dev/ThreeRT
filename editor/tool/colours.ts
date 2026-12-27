@@ -70,7 +70,7 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
         // Without the picture nothing would be clear that is clear in it.
         const solid = seen.opaque || (u.own.alphaMode ?? "OPAQUE") === "OPAQUE";
         let mine = own.find(d => d.off.has(u));
-        if (!mine && some.length > 1 && (mine = inPicture(alike(u), picture, seen))) own.push(mine);
+        if (!mine && some.length > 1 && (mine = inPicture(alike(u), picture, seen, true))) own.push(mine);
         // A picture of its own comes before the corners, which lose a fine grain.
         const ways = [near, mine, solid ? flat : undefined].filter(d => d !== undefined);
         const best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
@@ -210,7 +210,7 @@ function onCorners(uses: Use[], picture: Picture, seen: Pixels): Dress {
 }
 
 /** The picture with the paint of all these on it. Undefined: they go round and round on it. */
-function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefined {
+function inPicture(uses: Use[], picture: Picture, seen: Pixels, copies = false): Dress | undefined {
   const { width: W, height: H, data } = seen, size = W * H, out = new Uint8Array(data), [first] = uses, one = first.coat.subarray(first.index[0] * 6, first.index[0] * 6 + 6);
   const made = (): Dress => ({ picture: out, off: off(uses, picture, seen, (to, _u, _i, _s, o) => { to[0] = out[o]; to[1] = out[o + 1]; to[2] = out[o + 2]; }) });
   // One paint all over needs no places, unless some parts are on a much lighter side of the picture than others. Vertices that
@@ -222,8 +222,10 @@ function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefin
     if (!bad(uses, dress).length) return dress;
     out.set(data);
   }
+  // Identical copies need only one pass over the picture. Check the result on every surface.
+  const faces = copies ? [first] : uses;
   let turns = 0;
-  for (const { uv, index } of uses) for (let t = 0; t < index.length; t += 3) {
+  for (const { uv, index } of faces) for (let t = 0; t < index.length; t += 3) {
     const [a, b, c] = [index[t] * 2, index[t + 1] * 2, index[t + 2] * 2];
     turns += Math.abs((uv[b] - uv[a]) * (uv[c + 1] - uv[a + 1]) - (uv[c] - uv[a]) * (uv[b + 1] - uv[a + 1])) / 2;
   }
@@ -238,7 +240,7 @@ function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefin
       layer[o] = Math.round(layer[o] + (Math.min(1, Math.max(0, v)) * STEPS - layer[o]) / among);
     }
   };
-  for (const [n, { uv, index }] of uses.entries()) for (let t = 0; t < index.length; t += 3) {
+  for (const [n, { uv, index }] of faces.entries()) for (let t = 0; t < index.length; t += 3) {
     const i = [index[t], index[t + 1], index[t + 2]], [ax, bx, cx] = i.map(v => uv[v * 2] * W - 0.5), [ay, by, cy] = i.map(v => uv[v * 2 + 1] * H - 0.5), d = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
     if (!d) continue;
     // Row by row, the pixels whose middle is inside: each share is a straight line along a row.
@@ -252,7 +254,7 @@ function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefin
   }
   // What is too small to have the middle of a pixel in it has its corners, where no other triangle has the pixel. A corner on
   // the edge of a picture that repeats is on the pixel of the other edge, and one between two islands on the next one's.
-  for (const [n, { uv, index }] of uses.entries()) for (let t = 0; t < index.length; t++) {
+  for (const [n, { uv, index }] of faces.entries()) for (let t = 0; t < index.length; t++) {
     const at = texel(Math.floor(uv[index[t] * 2] * W), Math.floor(uv[index[t] * 2 + 1] * H));
     if (!owner[at]) put(at, n, [index[t], 0, 0], 1, 0, 0);
   }

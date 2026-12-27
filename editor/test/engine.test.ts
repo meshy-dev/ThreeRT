@@ -396,6 +396,22 @@ test("a skeleton grows along once, wherever its top bones stand and however many
   }
 });
 
+test("scaling a skeleton shared by two scenes keeps each scene's own costume", () => {
+  const g = readGLB(bytesOf("sprout")), j = g.json;
+  j.nodes!.push({ ...j.nodes![0], name: "Other", mesh: 1 });
+  j.meshes!.push(structuredClone(j.meshes![0]));
+  j.meshes![1].primitives[0].material = j.materials!.push({ pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1] } }) - 1;
+  j.scenes = [{ nodes: [1, 0] }, { nodes: [1, 5] }];
+  j.scene = 1;
+  let bytes = writeGLB(g);
+  for (const height of [2, 0.7]) {
+    const { before, after } = edit(bytes, { add: [{ op: "scale", height }] });
+    const { nodes, scenes } = readGLB(bytes = saveModel(bytes, before, after)).json;
+    const meshes = (i: number): number[] => nodes![i].mesh === undefined ? (nodes![i].children ?? []).flatMap(meshes) : [i];
+    assert.deepEqual(scenes!.map(s => s.nodes!.flatMap(meshes)), [[0], [5]]);
+  }
+});
+
 test("what stands on a leaning part goes along, upright", () => {
   // The mushroom's cap reaches down over the top of its stem.
   for (const [asset, part, above] of [["lantern", "Post", ["Lamp", "Cap"]], ["mushroom", "Stem", ["Cap"]]] as const) {
@@ -669,6 +685,19 @@ test("an animated object that was scaled has its new size in the file, and its s
   w.json.meshes![0].primitives[0].targets = [{ NORMAL: w.add(new Float32Array(was.parts[0].normal.length).fill(0.5), "VEC3", { target: 34962 }) }];
   const face = w.finish(), big = edit(face, { add: [{ op: "scale", size: 2 }, { op: "twist" }] });
   assert.ok(loadModel(saveModel(face, big.before, big.after)).parts[0].targets[0].NORMAL.every(v => v === 0.5), "the normals of a morph target");
+});
+
+test("a skinned mesh can appear from a holder scaled to zero in the first frame", () => {
+  const w = new GlbWriter(readGLB(bytesOf("sprout"))), j = w.json;
+  j.nodes!.push({ name: "Holder", scale: [0, 0, 0], children: [0] });
+  j.scenes![0].nodes = [1, 5];
+  const input = w.add(Float32Array.of(0, 1), "SCALAR", { bounds: true }), output = w.add(Float32Array.of(0, 0, 0, 1, 1, 1), "VEC3", {});
+  const clip = { samplers: [{ input, output, interpolation: "STEP" }], channels: [{ sampler: 0, target: { node: 5, path: "scale" } }] };
+  j.animations!.push(clip);
+  const src = w.finish(), { before, after } = edit(src, { add: [{ op: "scale", height: 2 }] });
+  const { nodes, animations } = readGLB(saveModel(src, before, after)).json;
+  assert.deepEqual(animations!.at(-1), clip);
+  assert.equal(nodes!.find(n => n.children?.includes(1))!.name, "Scale");
 });
 
 test("a skeleton that stands askew grows edit after edit without a sheared node, which no program shows", () => {
