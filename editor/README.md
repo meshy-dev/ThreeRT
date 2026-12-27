@@ -56,7 +56,7 @@ An export is an ordinary GLB. What the edit does not mention comes out as it wen
 source, byte for byte. A file of that name with something else in it is not written over.
 
 New colours cover the hue of a picture and leave its light and dark, so the grain of the wood still shows. glTF can only
-multiply a colour with a picture. So the export paints the picture itself, once for all parts that share it, or leaves it out
+multiply a colour with a picture. So the export paints the picture itself, once for all painted parts on it, or leaves it out
 and colours the corners where many places share one spot of a palette ([colours.ts](tool/colours.ts)). Where neither works,
 the colour stays a tint of the picture, and a warning names the part. That is so for paint on some of a wall whose bricks
 repeat, and for a picture that is compressed for graphics cards (KTX2). Painting a picture of 4096 x 4096 on a million

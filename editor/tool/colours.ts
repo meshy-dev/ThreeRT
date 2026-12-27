@@ -20,7 +20,7 @@ const REPEATS = 64;
 
 interface Pixels { width: number; height: number; data: Uint8Array; opaque: boolean }
 /** A primitive with a picture. For each corner three numbers of what tints the picture, and three of the paint over it. */
-interface Use { prim: GltfPrimitive; /** Only of one with paint. */ part?: Part; index: ArrayLike<number>; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
+interface Use { prim: GltfPrimitive; part: Part; index: ArrayLike<number>; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
 /** What a use gets: a picture with the paint in it, or a colour for each corner and no picture. `off`: on how much of its
  *  surface that shows. */
 interface Dress { picture?: Uint8Array; corners?: Map<Use, Float32Array>; off: Map<Use, number> }
@@ -37,11 +37,12 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
   if (!coats.length) return { bytes: file, left: [] };
   const glb = readGLB(file), w = new GlbWriter(glb), { json } = w, left: string[] = [], prims = (json.meshes ?? []).flatMap(m => m.primitives);
   const over = new Map(coats.map(p => [json.meshes![json.nodes![p.node].mesh!].primitives[p.primitive], p] as const));
-  const keep = (some: GltfPrimitive[], why: string) => { for (const n of new Set(some.flatMap(p => over.get(p)?.name ?? []))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
-  // Materials that use one picture in the same way get one new picture together, or a file would have a copy for each.
+  const keep = (some: GltfPrimitive[], why: string) => { for (const n of new Set(some.map(p => over.get(p)!.name))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
+  // Materials that use one picture in the same way get one new picture together, or a file would have a copy for each. Parts
+  // without paint are not in it: they keep their picture, their material and their vertex colours.
   const groups: { picture: Picture; wear: GltfPrimitive[] }[] = [], use = ({ info, sampler }: Picture) => ({ ...info, index: 0, sampler });
-  for (const material of new Set(prims.filter(p => over.has(p)).map(p => p.material))) {
-    const wear = prims.filter(p => p.material === material), picture = pictureIn(glb, material ?? -1);
+  for (const material of new Set([...over.keys()].map(p => p.material))) {
+    const wear = [...over.keys()].filter(p => p.material === material), picture = pictureIn(glb, material ?? -1);
     // Without a picture the colours of the corners say it all.
     if (!picture) continue;
     if (typeof picture === "string") { keep(wear, `its picture ${picture}`); continue; }
@@ -51,14 +52,10 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
   for (const { picture, wear } of groups) {
     const seen = await decode(picture.bytes);
     if (!seen) { keep(wear, "its picture can't be read"); continue; }
-    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, seen, p, over.get(p))), all = uses.filter(u => u !== undefined), mine = all.filter(u => u.part);
+    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, seen, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
     keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
-    if (!mine.length) continue;
-    const dressed = new Map<Use, Dress>();
-    // One picture for all that have it. Else one for those with paint, and the others keep theirs.
-    let some = all, near = all.length === wear.length ? inPicture(all, picture, seen) : undefined;
-    if (mine.length < wear.length && bad(all, near).length) near = inPicture(some = mine, picture, seen);
-    const rest = bad(some, near);
+    if (!some.length) continue;
+    const dressed = new Map<Use, Dress>(), near = inPicture(some, picture, seen), rest = bad(some, near);
     for (const u of some) if (!rest.includes(u)) dressed.set(u, near!);
     if (rest.length) {
       const tint = off(rest, picture, seen, (to, u, i, s, o) => { const c = coatAt(u, i, s); shown(to, 0, seen.data, o, [c[0] + c[3], c[1] + c[4], c[2] + c[5], 0, 0, 0], 0, 1, 1); });
@@ -70,7 +67,7 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
         const best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
         if (way) dressed.set(u, way);
         // As a tint all of the paint can be lost, however little it is, such as the snow on a tall tower.
-        if (far > MUCH * (way ? 1 : covered.get(u)!)) left.push(`${u.part!.name}: its picture repeats, or is too coarse for the paint. In other programs about ${Math.ceil(far * 100)} % of it has another colour than here`);
+        if (far > MUCH * (way ? 1 : covered.get(u)!)) left.push(`${u.part.name}: its picture repeats, or is too coarse for the paint. In other programs about ${Math.ceil(far * 100)} % of it has another colour than here`);
       }
     }
     for (const dress of new Set(dressed.values())) {
@@ -110,8 +107,8 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 }
 
 /** Undefined: it can't be told which places of the picture are on it. */
-function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, prim: GltfPrimitive, part?: Part): Use | undefined {
-  const { attributes: a, extensions } = prim, over = part?.paint, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
+function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, prim: GltfPrimitive, part: Part): Use | undefined {
+  const { attributes: a, extensions } = prim, over = part.paint!, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
   if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined || shift?.rotation) return;
   try {
     const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : readAccessor(glb, prim.indices).array;
@@ -119,7 +116,7 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
     const color = a.COLOR_0 === undefined ? undefined : readFloats(glb, a.COLOR_0), base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1];
     const coat = new Float32Array(count * 6), alpha = color?.size === 4 ? Float32Array.from({ length: count }, (_, i) => color.array[i * 4 + 3]) : undefined;
     for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) {
-      const all = color ? color.array[i * color.size + k] : 1, share = over ? Math.min(all, over[i * 3 + k]) : 0;
+      const all = color ? color.array[i * color.size + k] : 1, share = Math.min(all, over[i * 3 + k]);
       coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
     }
     const use: Use = { prim, part, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 1 }, texel = texels(sampler, seen);

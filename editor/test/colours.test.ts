@@ -134,6 +134,15 @@ test("a part that shares its material with a painted one keeps its look, also wh
   assert.ok(Buffer.from(pictureOf(bytes, "Box").bytes).equals(GREEN));
 });
 
+test("a part beside a painted one keeps its half of the atlas, its material and its vertex colours", async () => {
+  const w = new GlbWriter(readGLB(placed(pictured({ Lid: GREEN }), (v, i, name) => i & 1 ? side(v, i) : (side(v, i) + (name === "Box" ? 1 : 0)) / 2))), [box, lid] = ["Box", "Lid"].map(n => w.json.meshes![part(crate, n).mesh].primitives[0]);
+  box.material = lid.material;
+  box.attributes.COLOR_0 = w.add(new Float32Array(24 * 4).fill(1), "VEC4", { target: 34962 });
+  const { bytes } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), { json } = readGLB(bytes);
+  assert.deepEqual([json.meshes![part(crate, "Box").mesh].primitives[0], json.materials![box.material!]], [box, w.json.materials![box.material!]]);
+  assert.ok(share(await seen(bytes, "Lid"), isRed) > 0.2);
+});
+
 test("what is clear in the picture stays clear, and never goes on the corners", async () => {
   const holes = checks([40, 160, 60], [25, 110, 40], 64, ({ data }) => { for (let i = 3; i < data.length / 2; i += 4) data[i] = 0; });
   const leaves = material(pictured({ Lid: holes }), m => { if (m.pbrMetallicRoughness?.baseColorTexture) m.alphaMode = "MASK"; }), { tinted, bytes } = await painted(leaves, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]);
