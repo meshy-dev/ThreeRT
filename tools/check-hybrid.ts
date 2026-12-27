@@ -1170,7 +1170,8 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("texture-levels", /texture level checks passed/);
   // On the left the camera sees a panel, on the right a mirror shows one like it. A quarter of a level is the least step.
   for (const name of ["far", "far-perspective", "far-nearest", "far-nearest-perspective", "seam", "seam-perspective", "seam-mirrored",
-    "seam-mirrored-perspective", "leaning", "cutout", "sheet", "nodes", "nodes-perspective", "uneven", "uneven-perspective", "posed",
+    "seam-mirrored-perspective", "leaning", "cutout", "sheet", "nodes", "nodes-perspective",
+    "nodes-cutout", "nodes-cutout-own", "nodes-cutout-leaning", "nodes-sheet", "nodes-sheet-own", "uneven", "uneven-perspective", "posed",
     "posed-perspective", "second", "second-perspective", "second-leaning", "second-cutout", "second-nodes", "second-nodes-perspective",
     "second-uneven", "second-uneven-perspective", "second-posed", "second-bump", "second-bump-perspective", "sprite", "sprite-perspective",
     "sprite-map", "sprite-sheet", "sprite-sheet-perspective", "points", "levels", "levels-perspective", "levels-perspective-enlarged",

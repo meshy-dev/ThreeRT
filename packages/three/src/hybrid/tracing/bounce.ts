@@ -98,12 +98,13 @@ function mapChannels(m: Surface) {
 }
 
 // A secondary ray may estimate a surface footprint for shading. The same
-// estimate cannot safely decide whether a ray passes through a cutout.
+// estimate cannot safely decide whether a ray passes through a cutout,
+// which only gets the levels of its textures from it, like in the view.
 function hitOptions(m:Surface, visibilityOnly:boolean) {
   const opaque = !hasCutout(m) && !m.transparent && !m.maskNode && !m.maskShadowNode &&
     !m.opacityNode && !m.alphaToCoverage && m.blending !== THREE.CustomBlending;
   return {extraParameters:true, extraResources:true,
-    surfaceFootprint:opaque || (!visibilityOnly && m.opacityNode ? "rgb" as const : false)};
+    surfaceFootprint:opaque || (!visibilityOnly && (m.opacityNode ? "rgb" as const : "levels" as const))};
 }
 
 export function missingCoverage(fn?:TSLMaterial) {

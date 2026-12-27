@@ -517,6 +517,10 @@ export interface CompiledParticleFunction {
   own: boolean;
 }
 
+/** What a hit knows of the pixel: enough for the "levels" of textures, or also to estimate the derivatives of pure
+ * position and attribute expressions. "rgb" confines these to RGB independent of an explicit opacity graph. */
+export type SurfaceFootprint = boolean | "rgb" | "levels";
+
 /** What a compile is told of the object the material is on. */
 export interface NodeMaterialContext {
   /** Hit program for the native WebGPU secondary pass, using its texture
@@ -527,9 +531,7 @@ export interface NodeMaterialContext {
     extraParameters?: boolean;
     /** Extended texture table and read-only WebGPU storage bindings for secondary surfaces. */
     extraResources?: boolean;
-    /** Estimate derivatives of pure position and attribute expressions.
-     * "rgb" confines this to RGB independent of an explicit opacity graph. */
-    surfaceFootprint?: boolean | "rgb";
+    surfaceFootprint?: SurfaceFootprint;
     unavailable?: ReadonlySet<import("three").Texture>;
     /** Whether the device filters textures of 32-bit floats. */
     float32Filterable?: boolean;

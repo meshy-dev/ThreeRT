@@ -465,7 +465,7 @@ export class HitBuilder extends Builder {
           return [at(0), at(1)];
         };
       }
-      if (this.hybrid && this.kind === "hit" && !this.directInputs && (this.carries || overrides.footprint))
+      if (this.hybrid && this.kind === "hit" && !this.directInputs && (this.carries || mode))
         overrides.pixel = name => this.pixel(name);
       if (this.hybrid && !this.carries && this.kind === "hit") overrides.vertexNormal = () => vertexNormal(this);
       overrides.vertexStage = this.binds;
