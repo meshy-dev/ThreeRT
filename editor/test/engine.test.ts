@@ -147,6 +147,15 @@ test("a file that can't be edited is refused with the reason, and only its bad m
   assert.throws(() => loadModel(bytesOf("crate").subarray(0, 2000)), /cut short/);
 });
 
+test("a file with a compressed copy of its data beside the plain one can be edited, and no loader prefers the old copy", () => {
+  const glb = readGLB(bytesOf("crate")), packed = { EXT_meshopt_compression: { buffer: 0 } };
+  glb.json.extensionsUsed = Object.keys(packed);
+  for (const v of glb.json.bufferViews!) Object.assign(v, { extensions: packed });
+  const source = writeGLB(glb), before = loadModel(source), after = evaluate(before, applyPlan([], { add: [{ op: "scale", part: "Lid", height: 2 }] }, ["Box", "Lid"])).model;
+  const { meshes, accessors, bufferViews } = readGLB(saveModel(source, before, after)).json;
+  assert.deepEqual(meshes!.map(({ primitives: [p] }) => "extensions" in bufferViews![accessors![p.attributes.POSITION].bufferView!]), [true, false], "Box, Lid");
+});
+
 test("a step works on what is the top for its own way up", () => {
   const model = loadModel(bytesOf("rock")), flat = (up: Vec3) => evaluate(model, applyPlan([], { add: [{ op: "flatten", amount: 1 }] }, ["Rock"], { up })).model;
   const high = (m: Model, k: number) => { const p = m.parts[0].position; let v = -Infinity; for (let i = k; i < p.length; i += 3) v = Math.max(v, p[i]); return v; };

@@ -172,8 +172,8 @@ export function loadModel(source: Uint8Array | Glb): Model {
     const { joints: [first], inverseBindMatrices: back } = json.skins![skin], at = world.get(first) ?? IDENTITY;
     return first === undefined ? undefined : back === undefined ? at : multiply(at, readFloats(glb, back).array.subarray(0, 16));
   };
-  // Not every program that compresses a file lists that as required, and a skeleton is compressed along with its mesh.
-  const packed = json.extensionsUsed?.some(e => /meshopt/.test(e));
+  // A second buffer is one that a decoder has to fill, also for a skeleton. Not every program lists that as required.
+  const meshopt = (list?: string[]) => list?.some(e => /meshopt/.test(e)), packed = meshopt(json.extensionsRequired) || meshopt(json.extensionsUsed) && json.bufferViews?.some(v => v.buffer);
   const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
   const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
