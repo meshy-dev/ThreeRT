@@ -123,8 +123,8 @@ fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f)
 }
 
 /** The tables of the materials, for whatever a ray hits. */
-export const tablesWGSL = (textures: number | "table", packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
-${hitRowsWGSL(groups)}
+export const tablesWGSL = (textures: number | "table", packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean, fades: boolean) => /* wgsl */ `
+${hitRowsWGSL(groups, fades)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}
 @group(0) var<storage, read> properties: array<Material>;
@@ -197,6 +197,8 @@ export interface PathLayout {
   decals: boolean;
   layers: boolean;
   soft: boolean;
+  /** An object of a batch can be less opaque than its material. */
+  fades: boolean;
   physicalFlags: number;
   sceneFog: boolean;
   localMedia: number;
@@ -211,7 +213,7 @@ export interface PathLayout {
 export function pathsWGSL(layout: PathLayout, use: PathUse) {
   const {
     surfaces, decalSurfaces, volumes, lights: lightCases, directs: directCases, outputs: outputCases, candidates, solidCandidates,
-    decals, layers, soft, physicalFlags, sceneFog, localMedia, finiteLightSpecular, sharesRadiance, bounces, reflected,
+    decals, layers, soft, fades, physicalFlags, sceneFog, localMedia, finiteLightSpecular, sharesRadiance, bounces, reflected,
   } = layout;
   const queued = use === "queue", receivers = queued || use === "receivers";
   // Neither the shortcuts of the reflections nor their counters are for any other ray.
@@ -526,7 +528,8 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     var coverage = 1.0;
     if (sheet || (u32(row.inputs.w) & 2u) != 0u) {
       setChannels(row,resolved.triangle,hit.barycentrics);
-      coverage = saturate(instanceOpacity(row) * m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r);
+      let vertexAlpha = ${fades ? "instanceOpacity(row)" : "select(1.0,-1.0-row.optics.w,sheet && row.optics.w < 0.0)"};
+      coverage = saturate(vertexAlpha * m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r);
       ${layers ? `if (sheet) {
         lastSheet = hit.t;
         if (coverage <= 0.0 && row.optics.z < 17.0) { continue; }

@@ -99,9 +99,15 @@ export class BatchedObjects {
   private matrixVersion = -1;
   private colors?: THREE.DataTexture;
   private colorVersion = -1;
+  private fades = false;
 
   constructor(source: THREE.BatchedMesh) {
     this.source = source;
+  }
+
+  /** Whether the objects have a colour, and an opacity with it. */
+  get tinted() {
+    return !!(this.source as Batched)._colorsTexture;
   }
 
   /** Before its material and its geometry are looked at. */
@@ -165,8 +171,8 @@ export class BatchedObjects {
     return parts;
   }
 
-  /** After `ranges`, with the one section of the material. */
-  place(section: DrawSection, mixedGlass: boolean) {
+  /** After `ranges`, with the one section of the material. `fades`: its opacity matters. */
+  place(section: DrawSection, mixedGlass: boolean, fades: boolean) {
     const { parts, byId, infos, shapes, revisions, mesh } = this;
     const { _instanceInfo: objects, _matricesTexture: matrices, _colorsTexture: colors } = this.source as Batched;
     const flags = sectionFlags(section, false, mixedGlass);
@@ -185,7 +191,7 @@ export class BatchedObjects {
     }
     let tints = mesh.instanceColor as ObjectColors | null, rgba: Float32Array | undefined;
     if (!colors) mesh.instanceColor = tints = null;
-    else if (this.colors !== colors || this.colorVersion !== colors.version || (tints?.count ?? 0) < n) {
+    else if (this.colors !== colors || this.colorVersion !== colors.version || this.fades !== fades || (tints?.count ?? 0) < n) {
       rgba = colors.image.data as Float32Array;
       if (!tints || tints.count < n) mesh.instanceColor = tints = new ObjectColors(mesh.instanceMatrix.count, tints ?? undefined);
       const rgb = tints.array as Float32Array;
@@ -194,6 +200,7 @@ export class BatchedObjects {
       this.colorVersion = colors.version;
     }
     this.colors = colors ?? undefined;
+    this.fades = fades;
 
     const to = mesh.instanceMatrix.array as Float32Array;
     if (all) to.set(from.subarray(0, n * 16));
@@ -202,10 +209,10 @@ export class BatchedObjects {
     this.reshaped = false;
     for (let i = 0; i < n; i++) {
       const info = objects[i], part = info.visible && info.active ? byId[info.geometryIndex] : undefined;
-      const faded = !!rgba && rgba[i * 4 + 3] !== tints!.alphas[i];
+      const alpha = fades && rgba ? rgba[i * 4 + 3] : 1, faded = !!rgba && alpha !== tints!.alphas[i];
       const other = info !== infos[i] || part !== shapes[i] || !!part?.edited || faded;
       if (other) {
-        if (faded) tints!.alphas[i] = rgba![i * 4 + 3];
+        if (faded) tints!.alphas[i] = alpha;
         infos[i] = info;
         shapes[i] = part;
         revisions[i] = (revisions[i] ?? 0) + 1;

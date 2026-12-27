@@ -903,7 +903,8 @@ export class SceneDraws {
     // Each object of a batch has the section of its shape.
     const sections = preview || batched ? undefined : sectionPacket(source, parts, mixedGlass, previous);
     if (sections && sections !== previous) this.sections.set(owner, sections);
-    if (batched && !preview) batched.place(parts[0], mixedGlass);
+    const fades = !!batched?.tinted && (layers || glass || masked);
+    if (batched && !preview) batched.place(parts[0], mixedGlass, fades);
     let geometry = source;
     let deformed: ReturnType<DeformationPass["add"]>;
     const first = parts[0].traced as Surface;
@@ -1009,6 +1010,7 @@ export class SceneDraws {
       }
     }
     if (layers && mask) hits.layers = true;
+    if (fades && mask) hits.fades = true;
     if (tinted) hits.tintedShadows = true;
     if (participates && (layers || masked || (glass && opaque) || (decals && (glass || opaque))))
       hits.candidates = true;

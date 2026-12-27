@@ -188,9 +188,13 @@ async function fades(renderer: T.WebGPURenderer, camera: T.Camera) {
     const pass = createHybridPass(renderer, {
       rayScale: 1, reflectionSamples: 1, diffuseSamples: 0, aoSamples: 0, maxTransparentLayers: 6, denoiser: "off",
     });
-    // The last step changes nothing but how opaque they are.
-    for (const [step, opacities] of [[0.3, 0.7, 1], [0.8, 0.2, 0.55], [1, 1, 1]].entries()) {
+    // A step changes nothing but how opaque they are. Before the last one the materials stop to look at it.
+    for (const [step, opacities] of [[0.3, 0.7, 1], [0.8, 0.2, 0.55], [1, 1, 1], [0.3, 0.7, 0.4], [0.3, 0.7, 0.4]].entries()) {
       for (const objects of all) opacities.forEach((opacity, i) => objects.tint(i, [0xd84040, 0x40b050, 0x4060d8][i]!, opacity));
+      if (step === 4) scene.traverse(o => {
+        const { material } = o as T.Mesh;
+        if (material) Object.assign(material, { transparent: false, alphaTest: 0, needsUpdate: true });
+      });
       await next();
       pass.render(scene, camera);
       check(pass.stats.active && !pass.stats.skippedMeshes, `${way} fade ${step}: ${pass.stats.rasterReason} ${pass.stats.skippedMeshes}`);
