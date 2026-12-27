@@ -75,7 +75,8 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
   answer warns of it.
-- Parts that are compressed with Draco or meshopt can't be edited. `list` and `show` name them.
+- Parts that are compressed with Draco or meshopt can't be edited, unless the file also has a plain copy of them. `list`
+  and `show` name them.
 - Sizes are shares of the whole object. Where a whole landscape is one mesh, a thin layer of snow can come out metres deep.
   The value `thickness` helps.
 - The surface and the picture that an edit replaced stay in the exported file, unused, so it is larger than it has to be.
