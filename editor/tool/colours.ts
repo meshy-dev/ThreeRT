@@ -59,7 +59,8 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
     keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
     if (!some.length) continue;
     // Planks that differ only in their size are measured and painted together, or each would get a picture of its own.
-    const alike = (u: Use) => some.filter(o => isDeepStrictEqual([o.uv, o.index, o.coat], [u.uv, u.index, u.coat])), own: Dress[] = [];
+    const kind = ({ own: m, alpha, uv, index, coat }: Use) => [m.alphaMode, m.alphaCutoff, m.pbrMetallicRoughness?.baseColorFactor?.[3], alpha, uv, index, coat];
+    const alike = (u: Use) => some.filter(o => isDeepStrictEqual(kind(o), kind(u))), own: Dress[] = [];
     for (const u of some) if (!u.gain) lighten(alike(u), picture, seen);
     const dressed = new Map<Use, Dress>(), near = inPicture(some, picture, seen), rest = bad(some, near);
     for (const u of some) if (!rest.includes(u)) dressed.set(u, near!);
