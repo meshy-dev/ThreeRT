@@ -560,11 +560,10 @@ function lit(job: Job) {
   return limbsOf(job).filter(l => !l.part.look.unlit);
 }
 
-/** Says when an animation will not fit the new shape: joints and hinges stay where the file has them. `bonesFollow`:
- *  the skeleton has grown along, where it has one place to do so. */
+/** Says when an animation will not fit the new shape: hinges stay where the file has them, and bones unless `bonesFollow`. */
 function stiff(job: Job, bonesFollow = false) {
   const names = (limbs: Limb[]) => [...new Set(limbs.map(l => l.part.name))].slice(0, 3).join(", "), limbs = limbsOf(job);
-  const boned = limbs.filter(l => l.part.bones ? !bonesFollow : l.part.skinned), hinged = job.body.limbs.length > 1 ? limbs.filter(l => l.part.hinged) : [];
+  const boned = limbs.filter(l => l.part.bones && !bonesFollow), hinged = job.body.limbs.length > 1 ? limbs.filter(l => l.part.hinged) : [];
   if (boned.length) job.warn(`bones move ${names(boned)}, and they stay where they were, so the animation may bend the new shape in odd places`);
   if (hinged.length) job.warn(`the file's animation moves ${names(hinged)} around a point that stays where it was`);
 }

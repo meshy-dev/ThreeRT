@@ -21,8 +21,8 @@ export interface Part {
   /** From the vertex data's own space to the asset's. */
   toAsset: number[];
   skinned: boolean;
-  /** Bones move it: the nodes at the top of their skeleton, and the space those stand in, from there to the asset's. */
-  bones?: { tops: number[]; frame: number[] };
+  /** Bones move it. For each node with top bones of the skeleton: those, and what takes that node's space to the asset's. */
+  bones?: { tops: number[]; frame: number[] }[];
   /** The file's animation turns or moves its node. */
   hinged?: boolean;
   /** How far the whole animated object has been scaled, in the asset's space. The vertices here include it. A file has to
@@ -162,10 +162,11 @@ export function loadModel(source: Uint8Array | Glb): Model {
   const parent = new Map(nodes.flatMap((n, i) => (n.children ?? []).map(c => [c, i] as const))), joints = new Map<number, number>();
   for (const [i, s] of (json.skins ?? []).entries()) for (const j of s.joints) joints.set(j, i);
   const above = (node: number) => { const out = [node]; for (let at = parent.get(node); at !== undefined && !out.includes(at); at = parent.get(at)) out.push(at); return out; };
-  const bonesOf = (skin: number): Part["bones"] => {
-    const tops = [...new Set(json.skins![skin].joints.map(j => above(j).findLast(n => joints.has(n))!))], [over] = tops.map(t => parent.get(t));
-    if (tops.every(t => parent.get(t) === over)) return { tops, frame: over === undefined ? IDENTITY : world.get(over) ?? IDENTITY };
-  };
+  // Skins can share a skeleton and each name only some of its top bones. All that stand side by side grow together.
+  const bonesOf = (skin: number): Part["bones"] => [...new Set(json.skins![skin].joints.map(j => {
+    const top = above(j).findLast(n => joints.has(n))!;
+    return nodes[parent.get(top) ?? -1]?.children ?? json.scenes!.find(s => s.nodes?.includes(top))?.nodes ?? [top];
+  }))].map(beside => ({ tops: beside.filter(n => joints.has(n)), frame: world.get(parent.get(beside[0]) ?? -1) ?? IDENTITY }));
   /** What takes a skinned mesh's vertices to the asset's space in the rest pose: its first joint. */
   const carried = (skin: number) => {
     const { joints: [first], inverseBindMatrices: back } = json.skins![skin], at = world.get(first) ?? IDENTITY;
@@ -255,9 +256,8 @@ const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.str
 
 /** The scale of a whole animated object as matrices for right above its skeleton's top bones, from the inside out. One is
  *  enough unless the skeleton stands askew. A node can't be sheared, so then one turns it upright and one turns it back. */
-function aboveBones({ bones, stretch, name }: Part): number[][] {
-  if (!bones || !stretch) return [];
-  const { frame } = bones, back = invert(frame), one = multiply(multiply(back, stretch), frame), three = [frame, stretch, back];
+function aboveBones(stretch: number[], frame: number[], name: string): number[][] {
+  const back = invert(frame), one = multiply(multiply(back, stretch), frame), three = [frame, stretch, back];
   const sheared = (m: number[]) => { const [x, y, z] = [0, 4, 8].map(k => normalize(m.slice(k, k + 3))); return [[x, y], [y, z], [z, x]].some(([a, b]) => Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) > 1e-6); };
   if (!sheared(one)) return [one];
   if (three.some(sheared)) throw new Error(`The skeleton of ${name} stands at an angle at which a file can't have it only taller or wider. Scale it by size instead`);
@@ -300,16 +300,16 @@ export function saveModel(source: Uint8Array, before: Model, after: Model): Uint
   const elsewhere = new Set((glb.json.nodes ?? []).flatMap((n, i) => n.mesh === undefined ? [] : glb.json.meshes![n.mesh].primitives.filter((_, k) => !ids.has(`${i}/${k}`)).map(p => p.material)));
   const scaled = new Set<number>();
   for (const edited of changed) {
-    const was = before.parts.find(p => p.id === edited.id)!, part = unstretched(edited, was), matrices = aboveBones(edited);
-    if (matrices.length && !scaled.has(part.bones!.tops[0])) {
-      const { tops } = part.bones!, first = json.nodes!.length;
+    const was = before.parts.find(p => p.id === edited.id)!, part = unstretched(edited, was);
+    for (const { tops, frame } of part.stretch && part.bones || []) if (!scaled.has(tops[0])) {
+      const first = json.nodes!.length;
       let over = tops;
-      for (const matrix of matrices) over = [json.nodes!.push({ name: "Scale", matrix, children: over }) - 1];
+      for (const matrix of aboveBones(part.stretch!, frame, part.name)) over = [json.nodes!.push({ name: "Scale", matrix, children: over }) - 1];
       for (const list of [...json.nodes!.slice(0, first).map(n => n.children), ...(json.scenes ?? []).map(n => n.nodes)]) {
         const at = list?.indexOf(tops[0]) ?? -1;
         if (at >= 0) list!.splice(0, list!.length, ...list!.flatMap((n, i) => i === at ? over : tops.includes(n) ? [] : [n]));
       }
-      for (const t of tops) scaled.add(t);
+      scaled.add(tops[0]);
     }
     let mesh = newMesh.get(part.node);
     if (mesh === undefined) {

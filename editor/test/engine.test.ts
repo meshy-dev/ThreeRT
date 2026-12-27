@@ -363,10 +363,10 @@ test("a part gets a new form without bending what only touches it", () => {
   assert.ok(joined(after) >= 25, `${joined(after)} points are still shared`);
 });
 
-/** Two boxes on two bones, which stand in the scene or in nodes of their own. */
-const animated = (nodes: number) => file([{ name: "Body", ...box(2, 1, [0, 0.5, 0]), node: { skin: 0 } }, { name: "Head", ...box(2, 1, [0, 1.5, 0]), node: { skin: 0 } }], w => {
+/** Two boxes on two bones, which stand in the scene or in nodes of their own. `skins`: 2 when the first has only one of them. */
+const animated = (nodes: number, skins = 1) => file([{ name: "Body", ...box(2, 1, [0, 0.5, 0]), node: { skin: 0 } }, { name: "Head", ...box(2, 1, [0, 1.5, 0]), node: { skin: skins - 1 } }], w => {
   const list = w.json.nodes!, bones = [0, 1].map(i => list.push({ name: "bone" + i }) - 1), roots = Array.from({ length: nodes }, (_, i) => list.push({ name: "rig" + i, children: nodes === 1 ? bones : [bones[i]] }) - 1);
-  w.json.skins = [{ joints: bones }];
+  w.json.skins = skins === 1 ? [{ joints: bones }] : [{ joints: [bones[0]] }, { joints: [bones[1], bones[0]] }];
   w.json.scenes![0].nodes!.push(...roots.length ? roots : bones);
 });
 
@@ -375,10 +375,16 @@ test("the pieces of an animated body stay sewn together", () => {
   assert.equal(joined(after), joined(before));
 });
 
-test("a skeleton that can't grow along is named", () => {
-  for (const nodes of [0, 1]) assert.equal(edit(animated(nodes), { add: [{ op: "scale", size: 2 }] }).warnings, "");
-  assert.match(edit(animated(2), { add: [{ op: "scale", size: 2 }] }).warnings, /bones move Body, Head/);
-  assert.equal(edit(animated(2), { add: [{ op: "scale", size: 1 }] }).warnings, "");
+test("a skeleton grows along once, wherever its top bones stand and however many skins share them", () => {
+  for (const nodes of [0, 1, 2]) for (const skins of [1, 2]) {
+    let bytes = animated(nodes, skins);
+    // The second edit is one of the first one's export.
+    for (const more of [{ height: 2 }, { width: 1.5 }]) {
+      const { before, after, warnings } = edit(bytes, { add: [{ op: "scale", ...more }] }), saved = loadModel(bytes = saveModel(bytes, before, after));
+      assert.equal(warnings, "");
+      for (const part of ["Body", "Head"]) assert.deepEqual(highest(saved, part), highest(after, part), `${part}, ${nodes} nodes, ${skins} skins`);
+    }
+  }
 });
 
 test("what stands on a leaning part goes along, upright", () => {
