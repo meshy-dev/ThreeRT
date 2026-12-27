@@ -343,7 +343,7 @@ fn gatherCells(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 const airRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.tinted))}
+${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}

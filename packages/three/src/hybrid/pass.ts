@@ -549,7 +549,7 @@ export class VisibilityPass {
       textures: view.hits.textures,
       guides: Number(origins) + Number(guide) + this.samplingPlan.historyTextures,
       // The shadows, the diffuse and the specular light, and the color of the shadows.
-      outputs: 3 + Number(view.hits.tintedShadows && stats.lights > 0),
+      outputs: 3 + Number(view.hits.shadowTint === "color" && stats.lights > 0),
     }, !!preview);
     if (!preview) {
       // Adding a display-only guide, a motion attachment or meshlet IDs

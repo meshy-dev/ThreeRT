@@ -11,7 +11,7 @@ import { pathsWGSL, shadeWGSL, tablesWGSL, type PathLayout } from "./paths.ts";
 import type { PathUse } from "../view/program.ts";
 import type { Decal } from "../scene/decals.ts";
 import { customBlendCode } from "../scene/blend.ts";
-import { coverageWGSL } from "../materials/alpha.ts";
+import { coverageWGSL, type ShadowTint } from "../materials/alpha.ts";
 import { transmits, nodeCoverage, cutout as hasCutout, type BlendLayer } from "../scene/sections.ts";
 import { problem, type HybridDraw, type HybridInspector, type HybridIssue } from "../materials/diagnostics.ts";
 import { physicalCoordinates, physicalMaps, physicalProperties, propertyFloats, spectral, storeVec4 } from "../materials/physical.ts";
@@ -169,6 +169,11 @@ export class BounceMaterials {
   solidCandidates = false;
   layers = false;
   tintedShadows = false;
+  /** Shadows have a color where Three gives them one. */
+  get shadowTint(): ShadowTint {
+    if (!this.tintedShadows) return "none";
+    return (this.frame.renderer as THREE.WebGPURenderer).shadowMap.transmitted ? "color" : "gray";
+  }
   /** The rays read the environment even though they shade nothing (lighting/occlusion.ts). */
   sky = false;
   decals = false;

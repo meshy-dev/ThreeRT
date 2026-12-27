@@ -295,7 +295,8 @@ if (!log.includes("hardware ray queries: true")) {
     ["red order node","red"],["green","green"],["add","add"],["four empty","four"],
     ["clear ignored node-clear backface","clear"],["sprite points","spark"],
     ["sprite-ui sprite-screen moved","blue"],["shadow","shadow"],["shadow-one","shadow-one"],
-    ["half","half"],["half-one","half-one"]
+    ["half","half"],["half-one","half-one"],
+    ["gray","gray"],["gray-one","gray-one"]
   ]) {
     const expected = PNG.sync.read(readFileSync(file("layer-"+ref+"-ref")));
     for (const label of cases.split(" ")) {

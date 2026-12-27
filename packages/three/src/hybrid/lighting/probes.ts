@@ -760,7 +760,7 @@ fn gatherProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_i
 
 /** The probes on the screen and in the world: where they stand, their rays, and what they share of their light. */
 const probeRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("probes", view.materialBinning), shadowQuery(!!view.coverage, view.tinted))}
+${raysWGSL(view.paths!("probes", view.materialBinning), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${lightPastWGSL}
 ${previousPoseWGSL(view.deformed)}

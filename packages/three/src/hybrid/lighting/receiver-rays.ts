@@ -220,7 +220,7 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
 }
 `;
   return /* wgsl */ `
-${raysWGSL(view.paths!("receivers", queued), shadowQuery(!!coverage, view.tinted))}
+${raysWGSL(view.paths!("receivers", queued), shadowQuery(!!coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${leaves ? rayOriginWGSL(true, view.proxyTolerance) : ""}
 ${view.counters ? counterWGSL : ""}

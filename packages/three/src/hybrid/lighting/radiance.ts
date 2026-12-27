@@ -393,7 +393,7 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
 
 /** The rays of the cells, and the passes that choose among them and share their light. */
 const cellRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.tinted))}
+${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}

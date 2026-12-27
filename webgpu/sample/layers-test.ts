@@ -148,17 +148,21 @@ async function main() {
   shade.opacity = 1;
   shade.needsUpdate = true;
   const t = 128/255;
-  async function shadow(name: string, options: HybridOptions) {
+  async function shadow(name: string, options: HybridOptions, colored = true) {
+    renderer.shadowMap.transmitted = colored;
+    // Without color, as much of the luminance passes.
+    const passes = (r: number, g: number, b: number) => colored ? source.color.setRGB(r,g,b) :
+      source.color.setScalar(0.2126*r+0.7152*g+0.0722*b);
     const pass = createHybridPass(renderer,{ lightRadius:0,aoSamples:0,diagnostics:true,...options });
     red.visible = green.visible = true;
     await draw(pass,name,2);
-    check(pass.stats.coloredShadows,"missing per-light colored shadows");
+    check(pass.stats.coloredShadows===colored,"per-light colored shadows");
     green.visible = false;
     await draw(pass,name+"-one",1);
     red.visible = false;
-    source.color.setRGB(1-t,(1-t)**2,(1-t)**2);
+    passes(1-t,(1-t)**2,(1-t)**2);
     await draw(pass,name+"-one-ref",0);
-    source.color.multiply(new T.Color(0.25,0.5,0.25));
+    passes((1-t)*0.25,(1-t)**2*0.5,(1-t)**2*0.25);
     await draw(pass,name+"-ref",0);
     source.color.setRGB(1,1,1);
     await draw(pass,name+"-open",0);
@@ -166,6 +170,7 @@ async function main() {
   }
   await shadow("shadow",{denoiser:"off"});
   await shadow("half",{denoiser:"temporal",rayScale:0.5,reflectionSamples:2});
+  await shadow("gray",{denoiser:"off"},false);
   await next();
   console.log("layer checks passed");
   __native.sys.exit(0);
