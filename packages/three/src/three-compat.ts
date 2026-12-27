@@ -212,6 +212,44 @@ export function attributeBuffer(renderer: T.WebGPURenderer, attribute: T.BufferA
   return nativeBackend(renderer).get(attribute).buffer;
 }
 
+type Target = { textures?: T.Texture[] | null; depthTexture?: T.Texture | null } | null;
+type Bound = { access?: string; attribute?: T.BufferAttribute; isStorageBuffer?: boolean; store?: boolean; texture?: T.Texture };
+interface Writers {
+  beginRender(target: Target): void;
+  clear(color: boolean, depth: boolean, stencil: boolean, target?: Target): void;
+  compute(nodes: unknown, node: unknown, groups: { bindings: Bound[] }[], ...rest: unknown[]): void;
+  copyTextureToTexture(from: T.Texture, to: T.Texture, ...rest: unknown[]): void;
+  copyFramebufferToTexture(to: T.Texture, ...rest: unknown[]): void;
+}
+const written = new WeakMap<object, WeakMap<T.BufferAttribute | T.Texture, number>>();
+/**
+ * How often a shader or a copy has written a buffer or a texture, which three.js gives no new version for it. This
+ * counts from the first time that anything asks.
+ */
+export function writes(renderer: T.WebGPURenderer, to: T.BufferAttribute | T.Texture) {
+  const backend = renderer.backend as unknown as Writers;
+  let counts = written.get(backend);
+  if (!counts) {
+    const calls = counts = new WeakMap(), { beginRender, clear, compute, copyTextureToTexture, copyFramebufferToTexture } = backend;
+    const count = (what?: T.BufferAttribute | T.Texture | null) => { if (what) calls.set(what, (calls.get(what) ?? 0) + 1); };
+    const all = (target?: Target) => { target?.textures?.forEach(count); count(target?.depthTexture); };
+    Object.assign(backend, {
+      beginRender(target) { all(target); beginRender.call(this, target); },
+      clear(color, depth, stencil, target) { all(target); clear.call(this, color, depth, stencil, target); },
+      compute(nodes, node, groups, ...rest) {
+        for (const { bindings } of groups) for (const bound of bindings) {
+          if (bound.access !== "readOnly") count(bound.isStorageBuffer ? bound.attribute : bound.store ? bound.texture : null);
+        }
+        compute.call(this, nodes, node, groups, ...rest);
+      },
+      copyTextureToTexture(from, to, ...rest) { count(to); copyTextureToTexture.call(this, from, to, ...rest); },
+      copyFramebufferToTexture(to, ...rest) { count(to); copyFramebufferToTexture.call(this, to, ...rest); },
+    } satisfies Writers);
+    written.set(backend, counts);
+  }
+  return counts.get(to) ?? 0;
+}
+
 export function rendererTime(renderer: T.WebGPURenderer) {
   const frame = rendererFrame(renderer);
   return frame?.time ?? performance.now() / 1000;

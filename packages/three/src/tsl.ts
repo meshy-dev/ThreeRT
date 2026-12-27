@@ -706,8 +706,15 @@ function compileSurface(
   let vertex: TSLVertex | null = null;
   if (has("positionNode") && on.particles === undefined) {
     const needs: string[] = [];
-    vertex = compileVertex(material, source.positionNode, needs, on.hybrid);
+    // A normal that no hit can evaluate, such as one of data by the number of the vertex, comes with the vertices.
+    const normal = dropped.findIndex(d => d.slot === "normalNode");
+    vertex = compileVertex(material, source.positionNode, needs, on.hybrid, normal >= 0);
     if (vertex === null) dropped.push({ slot: "positionNode", needs, alternative: true });
+    else if (vertex.normal && normal >= 0) {
+      dropped.splice(normal, 1);
+      used.push("normalNode");
+      builder.approx("normalNode is evaluated at the vertices");
+    }
   }
   let shadowVertex: TSLVertex | undefined;
   if (on.hybrid && has("castShadowPositionNode")) {

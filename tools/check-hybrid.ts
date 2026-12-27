@@ -1197,6 +1197,9 @@ if (!log.includes("hardware ray queries: true")) {
   compare("batched-batch-5", "batched-untraced");
   // Every object has a history of its own, whatever the order of the draws. With that of another it leaves stripes.
   equivalent("batched-moving-meshes", "batched-moving-batch", 0.15, 255);
+  await runFixture("gpu-vertices", /gpu vertices checks passed/);
+  // Two of the sheets have rounded normals, so that a few rays go another way.
+  for (let step = 0; step < 4; step++) equivalent(`gpu-vertices-cpu-${step}`, `gpu-vertices-gpu-${step}`, 0.03, 255);
   await runFixture("program-names",/program name checks passed/);
   equivalent("names-written","names-direct");
   await runFixture("local-values",/local value checks passed/);

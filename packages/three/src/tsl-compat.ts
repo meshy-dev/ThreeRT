@@ -78,7 +78,15 @@ interface BuilderContract extends THREE.NodeBuilder {
   registerDeclaration(node: Node): void;
   _functionNodes: Record<string, unknown>;
   generateConst(type: string): string;
+  generateTexture(texture: SampledTexture, property: string, uv: string, depth?: string, offset?: string, stage?: string): string;
+  generateTextureLevel(texture: SampledTexture, property: string, uv: string, level: string, depth?: string, offset?: string): string;
+  generateTextureLod(texture: SampledTexture, property: string, uv: string, depth?: string, offset?: string, level?: string): string;
+  generateTextureLoad(texture: SampledTexture, property: string, texel: string, level?: string | null, depth?: string, offset?: string): string;
+  generateTextureSize(texture: SampledTexture, property: string, level: string): string;
   generateTextureGather(texture: SampledTexture, ...args: string[]): string;
+  isAvailable(name: string): boolean;
+  _getTextureBindingTypes(node: { value: SampledTexture }, stage: string): { textureType: string };
+  _getBufferBindingTypes(node: Node, type: string, stage: string): { valueType: string; access: string | null };
   flowStagesNode(node: Node, type: string): Flow;
   getMethod(method: string, output: string): string;
   getDeclarationName(node: Node): string;
@@ -104,6 +112,15 @@ export class Builder extends WGSLBuilder {
   // bind groups, which are owned by ThreeRT for material functions.
   override getUniformFromNode(node: Node, type: string, stage: string, name: string | null = null) {
     return NodeBuilder.getUniformFromNode.call(this, node, type, stage, name);
+  }
+
+  /** Whether the device filters textures of 32-bit floats. */
+  protected get filtersFloats() {
+    return false;
+  }
+  // (three.js keeps the answer of the first renderer for all of them. The one here is not a renderer.)
+  override isAvailable(name: string) {
+    return name === "float32Filterable" ? this.filtersFloats : super.isAvailable(name);
   }
 
   // Three r187 normally emits a separate WGSL function for setLayout().

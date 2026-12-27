@@ -203,6 +203,7 @@ export class BounceMaterials {
   private sceneLit = 0;
 
   private readonly renderer: THREE.WebGPURenderer;
+  private readonly float32Filterable: boolean;
 
   constructor(renderer: THREE.WebGPURenderer, device: GPUDevice, get: (t: THREE.Texture) => GPUTexture,
       mode: ReflectionMode = "hardware", counters = false, visibilityOnly = false, previous?: BounceMaterials) {
@@ -219,6 +220,7 @@ export class BounceMaterials {
       this.shaderKey = previous.shaderKey;
     }
     this.renderer = renderer;
+    this.float32Filterable = device.features?.has("float32-filterable");
     this.functions = new SurfacePrograms(previous?.functions);
     this.visibilityOnly = previous?.visibilityOnly ?? visibilityOnly;
     this.lightWriter = previous?.lightWriter ?? new LightWriter();
@@ -462,7 +464,7 @@ export class BounceMaterials {
       try {
         const attribute = resolver(geometry,count,entry.reads);
         const mesh = (trait: MeshTrait) => entry.mesh[trait] ??= hasTrait(object, trait);
-        const result = entry.result = compileNodeMaterial(mat, { hybrid: { attribute, mesh, ...hitOptions(mat,this.visibilityOnly) } });
+        const result = entry.result = compileNodeMaterial(mat, { hybrid: { attribute, mesh, float32Filterable: this.float32Filterable, ...hitOptions(mat,this.visibilityOnly) } });
         if (result.perObject) entry.objectKeys = new WeakMap();
         if (result.hybridSurface) entry.fn = result;
         else if ((!result.vertex && !result.shadowVertex) || result.surface || result.dropped.length) entry.failure = result.surface ? "unsupported hit attributes" : "no supported surface slot";
@@ -555,7 +557,7 @@ export class BounceMaterials {
         // drop slots using that texture. Retry the full program next frame.
         if (entry.reduced?.mask !== mask) {
           const unavailable = new Set(fn.textures.filter((_, i) => !maps[i]));
-          entry.reduced = { mask, fn: compileNodeMaterial(mat, { hybrid: { unavailable, ...hitOptions(mat,this.visibilityOnly), attribute: resolver(geometry,drawInstances(object),entry.reads), mesh: trait => hasTrait(object, trait) } }) }
+          entry.reduced = { mask, fn: compileNodeMaterial(mat, { hybrid: { unavailable, float32Filterable: this.float32Filterable, ...hitOptions(mat,this.visibilityOnly), attribute: resolver(geometry,drawInstances(object),entry.reads), mesh: trait => hasTrait(object, trait) } }) }
         }
         fn = entry.reduced.fn.hybridSurface && !this.functions.refused.has(entry.reduced.fn.name) ? entry.reduced.fn : undefined;
       }

@@ -18,7 +18,7 @@ import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
 import type { Shader } from "./graph/shader.ts";
 import { shadowLightCapacity, type ViewParams } from "./view/view.ts";
-import { drawInstances } from "./scene/attributes.ts";
+import { drawInstances, storedVertices } from "./scene/attributes.ts";
 import { decalSettings } from "./scene/decals.ts";
 import {
   blendLayer,
@@ -683,7 +683,8 @@ export class SceneDraws {
     const issue = geometryIssue(o);
     const instanceMorph = o instanceof THREE.InstancedMesh && !!o.morphTexture;
     const pose = !issue && !batch && meshPose(o, this.input.device.limits);
-    const animated = instanceMorph || pose;
+    // Vertices that only the GPU has take the same way as those of a pose.
+    const animated = instanceMorph || pose || (!issue && !batch && !effect && storedVertices(o.geometry));
     const colorMorph = animated && !!o.geometry.morphAttributes.color?.length;
     const s = this.sectionState;
     s.view = view;
