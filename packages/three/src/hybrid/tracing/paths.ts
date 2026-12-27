@@ -304,6 +304,10 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
   let diffuseWeight = 1.0-fx.backdrop.a;
   let irradianceWeight = baseWeight * indirectDiffuse * (saturate(fx.ao)*diffuseWeight);
   var light = irradianceWeight * (fx.irradiance + ambient) + baseWeight * fx.backdrop.rgb * fx.backdrop.a;
+  // Some models take light from behind the triangle too.
+  let wraps = ${physicalFlags & modelLighting ? `model == TOON || model == SSS || model == SHADOW_MASK${directCases ? " || model == DIRECT_MODEL" : ""}` : "false"};
+  // A mesh that receives no shadows does not get its own either.
+  let receives = f32((flags >> 9u) & 1u);
   var walk = walkLights(list,p);
   for (var at = nextLight(&walk); at != NO_LIGHT; at = nextLight(&walk)) {
     ${lightCases ? "var" : "let"} lamp = lightAt(at);
@@ -341,22 +345,26 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
     }
     let nol = max(0.0, dot(n,l));
     let col = saturate(dot(fx.coatNormal,l));
-    let frontLit = max(nol,coat.x*col) > 0.0 && dot(ng,l) > 0.0;
-    if (attenuation > 0.0 && (frontLit${physicalFlags & modelLighting ? " || model == TOON || model == SSS || model == SHADOW_MASK" : ""}${directCases ? " || model == DIRECT_MODEL" : ""})) {
+    // A triangle that faces away from a light lies in its own shadow. Without shadows only the shading normal counts.
+    let shade = lamp.shadow * receives;
+    let behind = dot(ng,l) <= 0.0;
+    let frontLit = max(nol,coat.x*col) > 0.0 && !(behind && shade >= 1.0);
+    if (attenuation > 0.0 && (frontLit || wraps)) {
       let limit = select(params.shadowDistance, lampDistance(dist, radius, vec2f(0)), kind != DISTANT_LIGHT);
       var visibility = vec3f(1);
-      if (lamp.shadow > 0.0) {
-        let side = select(-ng,ng,dot(ng,l)>=0.0);
-        visibility = lightVisibility(p + side * params.normalBias, l, limit, lightCasters(lamp));
+      if (behind && !wraps) {
+        visibility = vec3f(0);
+      } else if (shade > 0.0) {
+        visibility = lightVisibility(p + select(ng,-ng,behind) * params.normalBias, l, limit, lightCasters(lamp));
       }
       ${physicalFlags & modelLighting ? `if (model == SHADOW_MASK) {
         // ShadowMaskModel keeps the receiver color and multiplies the
         // per-light shadow masks. No BRDF, irradiance or ambient fill.
-        unshadowed *= mix(1.0,visibility.r,saturate(lamp.shadow));
+        unshadowed *= mix(1.0,visibility.r,saturate(shade));
         continue;
       }` : ""}
       ${directCases ? `if (model == DIRECT_MODEL) {
-        let color = lamp.color * attenuation * mix(vec3f(1), visibility, lamp.shadow);
+        let color = lamp.color * attenuation * mix(vec3f(1), visibility, shade);
         custom = directModel(point,props,program,m,l,color,custom);
         continue;
       }` : ""}
@@ -399,7 +407,7 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
         ${finiteLightSpecular ? "let weight = diskSpecularWeight(ca,cnh,vh,dot(fx.coatNormal,view),dist*dist,select(0.0,radius,disk));" : ""}
         response += vec3f(col * coat.x * lobe${finiteLightSpecular ? " * weight" : ""});
       }
-      light += response * lamp.color * attenuation * mix(vec3f(1), visibility, lamp.shadow);
+      light += response * lamp.color * attenuation * mix(vec3f(1), visibility, shade);
     }
   }
   ${physicalFlags & modelLighting ? "if (model == SHADOW_MASK) { return vec4f(m.base,1.0-unshadowed); }" : ""}

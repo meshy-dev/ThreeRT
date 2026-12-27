@@ -568,7 +568,6 @@ export class BounceMaterials {
     record.values = values;
     record.info = info;
     record.normal = record.copies = record.extra = record.attr = undefined;
-    record.shadowReceiver = false;
     return record;
   }
 
@@ -774,6 +773,7 @@ export class BounceMaterials {
     const info = this.material(mat, geometry, object, particles, section?.program);
     const tangentChannel = (mat.normalMap ?? mat.bumpMap ?? mat.clearcoatNormalMap ?? mat.anisotropyMap)?.channel;
     const { values, uv, uvMask, fn } = info, record = this.allocRecord(info);
+    record.shadowReceiver = object.receiveShadow;
     if (particles) {
       this.particles = true;
       const normal = this.normals.particles(geometry,particles.count*particles.stride);
@@ -812,7 +812,6 @@ export class BounceMaterials {
       if (!layer) this.solidCoverage = true;
     }
     const tint = material.vertexColors || values[11] < 0 || values[11] > 1;
-    record.shadowReceiver = info.model === "shadow" && object.receiveShadow;
     if (!this.visibilityOnly || clipped || mat.wireframe) record.normal = this.normals.add(geometry,copies);
     if (uv || tint || mat.wireframe) record.attr = this.corners.add(corners, uv, tint, tangentChannel, !!mat.wireframe,copies,colorMorph && material.vertexColors);
     return record;

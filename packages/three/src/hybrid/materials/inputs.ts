@@ -113,10 +113,13 @@ fn unpack(packed: u32) -> vec3f {
   return vec3f((vec3u(packed) >> vec3u(0,10,20)) & vec3u(1023)) - vec3f(511);
 }
 
-fn oriented(g: vec3f, d: vec3f) -> vec3f {
-  let l = dot(g,g);
-  return select(-d, faceForward(g * inverseSqrt(max(l,1e-18)), d, g), l > 1e-18 && l < 1e30);
+// A normal for the side of a triangle that a ray sees. "face" is the triangle's own: near an outline a shading normal can
+// point away from the ray, as it does in front of the camera.
+fn turned(normal: vec3f, face: vec3f, d: vec3f) -> vec3f {
+  let l = dot(normal,normal);
+  return select(-d, faceForward(normal * inverseSqrt(max(l,1e-18)), d, face), l > 1e-18 && l < 1e30);
 }
+fn oriented(face: vec3f, d: vec3f) -> vec3f { return turned(face, face, d); }
 
 ${physicalTypes}
 struct HitMaterial { value: MatOut, coat: vec2f, localEnv: vec4f, fx: PhysicalHit }
@@ -131,7 +134,8 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
   ${maps & normalMap ? `if (m.detail.z > 0.0 && row.optics.x >= 0.0) {
     let tn = 2.0 * mapAt(m.detail.z, coords, true).rgb - 1.0;
     normal = select(tangent_normal(i, tn * vec3f(m.detail.xy,1.0)),
-      oriented(object_normal_matrix(i)*tn, -i.view), m.filmMaps.w > 0.0);
+      // As the normal that it replaces.
+      turned(object_normal_matrix(i)*tn, object_normal_matrix(i)*rayNormal, -i.n), m.filmMaps.w > 0.0);
   }` : ""}
   var base = MatOut(row.albedo.xyz * color.rgb, rough, metal, m.detail.w, false,
     row.emission.xyz * select(emissive.rgb, color.rgb, row.geometry.w > 0.5), normal, color.a);
@@ -159,8 +163,9 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   let interpolated = unpack(tri.x) * (1.0-b.x-b.y) + unpack(tri.y)*b.x + unpack(tri.z)*b.y;
   rayNormal = interpolated;
   let frame = transpose(rayInverse);
-  let ng = oriented((frame * unpack(tri.w)).xyz, d);
-  let n = select(oriented((frame * interpolated).xyz, d), ng, row.geometry.y > 0.5 && row.optics.z >= 0.0);
+  let face = (frame * unpack(tri.w)).xyz;
+  let ng = oriented(face, d);
+  let n = select(turned((frame * interpolated).xyz, face, d), ng, row.geometry.y > 0.5 && row.optics.z >= 0.0);
   var i: MatIn;
   i.wp = p;
   i.op = rayModel[3];
