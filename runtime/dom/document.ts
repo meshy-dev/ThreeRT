@@ -14,7 +14,7 @@ import { installFullscreen } from './fullscreen.ts';
 import { elementClasses } from './elements.ts';
 import { installReflection } from './reflect.ts';
 import { installControls } from './controls.ts';
-import { holder, installActions, within } from './actions.ts';
+import { installActions, within } from './actions.ts';
 import { installSheets } from './sheets.ts';
 import { DOMRect, DOMRectReadOnly, installLayout, rect, simple, type View } from './layout.ts';
 import { installAnimations } from './animations.ts';
@@ -315,7 +315,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   };
   const controls=installControls(doc,classes,(el,what)=>mutations.control(el,what),el=>resetSelect(el));
   // An element that is hidden loses the focus. The desktop's view says so, a phone's only measures it.
-  const actions=installActions(doc,classes,controls,el=>{const b=desktop?undefined:boxes.get(el);return !!b&&!b.width&&!b.height;});
+  const actions=installActions(doc,classes,controls,el=>{const b=desktop?undefined:boxes.get(el);return !!b&&!b.width&&!b.height;},()=>focus);
   if(optimize){
     let nodeCur=element;
     while(nodeCur&&!Object.hasOwn(nodeCur,'textContent'))nodeCur=Object.getPrototypeOf(nodeCur);
@@ -473,52 +473,47 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   let keyboardFocus=true;
   doc.addEventListener('keydown',()=>{keyboardFocus=true;},true);
   doc.addEventListener('pointerdown',()=>{keyboardFocus=false;},true);
+  // What has the focus, however deep in shadow trees. Each tree is told of it what is its own: itself, or the host that it is in.
+  let focus:any=null;
+  const holder=(root:any)=>{
+    // (Once it is out of the page it has lost it. The desktop's own takes it away at the next turn.)
+    if(!desktop&&focus&&!focus.isConnected)focus=null;
+    let at=focus;
+    while(at&&at.getRootNode()!==root)at=at.getRootNode().host;
+    return at??null;
+  };
   // A page can poll the active element before its first interaction or
   // after an entire menu has been removed. The document falls back to
   // its body in both cases. That fallback is not an explicit :focus.
-  let focusHost:any=null;
-  // The desktop adapter owns native IME focus and dispatches blur on
-  // the next HUD flush for a detached control. Keep its target until then.
-  set(doc,'activeElement',{
-    get(){
-      if(!desktop&&focusHost?.getRootNode()!==doc)focusHost=null;
-      return focusHost??doc.body??doc.documentElement;
-    },
-    set:desktop?(element:any)=>{focusHost=element;}:undefined,
-  });
-  const focused=(el:any)=>{
-    const root=el.getRootNode();
-    return root===doc ? focusHost===el : root?.activeElement===el;
-  };
+  set(doc,'activeElement',{get:()=>holder(doc)??doc.body??doc.documentElement});
+  const focused=(el:any)=>el.isConnected&&holder(el.getRootNode())===el;
   delete (aliases as any).checked;
   Object.assign(pseudos,{
     checked:(el:any)=>(el.localName==='option'?el.selected:el.localName==='input'&&/^(?:checkbox|radio)$/.test(el.type)&&el.checked),
     focus:focused,
     modal:(el:any)=>actions.modals().includes(el),
     'focus-visible':(el:any)=>focused(el)&&(keyboardFocus||el.matches('input,textarea,[contenteditable]')),
-    'focus-within':(el:any)=>{const root=el.getRootNode();return el.contains((root===doc?holder(doc):root?.activeElement)??null);},
+    'focus-within':(el:any)=>el.contains(holder(el.getRootNode())),
   });
+  // (The desktop has its own, which goes on to the control of the view.)
   he.focus=function(){
-    if(actions.barred(this)||focused(this))return;
-    let prior=doc.activeElement;
-    while(prior?.shadowRoot?.activeElement)prior=prior.shadowRoot.activeElement;
-    if(focusHost)prior.blur?.();
+    if(!focus?.isConnected)focus=null;
+    if(actions.barred(this)||focus===this)return;
+    const prior=focus;
+    if(prior)leave(this);
     // A listener of that may have given it to another, or taken this one out.
-    if(focusHost||!this.isConnected||actions.barred(this))return;
-    let current=this,root;
-    while((root=current.getRootNode?.())?.host){root.activeElement=current;current=root.host;}
-    focusHost=current;
-    this.dispatchEvent(new Event('focus',{composed:true}));
-    this.dispatchEvent(new Event('focusin',{bubbles:true,composed:true}));
+    if(focus||!this.isConnected||actions.barred(this))return;
+    focus=this;
+    this.dispatchEvent(new FocusEvent('focus',{composed:true,relatedTarget:prior}));
+    this.dispatchEvent(new FocusEvent('focusin',{bubbles:true,composed:true,relatedTarget:prior}));
   };
-  he.blur=function(){
-    if(!focused(this))return;
-    let current=this,root;
-    while((root=current.getRootNode?.())?.host){root.activeElement=null;current=root.host;}
-    focusHost=null;
-    this.dispatchEvent(new Event('blur',{composed:true}));
-    this.dispatchEvent(new Event('focusout',{bubbles:true,composed:true}));
-  };
+  he.blur=function(){if(focused(this))leave(null);};
+  function leave(relatedTarget:any){
+    const last=focus;
+    focus=null;
+    last.dispatchEvent(new FocusEvent('blur',{composed:true,relatedTarget}));
+    last.dispatchEvent(new FocusEvent('focusout',{bubbles:true,composed:true,relatedTarget}));
+  }
   // Route every ordinary 2D canvas to the same ThreeRT canvas implementation used on desktop.
   const cp=Object.getPrototypeOf(doc.createElement('canvas'));
   const previews=new CanvasPreviews();
@@ -679,6 +674,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   const attach=element.attachShadow;
   if(attach)element.attachShadow=function(options:any){
     const root=attach.call(this,options);
+    set(root,'mode',{value:options.mode});
+    set(root,'activeElement',{get:()=>holder(root)});
     if(options.mode==='open')mutations.invalidate();
     return root;
   };
@@ -939,7 +936,10 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const hit=chosen(x,y);
     return hit===doc.body||hit?.localName==='canvas'?primary??hit:hit;
   }
-  return {doc,flush,changed:()=>mutations.dirty||animations.due(false),prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
+  return {
+    /** What has the focus, also in a shadow tree. The desktop puts it here. */
+    get focused(){return focus;},set focused(el:any){focus=el;},
+    doc,flush,changed:()=>mutations.dirty||animations.due(false),prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
     target:(id:number,key:number)=>id?active.get(id):mutations.node(key),
     track,bindWindow,unbindWindow,reset,
     /** Something has changed that is not in the document, such as the focus. */

@@ -1,6 +1,5 @@
 // The application runs in JavaScriptCore. Only inert UI updates cross into
 // the system view. The presentation canvas always uses the native swapchain.
-import { holder } from "../../runtime/dom/actions.ts";
 import { CSS_EVENTS } from "../../runtime/dom/animations.ts";
 import { installDocument } from "../../runtime/dom/document.ts";
 import type { View } from "../../runtime/dom/layout.ts";
@@ -85,7 +84,6 @@ sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "fullscre
   "pointermove", "mousemove", "wheel", ...CSS_EVENTS]);
 sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel", "beforetoggle", ...CSS_EVENTS]);
 dom.doc.hasFocus = () => hostDocument.hasFocus();
-dom.doc.activeElement = null;
 if (sys.css) {
   const sheet = document.createElement("style");
   sheet.textContent = sys.css;
@@ -136,19 +134,19 @@ function focused(message: object | undefined) {
 function begin() {
   viewReady = true;
   dom.reset();
-  ask(holder(document), true);
+  ask(dom.focused, true);
 }
 function focus(element: HTMLElement | null, request: boolean, stay = false) {
-  const before = holder(document);
+  const before: HTMLElement | null = dom.focused;
   const refused = (to: HTMLElement) => !to.isConnected || request && dom.barred(to);
   if (before === element || element && refused(element)) return;
   // Nothing has it while the listeners of the last element run. If one of them gives it to another, it stays there.
-  dom.doc.activeElement = null;
+  dom.focused = null;
   if (before) {
     if (request) dom.leave(before);
     before.dispatchEvent(new FocusEvent("blur", { relatedTarget: element, composed: true }));
-    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: holder(document) ? null : element, bubbles: true, composed: true }));
-    if (holder(document)) return;
+    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: dom.focused ? null : element, bubbles: true, composed: true }));
+    if (dom.focused) return;
   }
   const after = element && !refused(element) ? element : null;
   if (request) {
@@ -156,12 +154,14 @@ function focus(element: HTMLElement | null, request: boolean, stay = false) {
     asked++;
   }
   if (!after) return;
-  dom.doc.activeElement = after;
+  dom.focused = after;
   after.dispatchEvent(new FocusEvent("focus", { relatedTarget: before, composed: true }));
-  if (document.activeElement === after) after.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true, composed: true }));
+  if (dom.focused === after) after.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true, composed: true }));
 }
 HTMLElement.prototype.focus = function (options?: FocusOptions) { focus(this, true, !!options?.preventScroll); };
-HTMLElement.prototype.blur = function () { if (document.activeElement === this) focus(null, true); };
+HTMLElement.prototype.blur = function () { if ((this.getRootNode() as Document | ShadowRoot).activeElement === this) focus(null, true); };
+/** Where a key goes. */
+const typing = () => dom.focused?.isConnected ? dom.focused : document.activeElement ?? document;
 
 // An entry that is a page brings its own scripts. (The page of a script entry is only markup.)
 sys.loadPage = modules => runScripts(dom.doc, {
@@ -188,7 +188,7 @@ sys.check = () => {
 // loaded or recreated view always gets a full snapshot, never a late patch.
 sys.hudFlush = (now, reset) => {
   update = undefined;
-  if (document.activeElement && !document.activeElement.isConnected) focus(null, false);
+  if (dom.focused && !dom.focused.isConnected) focus(null, false);
   if (reset) begin();
   dom.flush(now);
   // Focusing a canvas for keyboard input must keep a canvas-only window
@@ -213,7 +213,7 @@ sys.key = (code, key, down, repeat, modifiers) => {
   if (down && !repeat) activate();
   const event = new KeyboardEvent(type, { ...flags(modifiers), code, key, repeat: !!repeat });
   rememberKeys(event);
-  (document.activeElement ?? document).dispatchEvent(event);
+  typing().dispatchEvent(event);
   dom.keyed(event);
 };
 
@@ -296,12 +296,12 @@ sys.hudEvent = e => {
     rememberKeys(e.init);
     const event = new KeyboardEvent(e.event, { ...e.init, bubbles: true, cancelable: true, composed: true });
     // (The focus is where the page has put it, also when the view does not know yet.)
-    (document.activeElement ?? document).dispatchEvent(event);
+    typing().dispatchEvent(event);
     dom.keyed(event);
   } else if (e.type === "composition" && node) {
     node.dispatchEvent(new CompositionEvent(e.event, { data: e.data, bubbles: true, composed: true }));
   } else if (e.type === "focus" && node && (e.asked ?? 0) >= asked) {
     if (e.focused) focus(node, false);
-    else if (node === document.activeElement) focus(null, false);
+    else if (node === dom.focused) focus(null, false);
   }
 };
