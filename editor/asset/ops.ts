@@ -30,12 +30,12 @@ export const OPERATIONS: Record<string, Operation> = {
       const { body, target, parts } = job, box = body.bounds(parts), { min, max } = box;
       const tall = job.n("size") * job.n("height"), wide = job.n("size") * job.n("width"), gain = (tall - 1) * (max[1] - min[1]);
       if (tall === 1 && wide === 1) return;
-      const { on, hangs } = target.part && gain ? carried(job, box) : { on: [], hangs: false };
+      const { on, lift, hangs } = target.part && gain ? carried(job, box, gain) : { on: [], lift: 0, hangs: false };
       // A part that only hangs from something above keeps its upper end in place, any other one its lower end.
       const [x, y, z] = [(min[0] + max[0]) / 2, hangs ? max[1] : min[1], (min[2] + max[2]) / 2];
       body.scaled(parts, [wide, tall, wide], [x * (1 - wide), y * (1 - tall), z * (1 - wide)], !target.part);
-      body.scaled(on, [1, 1, 1], [0, gain, 0]);
-      stiff(job);
+      if (lift) body.scaled(on, [1, 1, 1], [0, lift, 0]);
+      stiff({ ...job, parts: lift ? [...parts, ...on] : parts });
     },
   },
 
@@ -117,6 +117,7 @@ function stiff({ body, target, parts, warn }: Job) {
   const boned = few(parts.filter(p => p.bones && target.part)), hinged = few(parts.filter(p => p.hinged && body.parts.length > 1));
   if (boned) warn(`bones move ${boned}, and they stay where they were, so the animation may bend the new shape in odd places`);
   if (hinged) warn(`the file's animation moves ${hinged} around a point that stays where it was`);
+  if (!target.part && body.loose.length) warn(`${body.loose.slice(0, 3).join(", ")} ${body.loose.length > 1 ? "are" : "is"} no part and ${body.loose.length > 1 ? "stay" : "stays"} in place, such as a light or an empty node`);
 }
 
 /** Gives a part new colours. The material takes the brightest value per channel and the vertices the rest of it, so vertex
@@ -143,19 +144,18 @@ function repaint(part: Part, colour: (now: Vec3) => Vec3, fresh = 0) {
   if (c) part.color = c.map((alpha, i) => i % 4 === 3 ? alpha : color[i % 4] ? Math.min(1, want[(i >> 2) * 3 + i % 4] / color[i % 4]) : 1);
 }
 
-/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on. */
-function carried({ body, target }: Job, { min }: Bounds): { on: Part[]; hangs: boolean } {
-  const boxes = new Map(namesOf(body.parts).map(name => [name, body.bounds(body.partsOf(name))])), whole = body.bounds(), gap = 0.04 * Math.max(...whole.max.map((v, k) => v - whole.min[k]));
-  const collect = (up: 1 | -1) => {
-    const found = new Set([target.part!]);
-    for (const name of found) for (const [other, b] of boxes) {
-      const a = boxes.get(name)!, touches = [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap);
-      if (touches && (b.min[1] + b.max[1] - a.min[1] - a.max[1]) * up > 0) found.add(other);
-    }
-    found.delete(target.part!);
-    return found;
-  };
+/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on. `lift`: how
+ *  far. A table's top goes up with the first of its legs that grows, and down with the last one that shrinks. */
+function carried({ body, target }: Job, { min, max }: Bounds, gain: number): { on: Part[]; lift: number; hangs: boolean } {
+  const boxes = new Map(namesOf(body.parts).map(name => [name, body.bounds(body.partsOf(name))])), ground = body.bounds().min[1], gap = 0.04 * Math.max(...max.map((v, k) => v - min[k]));
+  const below = (a: Bounds, b: Bounds) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap) && a.min[1] + a.max[1] < b.min[1] + b.max[1];
+  // What stands on the same ground, as a wall behind a step does, does not rest on it.
+  const holds = (a: Bounds, b: Bounds) => below(a, b) && a.min[1] + Math.min(gap, (a.max[1] - a.min[1]) / 2) < b.min[1];
+  const up = new Set([target.part!]);
+  for (const name of up) for (const [other, b] of boxes) if (holds(boxes.get(name)!, b)) up.add(other);
+  up.delete(target.part!);
   // Hanging: something holds it from above, nothing from below, and it does not stand on the ground.
-  const up = collect(1), hangs = up.size > 0 && !collect(-1).size && min[1] > whole.min[1] + gap;
-  return { on: hangs ? [] : body.parts.filter(p => up.has(p.name)), hangs };
+  const all = [...boxes], hangs = up.size > 0 && min[1] > ground + gap && !all.some(([, a]) => below(a, { min, max }));
+  const held = Math.max(...all.filter(([name, a]) => name !== target.part && !up.has(name) && [...up].some(o => holds(a, boxes.get(o)!))).map(([, a]) => a.max[1]));
+  return { on: hangs ? [] : body.parts.filter(p => up.has(p.name)), lift: Math.max(held, max[1] + gain) - Math.max(held, max[1]), hangs };
 }

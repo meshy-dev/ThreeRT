@@ -103,7 +103,7 @@ test("an option that a command can't follow is refused, never ignored", async ()
   assert.match(redo, /--dry-run/); assert.match(note, /--note/); assert.match(typo, /--dryrun.*--dry-run/s); assert.match(list, /--expect/);
   assert.match(dry, /would change/);
   assert.match(wrong, /height is 7.*0\.1 to 5/s);
-  assert.match(height, /scale has no value called "depth"\. Allowed: size, height, width, part/);
+  assert.match(height, /scale has no value called "depth"\..*Allowed: size, height, width, part/);
   assert.match(expect, /version 2, not 1/);
   assert.match(help, /threert edit undo <asset>/);
   assert.equal(readFileSync(file, "utf8"), was);

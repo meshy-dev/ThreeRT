@@ -226,6 +226,9 @@ test("joints and hinges that stay behind are named", () => {
   const glb = readGLB(bytesOf("crate"));
   glb.json.animations = [{ channels: [{ sampler: 0, target: { node: glb.json.nodes!.findIndex(n => n.name === "Lid"), path: "rotation" } }], samplers: [] }] as never;
   assert.match(edit(writeGLB(glb), { add: [{ op: "scale", size: 2 }] }).warnings, /moves Lid around a point/);
+  // The lid goes up with the body of the crate, and its hinge does not.
+  const below = loadModel(writeGLB(glb)).parts.map(p => p.name).filter(n => n !== "Lid" && /moves Lid/.test(edit(writeGLB(glb), { add: [{ op: "scale", part: n, height: 1.5 }] }).warnings));
+  assert.ok(below.length, "a part under the lid");
 });
 
 test("lighter and darker by the same amount look like the same step, for light and dark colours", () => {
@@ -258,6 +261,32 @@ test("what stands on a part that gets taller goes up with it, and what hangs gro
   const { before, after } = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8)]), { add: [{ op: "scale", part: "Sign", height: 1.5 }] }), sign = boxOf(after, "Sign");
   near(sign.max[1], 3, 1e-5, "the upper end of the sign"); near(sign.min[1], 1.8, 1e-5, "its lower end");
   for (const i of [0, 1]) assert.equal(after.parts[i], before.parts[i]);
+});
+
+test("parts side by side at one height don't stand on each other", () => {
+  // In centimetres below a node that makes metres of them, as many programs write it: the sums of such numbers are not exact.
+  const fence = file([1, 2, 3].map(i => ({ name: "Plank" + i, position: [0, 44, 0, 20, 44, 0, 20, 91, 0, 0, 91, 0].map((v, k) => k % 3 ? v : v + 21 * i), index: [0, 1, 2, 0, 2, 3] })), ({ json }) => { json.scenes![0].nodes = [json.nodes!.push({ scale: [0.01, 0.01, 0.01], children: [0, 1, 2] }) - 1]; });
+  const { before, after } = edit(fence, { add: [{ op: "scale", part: "Plank2", height: 1.5 }] });
+  assert.deepEqual(after.parts.map((p, i) => p === before.parts[i]), [true, false, true]);
+  // A wall with a roof on it, and a door in it that gets taller.
+  const slab = (name: string, y: number, z: number, h: number) => ({ name, ...box(1), node: { scale: [2, h, 0.1], translation: [0, y, z] } });
+  const house = edit(file([slab("Wall", 1.5, 0, 3), slab("Roof", 3.1, 0, 0.2), slab("Door", 1, 0.1, 2)]), { add: [{ op: "scale", part: "Door", height: 1.2 }] });
+  assert.deepEqual(house.after.parts.map((p, i) => p === house.before.parts[i]), [true, true, false]);
+});
+
+test("a table's top goes up with the first leg that grows, and down with the last one that shrinks", () => {
+  const block = (name: string, x: number, y: number, z: number, w: number, h: number) => ({ name, ...box(1), node: { scale: [w, h, w], translation: [x, y, z] } });
+  const legs = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, z], i) => block("Leg" + i, x, 0.5, z, 0.2, 1)), table = file([...legs, block("Top", 0, 1.1, 0, 2.4, 0.2), block("Vase", 0, 1.4, 0, 0.2, 0.4)]);
+  for (const [height, first, last] of [[1.5, 0.5, 0.5], [0.5, 0, -0.5]]) for (const [count, by] of [[1, first], [3, first], [4, last]]) {
+    const { before, after } = edit(table, { add: legs.slice(0, count).map(({ name }) => ({ op: "scale", part: name, height })) });
+    for (const name of ["Top", "Vase"]) near(boxOf(after, name).min[1] - boxOf(before, name).min[1], by, 1e-6, `${name}, with ${count} legs times ${height}`);
+  }
+});
+
+test("in the file of a whole room, a taller chair leaves the lamp on the next table alone", () => {
+  const slab = (name: string, x: number, y: number, w: number, h: number) => ({ name, ...box(1), node: { scale: [w, h, w], translation: [x, y, 0] } });
+  const { before, after } = edit(file([slab("Floor", 0, -0.05, 20, 0.1), slab("Chair", 0, 0.45, 0.5, 0.9), slab("Cushion", 0, 0.95, 0.4, 0.1), slab("Table", 1, 0.4, 1, 0.8), slab("Lamp", 0.8, 1, 0.2, 0.4)]), { add: [{ op: "scale", part: "Chair", height: 1.5 }] });
+  assert.deepEqual(after.parts.filter((p, i) => p !== before.parts[i]).map(p => p.name), ["Chair", "Cushion"]);
 });
 
 test("a mirrored part grows to the same side as its twin, and stays its mirror image", () => {
@@ -319,7 +348,7 @@ test("only the vertices a part uses count", () => {
   const { min, max } = boxOf(stray.after); near(min[1], -0.5, 1e-6, "its lower end"); near(max[1], 1.5, 1e-6, "its upper end");
 });
 
-test("a door knob in a landscape keeps its detail", () => {
+test("a door knob in a wide landscape is scaled exactly", () => {
   const knob = box(12, 0.06);
   for (const width of [50, 4000]) {
     const { after } = edit(file([{ name: "Ground", ...box(1, width, [0, -width / 2, 0]) }, { name: "Knob", ...knob, node: { translation: [width * 0.4, 1, 0] } }, { name: "Plate", ...box(12, 0.06, [0.06, 0, 0]), node: { translation: [width * 0.4, 1, 0] } }]), { add: [{ op: "scale", part: "Knob", height: 1.5 }] });

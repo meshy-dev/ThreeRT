@@ -16,7 +16,7 @@ export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
       const parts = body.partsOf(name), { min, max } = body.bounds(parts), { look } = parts[0];
       return { name, size: max.map((v, i) => cm(v - min[i])) as Vec3, from: cm((min[1] - whole.min[1]) / height), to: cm((max[1] - whole.min[1]) / height),
         color: linearToHex(meanColor(parts[0])), roughness: cm(look.roughness), metal: cm(look.metalness), glows: look.emissive.some(v => v > 0) && look.glow > 0, textured: look.textured, shineTextured: parts.some(p => !!p.look.shineTextured),
-        painted: parts.some(p => !!p.color), triangles: parts.reduce((n, p) => n + p.index.length / 3, 0) };
+        painted: parts.some(p => !!p.color), materials: new Set(parts.map(p => p.material)).size, triangles: parts.reduce((n, p) => n + p.index.length / 3, 0) };
     }),
   };
 }
@@ -40,7 +40,7 @@ export function describe(name: string, facts: ReturnType<typeof partFacts>, skip
   const shown = [...facts.parts].sort((a, b) => a.from + a.to - b.from - b.to), some = shown.slice(0, 24);
   for (const p of some) {
     lines.push(`- ${p.name}: ${p.from * 100 | 0}% to ${p.to * 100 | 0}% of the height, ${p.color}, ${p.roughness > 0.7 ? "matte" : p.roughness > 0.4 ? "satin" : "shiny"} (shine ${cm(1 - p.roughness)}), ` +
-      `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture, whose light and dark stay under a new colour" : ""}${p.shineTextured ? ", has a texture for shine that a new shine only weakens" : ""}`);
+      `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture, whose light and dark stay under a new colour" : ""}${p.shineTextured ? ", has a texture for shine that a new shine only weakens" : ""}${p.materials > 1 ? `, the first of ${p.materials} materials, which a step changes all together` : ""}`);
   }
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   lines.push(steps.length ? "Edits so far, in order:" : "Edits so far: none");

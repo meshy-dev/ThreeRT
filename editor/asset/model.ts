@@ -39,7 +39,7 @@ export interface Part {
   index: Uint32Array;
   look: Look;
 }
-export interface Model { parts: Part[]; skipped: string[] }
+export interface Model { parts: Part[]; skipped: string[]; /** Lights, cameras and empty nodes, which a new size leaves where they are. */ loose?: string[] }
 
 // ------------------------------------------------------------------------------------------------ matrices
 
@@ -170,6 +170,7 @@ export function loadModel(source: Uint8Array | Glb): Model {
   };
   // A second buffer is one that a decoder has to fill, also for a skeleton. Not every program lists that as required.
   const meshopt = (list?: string[]) => list?.some(e => /meshopt/.test(e)), packed = meshopt(json.extensionsRequired) || meshopt(json.extensionsUsed) && json.bufferViews?.some(v => v.buffer);
+  model.loose = nodes.flatMap((n, i) => world.has(i) && n.mesh === undefined && !n.children?.length && !above(i).some(a => joints.has(a)) ? [n.name || "a node without a name"] : []);
   const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
   const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
@@ -327,7 +328,8 @@ export class Body {
   /** From the asset's space to one whose y axis is up. */
   private frame = IDENTITY;
 
-  constructor(model: Model) { this.parts = model.parts.map(p => ({ ...p })); }
+  readonly loose: string[];
+  constructor({ parts, loose = [] }: Model) { this.parts = parts.map(p => ({ ...p })); this.loose = loose; }
 
   orient(up: Vec3) { this.frame = uprightFrame(up); }
 

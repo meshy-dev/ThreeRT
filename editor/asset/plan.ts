@@ -28,6 +28,9 @@ export const allowed = (p: Param) => p.kind === "number" ? `${p.min} to ${p.max}
 /** Whether an operation takes this value. */
 const fits = (p: Param, value: unknown) => p.kind === "number" ? typeof value === "number" && value >= p.min && value <= p.max : typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
 
+/** What nobody finds here, said where somebody looks for it. */
+export const REACH = `Each works on the whole object, or on one whole part with "part": a part's name. Nothing here changes only a place on a part, or a form beyond the size.`;
+
 /** A step that passes: the written one with every bad field put right. */
 function corrected(op: string, given: Record<string, unknown>, bad: Set<string>): WrittenStep {
   const out: WrittenStep = { op }, { params } = OPERATIONS[op];
@@ -43,7 +46,7 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
 export function checkStep(label: string, written: Record<string, unknown>, parts: string[], problems: Problem[]): { target: Target; values: Values } | undefined {
   const op = written.op as string, spec = typeof op === "string" && Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
   if (!spec) {
-    problems.push({ step: label, field: "op", message: `There is no operation ${JSON.stringify(op)}.`, allowed: Object.keys(OPERATIONS).join(", "), example: EXAMPLE.add![0] });
+    problems.push({ step: label, field: "op", message: `There is no operation ${JSON.stringify(op)}. ${REACH}`, allowed: Object.keys(OPERATIONS).join(", "), example: EXAMPLE.add![0] });
     return;
   }
   const found: Problem[] = [], target: Target = {}, values: Values = {};
@@ -57,7 +60,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
       else if (names.length > 1) bad(key, `Use the exact name of one part instead of ${JSON.stringify(value)}.`, names.join(", "));
       else target.part = names[0];
     } else if (!Object.hasOwn(spec.params, key)) {
-      bad(key, `${op} has no value called ${JSON.stringify(key)}.`, [...Object.keys(spec.params), "part"].join(", "));
+      bad(key, `${op} has no value called ${JSON.stringify(key)}. ${REACH}`, [...Object.keys(spec.params), "part"].join(", "));
     } else {
       const p = spec.params[key];
       if (!fits(p, value)) bad(key, `${key} is ${JSON.stringify(value)}.`, allowed(p));

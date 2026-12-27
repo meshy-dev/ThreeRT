@@ -9,7 +9,7 @@ import { readGLB } from "../asset/glb.ts";
 import { plainColours } from "./colours.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { allowed, evaluate, type Plan, type WrittenStep } from "../asset/plan.ts";
+import { allowed, evaluate, REACH, type Plan, type WrittenStep } from "../asset/plan.ts";
 
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
 
@@ -175,6 +175,6 @@ export function catalogue(name?: string) {
 function helpFor(name?: string) {
   const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`)].join("\n");
   const text = Object.entries(OPERATIONS).filter(([op]) => !name || op === name).map(one).join("\n\n");
-  return name ? text : `${text}\n\nEach works on the whole object, or on one whole part with "part": a part's name.`;
+  return `${text}\n\n${REACH}`;
 }
 

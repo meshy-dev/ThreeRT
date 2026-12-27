@@ -59,8 +59,8 @@ New colours cover the hue of a picture and leave its light and dark, so the grai
 multiply a colour with a picture. So the export paints the picture itself ([colours.ts](tool/colours.ts)), once for each
 paint on it, or more where parts lie on lighter and darker places, and the file grows by that. A picture that can't be
 painted, such as one that is compressed for graphics cards (KTX2), is only tinted. A warning names the part then, and also
-one whose many vertex colours make the paint come out otherwise. A picture of 4096 x 4096 takes about 5 seconds and half a
-gigabyte of memory, one of 8192 x 8192 about 10 seconds and up to 2 gigabytes.
+one whose many vertex colours make the paint come out otherwise. Each painted picture of 4096 x 4096 takes about 5
+seconds and half a gigabyte of memory, one of 8192 x 8192 about 10 seconds and up to 2 gigabytes.
 
 ## Tests
 
@@ -73,7 +73,8 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - Scaling a machine with moving parts leaves its hinges where they are, so moving parts can shift. The answer warns of it.
-- A part is scaled by itself. Where it shares an edge with another one, there can be a gap, or one can stick out.
+- Only what stands on a scaled part moves with it. Where a part shares an edge with another one, there can be a gap, or one
+  can stick out.
 - Parts that are compressed with Draco can't be edited, nor those with meshopt unless the file has a plain copy beside them.
   `list` and `show` name them.
 - The surface and the picture that an edit replaced stay in the exported file, unused, so it is larger than it has to be.
