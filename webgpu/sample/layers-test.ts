@@ -69,7 +69,10 @@ async function main() {
   await draw(mirrors,"node-clear",2);
   red.material = shade;
   shade.blending = T.AdditiveBlending;
+  red.userData.threeRTEffect = false;
   await draw(mirrors,"ignored",1);
+  delete red.userData.threeRTEffect;
+  await draw(mirrors,"add-unmarked",2);
   red.userData.threeRTEffect = true;
   await draw(mirrors,"add",2);
   red.userData.threeRTEffect = false;
@@ -92,7 +95,10 @@ async function main() {
   spark.scale.set(3,2,1);
   spark.position.set(0,1.15,0);
   scene.add(spark);
+  spark.userData.threeRTEffect = false;
   await draw(mirrors,"sprite-screen",0);
+  delete spark.userData.threeRTEffect;
+  await draw(mirrors,"sprite-unmarked",1);
   spark.userData.threeRTEffect = true;
   await draw(mirrors,"sprite",1);
   check(mirrors.stats.effectInstances === 1 && mirrors.diagnostics?.draws.some(d => d.objectId === spark.id &&

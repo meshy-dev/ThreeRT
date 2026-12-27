@@ -245,7 +245,7 @@ fn lightCells(@builtin(global_invocation_id) id: vec3u) {
     pathStart = p;
     pathLevel = worldLevel(p);
     pathReach = select(0.0, worldReach(pathLevel), pathLevel < ${airWorld.levels}u);
-    let hit = incoming(p, d, 1u, false);
+    let hit = incoming(p, d, 1u, false, false);
     light = vec4f(limitLight(select(vec3f(0), hit.rgb, all(hit.rgb >= vec3f(0))), onScreen(20.0)), 1.0);
   }
   textureStore(cellRaysOut, id.xy, id.z, light);

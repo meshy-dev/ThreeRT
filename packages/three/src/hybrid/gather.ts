@@ -7,13 +7,14 @@ import type { VisibleTriangles } from "./raster/visible.ts";
 import type { RayChunks } from "./scene/chunks.ts";
 import type { MeshletView, MeshletVelocity } from "./raster/meshlet.ts";
 import { cutoutMask } from "./tracing/cutouts.ts";
+import { mirrorMask } from "./materials/alpha.ts";
 import { attributeBuffer, geometryManagers, rendererTime, type RayScene } from "../three-compat.ts";
 import type { TemporalFilter } from "./lighting/temporal.ts";
-import type { HybridStats } from "./settings/options.ts";
+import type { HybridOptions, HybridStats } from "./settings/options.ts";
 import type { ReflectionEmitters } from "./lights/emitter-sampling.ts";
 import type { ReflectionPass } from "./tracing/reflections.ts";
 import { type ParticlePass, particleDraw, type ParticleBatch } from "./scene/particles.ts";
-import { effectSettings, type RayEffects } from "./scene/effects.ts";
+import { effectSettings, unmarkedParticles, type RayEffects } from "./scene/effects.ts";
 import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
 import type { Shader } from "./graph/shader.ts";
@@ -75,6 +76,9 @@ function onlyTraced(o: THREE.Object3D) {
 }
 /** All that rays need of it is made, and none meets it yet. */
 const parked = (o: THREE.Object3D) => o.userData.threeRTTraced === "soon";
+
+/** How many particles an effect can have in rays that nobody marked. */
+const unmarkedLimit = { marked: 0, reflections: unmarkedParticles, world: Infinity };
 
 /** The bits after an instance's mask: rays that cull meet the front of its triangles only, or their back, for which the
  * instance is turned round. Without them they meet both. */
@@ -197,7 +201,8 @@ interface SceneInput {
   shadows: boolean;
   /** So many lights with a shadow need no slots at the pixels. */
   fixedLights: number;
-  worldEffects: boolean;
+  /** The rays that meet effects without a `threeRTEffect`. */
+  effects: NonNullable<HybridOptions["effects"]>;
   bounce: boolean;
   /** False: transparent surfaces leave the light alone. */
   tintedShadows?: boolean;
@@ -276,6 +281,7 @@ export class SceneDraws {
     opaque: false,
     masked: false,
     decals: false,
+    mirrored: false,
     triangles: 0,
   };
   private readonly receivers = new Map<THREE.Object3D, THREE.Material | Set<THREE.Material>>();
@@ -364,6 +370,8 @@ export class SceneDraws {
     // Defer only those meshes until we know the lights, in either scene order.
     let proxies: THREE.Mesh[] | undefined;
     let sun: Light | undefined;
+    // Without rays that could meet it, an effect that nobody marked is not missing anywhere.
+    const unmarked = this.input.bounce ? unmarkedLimit[this.input.effects] : 0;
     if (!preview && scene.matrixWorldAutoUpdate) scene.updateMatrixWorld();
     if (!preview && !camera.parent && camera.matrixWorldAutoUpdate) camera.updateMatrixWorld();
     const addMesh = (o: THREE.Mesh, shadowOnly = false) => {
@@ -420,17 +428,18 @@ export class SceneDraws {
       if (o instanceof THREE.Mesh && o.material instanceof THREE.VolumeNodeMaterial) {
         const m = o.material;
         if (!m.visible) return;
+        const settings = effectSettings(o, m, unmarked);
         if (
           !this.input.bounce ||
           compositeOnly(o, m) ||
-          !effectSettings(o, m, this.input.worldEffects) ||
+          !settings ||
           o.userData.threeRTVolume
         ) {
           inspector?.other(o, !this.input.bounce ? "effect-visibility" : "overlay");
           return;
         }
         const count = o.geometry.index?.count ?? o.geometry.getAttribute("position")?.count ?? 0;
-        hits.volume(o, m, params, inspector?.record(o, m, -1, 0, count));
+        hits.volume(o, m, params, this.mirrored(o, m), inspector?.record(o, m, -1, 0, count));
         return;
       }
       if (o instanceof THREE.Mesh && (Array.isArray(o.material) || !particleDraw(o, o.material))) {
@@ -448,15 +457,15 @@ export class SceneDraws {
           inspector?.other(o);
           return;
         }
-        const settings = effectSettings(o, m, this.input.worldEffects);
+        const settings = effectSettings(o, m, unmarked);
         if (!settings) {
-          inspector?.other(o);
+          inspector?.other(o, unmarked && effectSettings(o, m, Infinity) ? "effect-count" : undefined);
           return;
         }
         if (
           this.input.bounce &&
           blendLayer(o, m, true) &&
-          (particleDraw(o, m) || (o instanceof THREE.Points && (settings.batch ?? this.input.worldEffects)))
+          (particleDraw(o, m) || (o instanceof THREE.Points && (settings.batch ?? (this.input.effects === "world" || this.mirrored(o, m)))))
         ) {
           const batch = particles.add(o, m, settings);
           if ("reason" in batch) {
@@ -543,7 +552,7 @@ export class SceneDraws {
     const shown = material as Surface;
     const traced = batch || effect ? material : hitMaterial(material);
     const m = traced as Surface;
-    const layer = decal ? undefined : blendLayer(o, m, !!effect, this.input.worldEffects);
+    const layer = decal ? undefined : blendLayer(o, m, !!effect, unmarkedLimit[this.input.effects]);
     // A TSL Fn can discard inside an otherwise opaque color. Compile
     // once per layout before choosing opaque versus candidate sections.
     const placed = m.positionNode || m.vertexNode;
@@ -614,6 +623,7 @@ export class SceneDraws {
       ];
     }
     if (reason) return;
+    if (!layer || !((effect || !blendLayer(o, m)) && this.mirrored(effect ?? o, m))) s.mirrored = false;
     // Transmissive surfaces participate in secondary paths only.
     if (decal) {
       if (diagnostic) diagnostic.role = "decal";
@@ -669,6 +679,11 @@ export class SceneDraws {
     });
   };
 
+  /** Whether only the rays for reflections meet this effect. */
+  private mirrored(o: THREE.Object3D, m: THREE.Material) {
+    return this.input.effects === "reflections" && !effectSettings(o, m);
+  }
+
   // Classify sections first. A failed material must not turn the other
   // sections of the same mesh into opaque occluders.
   private selectSections(
@@ -705,6 +720,7 @@ export class SceneDraws {
     s.colorMorph = colorMorph;
     s.parts = [];
     s.glass = s.layers = s.tinted = s.opaque = s.masked = s.decals = false;
+    s.mirrored = true;
     s.triangles = 0;
     if (split) for (const d of split.draws) this.visitSection(d.material, d.group, d.start, d.count);
     else drawSections(o, this.visitSection);
@@ -865,6 +881,7 @@ export class SceneDraws {
       opaque,
       masked,
       decals,
+      mirrored,
       triangles,
     } = selection;
     if (!preview && opaque && !shadowOnly) {
@@ -889,6 +906,7 @@ export class SceneDraws {
     // still need to reject individual candidate sections.
     if (this.input.bounce && (opaque || layers)) mask |= 16;
     if (this.input.bounce && (opaque || glass)) mask |= 32;
+    if (mirrored) mask = (mask & 1) | (this.input.bounce ? mirrorMask : 0);
     if (masked && mask & 1 && !this.input.bounce) mask |= cutoutMask;
     // On a layer the camera does not draw: a shadow, or all that rays meet of something drawn from other meshes.
     if (shadowOnly) {

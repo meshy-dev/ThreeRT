@@ -40,8 +40,9 @@ export interface HybridOptions {
   /** Total scratch budget in MiB per pass, including instance transforms.
    * Defaults to 64. Smaller budgets split the work or select inline tracing. */
   materialBinBudgetMiB?: number;
-  /** Include depth-tested world effects or only those marked with threeRTEffect. */
-  effects?: "marked" | "world";
+  /** The rays that meet particles, lines and other effects without a `userData.threeRTEffect`: those for reflections
+   * (the default), none ("marked") or all of them ("world"). `true` lets all rays meet one effect, `false` none. */
+  effects?: "marked" | "reflections" | "world";
   /** Collect a JSON-compatible report for the last main view. Off by default. */
   diagnostics?: boolean;
   /** Replace main-view surface colors with the coverage legend. Implies diagnostics. */

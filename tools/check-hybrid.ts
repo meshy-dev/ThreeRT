@@ -299,8 +299,8 @@ if (!log.includes("hardware ray queries: true")) {
   // Check a patch in the mirror (also in the two-light footprint). This
   // excludes the camera pass, silhouette, and specular highlights.
   for (const [cases,ref] of [
-    ["red order node","red"],["green","green"],["add","add"],["four empty","four"],
-    ["clear ignored node-clear backface","clear"],["sprite points","spark"],
+    ["red order node","red"],["green","green"],["add add-unmarked","add"],["four empty","four"],
+    ["clear ignored node-clear backface","clear"],["sprite sprite-unmarked points","spark"],
     ["sprite-ui sprite-screen moved","blue"],["shadow","shadow"],["shadow-one","shadow-one"],
     ["half","half"],["half-one","half-one"],
     ["gray","gray"],["gray-one","gray-one"]
@@ -762,6 +762,15 @@ if (!log.includes("hardware ray queries: true")) {
     assert.ok(peak < 10, "soft particle interior changed with scene scale: " + peak);
     assert.ok(far>230 && middle>155 && middle<210 && edge<35 && contrast>70 && contrast<125 && hidden===0,"depth fade "+blue);
   }
+  await runFixture("unmarked-effects", /unmarked effect checks passed/);
+  // On the left a mirror, on the right a matte wall that only takes light from an effect if somebody asked for it.
+  for (const kind of ["sprites", "points", "lines", "mesh", "copies", "volume"]) {
+    split(`unmarked-${kind}-default`, `unmarked-${kind}-world`, false, true);
+    split(`unmarked-${kind}-default`, `unmarked-${kind}-marked`, true, false);
+  }
+  for (const effects of ["marked", "world"]) for (const kind of ["marked", "excluded"]) split(`unmarked-${kind}-default`, `unmarked-${kind}-${effects}`, false, false);
+  split("unmarked-many-default", "unmarked-many-marked", false, false);
+  split("unmarked-many-default", "unmarked-many-world", true, true);
   await runFixture("vfx-volume",/volume graph checks passed/);
   equivalent("vfx-volume-dark","vfx-volume-empty");
   equivalent("vfx-volume-unlit","vfx-volume-skip");

@@ -296,7 +296,7 @@ export class BounceMaterials {
     for (let i = 0; i < 12; i++) params.environmentRotation[i] = elements[i];
   }
 
-  volume(o: THREE.Mesh, m: THREE.VolumeNodeMaterial, params: ViewParams, row?: HybridDraw) {
+  volume(o: THREE.Mesh, m: THREE.VolumeNodeMaterial, params: ViewParams, mirrored: boolean, row?: HybridDraw) {
     const bad = (needs: string) => {
       this.media.skipped++;
       if (row) {
@@ -349,7 +349,7 @@ export class BounceMaterials {
     const index = this.nextProperty++;
     this.volumeRows++;
     this.materials.set(index,props);
-    this.media.addProgram(inverse,params,index,slot,Math.min(64,steps)*(shape.sphere ? 1 : -1));
+    this.media.addProgram(inverse,params,index,slot,Math.min(64,steps)*(shape.sphere ? 1 : -1),mirrored);
     this.partial++;
     if (row) {
       row.role = "volume";

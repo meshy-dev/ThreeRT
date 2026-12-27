@@ -1,6 +1,6 @@
 // What a ray finds: the tables of the materials at its hits, their shading, and the paths that go on from there. The
 // types, tangent normals and BSDF math come from the native GPU library.
-import { traceQuery, softParticleGap } from "../materials/alpha.ts";
+import { mirrorMask, traceQuery, softParticleGap } from "../materials/alpha.ts";
 import { attributesWGSL, channelsWGSL, columnPixelWGSL } from "../scene/attributes.ts";
 import { decalsWGSL } from "../scene/decals.ts";
 import { gradientWGSL } from "../lights/environment.ts";
@@ -13,6 +13,7 @@ import { lightListsWGSL } from "../lights/light-table.ts";
 import { mediaWGSL } from "../materials/media.ts";
 import { modelFunctions, modelLighting } from "../materials/models.ts";
 import { indirectLighting, physicalFields, physicalLighting, spectral } from "../materials/physical.ts";
+import { sharpGloss } from "../view/receiver.ts";
 import { reflectionWGSL, screenLightWGSL } from "./reflections.ts";
 import type { PathUse } from "../view/program.ts";
 
@@ -445,7 +446,7 @@ fn sharedAtHit(resolved: ResolvedHit, bary: vec2f, t: f32, origin: vec3f, d: vec
   let air = mediumSegment(origin + d * rayStart, p, 0.0, (u32(props.bump.w) & 1u) == 0u);
   return vec4f(air.rgb + air.w * light.rgb, light.w);` : "return light;"}
 }` : ""}
-fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band: f32) -> vec4f {${reflection.before}
+fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, sharp: bool, band: f32) -> vec4f {${reflection.before}
   var result = vec3f(0);
   var throughput = vec3f(1);
   var origin = start;
@@ -471,7 +472,8 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     var q: ray_query;
     ${reflection.event("pathQueries")}
     ${layers ? `let pathMask = select(select(4u,16u,crossings>=crossingBudget),
-      select(32u,2u,crossings>=crossingBudget),sheets>=layerBudget);` :
+      select(32u,2u,crossings>=crossingBudget),sheets>=layerBudget);
+    let mirrored = select(0u,${mirrorMask}u,sharp && sheets < layerBudget);` :
       "let pathMask = select(4u,16u,crossings>=crossingBudget);"}
     ${layers ? `// A blended sheet does not bend the ray. Advance tMin on the
     // original ray instead of nudging a rounded world position, which
@@ -479,7 +481,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     let advance = max(max(1e-5,params.normalBias*0.05),passed*2.3841858e-7);
     let lower = select(begin,min(passed + advance,reach),lastSheet>=0.0);
     lastSheet = -1.0;` : ""}
-    ${traceQuery("q", "pathMask", "reach", "d", candidates, false, layers, "pathMask", layers ? "lower" : "begin", "pixelFrom(start,d) * pixelGrowth(walked + c.t)",
+    ${traceQuery("q", layers ? "pathMask | mirrored" : "pathMask", "reach", "d", candidates, false, layers, "pathMask", layers ? "lower" : "begin", "pixelFrom(start,d) * pixelGrowth(walked + c.t)",
       receivers ? "DRAWN_SIDES" : use === "probes" ? "pathSides" : "")}
     ${queued ? `let next = rayQueryGetCommittedIntersection(&q);
     hit = SurfaceIntersection(next.kind,next.t,next.instance_custom_data,next.geometry_index,next.primitive_index,
@@ -493,7 +495,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
       inFog = (u32(properties[u32(select(opt.y,-1.0-opt.y,opt.y<0.0))].bump.w) & 1u) == 0u;
     }` : ""}
     let endpoint = origin+d*select(hit.t,reach,hit.kind==0u);
-    let air = mediumSegment(origin+d*${layers ? "passed" : "begin"},endpoint,travelled,${sceneFog ? "inFog" : "false"});
+    let air = mediumSegment(origin+d*${layers ? "passed" : "begin"},endpoint,travelled,${sceneFog ? "inFog" : "false"}${volumes && ",sharp"});
     result += throughput * air.rgb;
     throughput *= air.w;` : ""}
     if (hit.kind == 0u) {
@@ -739,14 +741,18 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
   return vec4f(result, firstHit);
 }
 
+// Whether a ray shows a sharp reflection, with the effects that belong in one. A rougher surface shares the light of
+// these rays with its diffuse lobe, which is not to have any from there.
+fn isSharp(mirror: bool, spread: f32) -> bool { return mirror && spread < ${sharpGloss * sharpGloss}; }
+
 // One ordinary path for all non-dispersive hits, even in a scene that
 // contains glass. Split only a specular path that actually crossed a prism.
-fn incoming(start: vec3f, dir: vec3f, segments: u32, specularRay: bool) -> vec4f {
+fn incoming(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, sharp: bool) -> vec4f {
   ${physicalFlags & spectral ? `splitSpectrum = false;
   var rgb = vec4f(0);
   for (var lane = 0u; lane < 3u; lane++) {
     let band = select(0.0,select(-1.0,1.0,lane==2u),lane!=0u);
-    let color = spectralPath(start,dir,segments,specularRay,band);
+    let color = spectralPath(start,dir,segments,specularRay,sharp,band);
     if (lane == 0u) {
       if (!splitSpectrum) { return color; }
       rgb = color;
@@ -759,7 +765,7 @@ fn incoming(start: vec3f, dir: vec3f, segments: u32, specularRay: bool) -> vec4f
       rgb.b = color.b;
     }
   }
-  return rgb;` : "return spectralPath(start,dir,segments,specularRay,0.0);"}
+  return rgb;` : "return spectralPath(start,dir,segments,specularRay,sharp,0.0);"}
 }
 `;
 }

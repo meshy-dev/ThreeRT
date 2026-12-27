@@ -24,19 +24,29 @@ function ok<A extends object>(value:A) {
   return value as Exclude<A,{reason:string}>;
 }
 
-test("VFX inclusion is opt-in. Object selections take precedence over shared materials",()=>{
+test("Object selections of an effect take precedence over shared materials, and a large one needs a selection",()=>{
   const m=new T.SpriteNodeMaterial();
   const a=new T.Sprite(m),b=new T.Sprite(m);
   assert.equal(effectSettings(a,m),undefined);
-  assert.deepEqual(effectSettings(a,m,true),{});
+  assert.deepEqual(effectSettings(a,m,Infinity),{});
   m.userData.threeRTEffect={batch:true};
   a.userData.threeRTEffect=false;
-  assert.equal(effectSettings(a,m,true),undefined);
+  assert.equal(effectSettings(a,m,Infinity),undefined);
   assert.deepEqual(effectSettings(b,m),{batch:true});
   a.userData.threeRTEffect={diameter:.1};
   assert.deepEqual(effectSettings(a,m),{diameter:.1});
   assert.ok(particleDraw(a,m));
   assert.ok(!particleDraw(new T.Mesh(),new T.MeshBasicMaterial()));
+  delete m.userData.threeRTEffect;
+  b.count=5;
+  assert.deepEqual(effectSettings(b,m,5),{});
+  assert.equal(effectSettings(b,m,4),undefined);
+  const cloud=new T.Points(new T.BufferGeometry().setAttribute("position",new T.Float32BufferAttribute(30,3)),new T.PointsMaterial());
+  assert.equal(effectSettings(cloud,cloud.material,9),undefined);
+  cloud.geometry.setDrawRange(0,9);
+  assert.deepEqual(effectSettings(cloud,cloud.material,9),{});
+  cloud.userData.threeRTEffect=true;
+  assert.deepEqual(effectSettings(cloud,cloud.material,1),{});
 });
 
 test("coverage and blend mode of a billboard stay independent of ordinary mesh policy",()=>{
@@ -50,7 +60,7 @@ test("coverage and blend mode of a billboard stay independent of ordinary mesh p
   m.alphaToCoverage=false;
   m.blending=T.AdditiveBlending;
   assert.equal(blendLayer(o,m),undefined);
-  assert.equal(blendLayer(o,m,false,true),"additive");
+  assert.equal(blendLayer(o,m,false,Infinity),"additive");
   for (const [mode,result] of [[T.MultiplyBlending,"multiply"],[T.SubtractiveBlending,"subtract"]] as const) {
     m.blending=mode;
     m.premultipliedAlpha=false;

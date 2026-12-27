@@ -2,7 +2,7 @@
 // there and then. The others wait and are shaded in the order of their materials, with the full path behind them. A
 // material program selects a bin, never a shader or a resource address. Collisions affect coherence only, including
 // slots beyond the fixed histogram.
-import { traceQuery } from "../materials/alpha.ts";
+import { mirrorMask, traceQuery } from "../materials/alpha.ts";
 
 const bins = 256;
 export const headerBytes = 16 + bins * 8;
@@ -150,7 +150,7 @@ fn traceHit(origin: vec3f, d: vec3f, address: u32, mirror: bool, spread: f32, le
   // A new path has its complete crossing and layer budgets. Candidate
   // coverage is identical to the inline query, including alpha discards.
   var q: ray_query;
-  ${traceQuery("q", "4u", sharesRadiance ? "pathEnd()" : "params.secondaryDistance", "d", candidates, false, false, "4u", "rayStart", "pixelFrom(origin,d) * pixelGrowth(distance(params.eye,origin) + c.t)", "DRAWN_SIDES")}
+  ${traceQuery("q", candidates ? `select(4u,${4 | mirrorMask}u,isSharp(mirror,spread))` : "4u", sharesRadiance ? "pathEnd()" : "params.secondaryDistance", "d", candidates, false, false, "4u", "rayStart", "pixelFrom(origin,d) * pixelGrowth(distance(params.eye,origin) + c.t)", "DRAWN_SIDES")}
   let hit = rayQueryGetCommittedIntersection(&q);
   if (hit.kind == 0u) {
     // A path includes the distant light even without a surface to queue.
@@ -195,7 +195,7 @@ fn ${shade}(@builtin(global_invocation_id) id: vec3u) {
   firstIntersection = SurfaceIntersection(1u,r.t,r.slot,r.geometry,r.primitive,r.bary,ray.front,
     transpose(hitFrames[r.slot].model),transpose(hitFrames[r.slot].inverse));
   startPath(r.address, ray.mirror, ray.spread, ray.leads);
-  let light = incoming(origin,ray.d,pathSegments(ray.mirror),ray.mirror);
+  let light = incoming(origin,ray.d,pathSegments(ray.mirror),ray.mirror,isSharp(ray.mirror,ray.spread));
   keepLight(r.address, light);
   finishPath(r.address, origin, light.rgb, ray.spread, ray.vote);
 }

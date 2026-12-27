@@ -1,5 +1,8 @@
 import { customBlendWGSL } from "../scene/blend.ts";
 
+/** An effect that only the rays for reflections meet. It has none of the other bits for paths. */
+export const mirrorMask = 64;
+
 // A fully opaque frame still uses one Proceed with ForceOpaque. Mixed
 // frames visit only the BLAS geometries marked non-opaque at build time.
 // `pixel` is that at the candidate c, for the level of its maps. Without it a cutout keeps its full detail.

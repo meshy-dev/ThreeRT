@@ -282,6 +282,7 @@ export class VisibilityPass {
       const visible = new VisibleTriangles(renderer, device, rays, this.chunks);
       if (visible.supported) this.visible = visible;
     }
+    const { effects = "reflections" } = options;
     this.draws = new SceneDraws({
       visible: this.visible,
       chunks: this.chunks,
@@ -292,7 +293,7 @@ export class VisibilityPass {
       motion: this.temporal?.motion,
       shadows: this.shadows,
       fixedLights: Math.min(fixedLights, maxShadowLights),
-      worldEffects: options.effects === "world",
+      effects: effects === "reflections" && !params.reflectionRays ? "marked" : effects,
       bounce: !!this.bounce,
       occlusion: params.occlusionSamples > 0 || plan.interleavedGI,
       tintedShadows: options.tintedShadows,
