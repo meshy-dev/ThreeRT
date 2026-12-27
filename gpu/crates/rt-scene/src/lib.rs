@@ -49,6 +49,12 @@ impl UpdatePolicy {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const BOTH_SIDES: InstanceFlags = wgpu::hal::INSTANCE_BOTH_SIDES;
+/// A browser has no ray queries, and its build of wgpu no `hal`.
+#[cfg(target_arch = "wasm32")]
+const BOTH_SIDES: InstanceFlags = InstanceFlags::empty();
+
 /// The sides of an instance's triangles that a ray meets when it culls those facing away.
 /// Which side is the front follows from the mesh alone: a transform that mirrors it changes nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,7 +69,7 @@ pub enum Faces {
 impl Faces {
     fn flags(self) -> InstanceFlags {
         match self {
-            Self::Both => wgpu::hal::INSTANCE_BOTH_SIDES,
+            Self::Both => BOTH_SIDES,
             Self::Front => InstanceFlags::empty(),
             Self::Back => InstanceFlags::FRONT_FACE_CCW,
         }
