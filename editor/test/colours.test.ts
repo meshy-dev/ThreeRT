@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
-import { GlbWriter, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
+import { GlbWriter, readFloats, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
 import { covering, hexToLinear, linearToHex, loadModel, saveModel, type Model } from "../asset/model.ts";
 import { pictureIn, type Picture } from "../asset/pictures.ts";
 import { applyPlan, evaluate, type Plan } from "../asset/plan.ts";
@@ -71,6 +71,13 @@ test("parts that share a picture get one new picture together", async () => {
   // The halves touch, and each has its colour up to its last pixel, also at the edge of the picture.
   const data = await sharp(pictureOf((await painted(halves, both)).bytes, "Lid").bytes).ensureAlpha().raw().toBuffer();
   for (let i = 0; i < 64 * 64; i++) assert.equal(data[i * 4] > 2 * data[i * 4 + 2], i % 64 < 32, `${i % 64}, ${i >> 6}`);
+});
+
+test("one paint on a picture that repeats needs no places on it, also when the part's list has vertices of another part", async () => {
+  const glb = readGLB(pictured({ Lid: { bytes: GREEN, extensions: { KHR_texture_transform: { scale: [9, 9] } } } })), w = new GlbWriter(glb), { attributes } = w.json.meshes![part(crate, "Lid").mesh].primitives[0];
+  for (const [name, size] of [["POSITION", 3], ["NORMAL", 3], ["TEXCOORD_0", 2]] as const) { const { array } = readFloats(glb, attributes[name]); attributes[name] = w.add(Float32Array.of(...array, ...Array(size).fill(9)), `VEC${size}`, { target: 34962, bounds: size === 3 }); }
+  const { bytes, left } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+  assert.deepEqual([left, part(bytes, "Lid").look.textured, share(await seen(bytes, "Lid"), isRed)], [[], true, 1]);
 });
 
 test("paint that a picture which repeats can't take is named, however little it is, and the rest keeps the picture", async () => {

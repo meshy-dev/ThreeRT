@@ -23,7 +23,7 @@ const REPEATS = 64;
 
 interface Pixels { width: number; height: number; data: Uint8Array; opaque: boolean }
 /** A primitive with a picture. For each corner three numbers of what tints the picture, and three of the paint over it. */
-interface Use { prim: GltfPrimitive; part: Part; index: ArrayLike<number>; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
+interface Use { prim: GltfPrimitive; part: Part; index: Uint32Array; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
 /** What a use gets: a picture with the paint in it, or a colour for each corner and no picture. `off`: on how much of its
  *  surface that shows. */
 interface Dress { picture?: Uint8Array; corners?: Map<Use, Float32Array>; off: Map<Use, number> }
@@ -114,7 +114,7 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
   const { attributes: a, extensions } = prim, over = part.paint!, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
   if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined || shift?.rotation) return;
   try {
-    const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : readAccessor(glb, prim.indices).array;
+    const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : new Uint32Array(readAccessor(glb, prim.indices).array);
     for (let i = 0; i < uv.length; i++) uv[i] = uv[i] * (shift?.scale?.[i & 1] ?? 1) + (shift?.offset?.[i & 1] ?? 0);
     const color = a.COLOR_0 === undefined ? undefined : readFloats(glb, a.COLOR_0), base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1];
     const coat = new Float32Array(count * 6), alpha = color?.size === 4 ? Float32Array.from({ length: count }, (_, i) => color.array[i * 4 + 3]) : undefined;
@@ -201,11 +201,12 @@ function onCorners(uses: Use[], picture: Picture, seen: Pixels): Dress {
 
 /** The picture with the paint of all these on it. Undefined: they go round and round on it. */
 function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefined {
-  const { width: W, height: H, data } = seen, size = W * H, out = new Uint8Array(data), [first] = uses;
+  const { width: W, height: H, data } = seen, size = W * H, out = new Uint8Array(data), [first] = uses, one = first.coat.subarray(first.index[0] * 6, first.index[0] * 6 + 6);
   const made = (): Dress => ({ picture: out, off: off(uses, picture, seen, (to, _u, _i, _s, o) => { to[0] = out[o]; to[1] = out[o + 1]; to[2] = out[o + 2]; }) });
-  // One paint all over needs no places, unless some parts are on a much lighter side of the picture than others.
-  if (uses.every(u => u.coat.every((v, i) => v === first.coat[i % 6]))) {
-    for (let o = 0; o < out.length; o += 4) shown(out, o, data, o, first.coat, 0, 1, first.gain);
+  // One paint all over needs no places, unless some parts are on a much lighter side of the picture than others. Vertices that
+  // a part has in its list and not in its faces are another part's.
+  if (uses.every(u => u.index.every(i => one.every((v, k) => v === u.coat[i * 6 + k])))) {
+    for (let o = 0; o < out.length; o += 4) shown(out, o, data, o, one, 0, 1, first.gain);
     if (uses.every(u => u.gain === first.gain)) return { picture: out, off: new Map(uses.map(u => [u, 0])) };
     const dress = made();
     if (!bad(uses, dress).length) return dress;
