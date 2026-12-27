@@ -336,6 +336,8 @@ test("a part gets a new form without bending what only touches it", () => {
     assert.equal(after.parts[0], before.parts[0], `${step.op}: the box`);
     assert.notEqual(after.parts[1], before.parts[1], `${step.op}: the lid`);
   }
+  const wide = edit(chest, { add: [{ op: "scale", part: "Box", width: 1.4 }] });
+  assert.equal(wide.after.parts[1], wide.before.parts[1], "the lid on a box that only gets wider");
   // Where the two still touch, later bumps open no gap.
   const { after } = edit(chest, { add: [{ op: "scale", part: "Lid", height: 2 }, { op: "roughen", amount: 0.05 }] });
   assert.ok(joined(after) >= 25, `${joined(after)} points are still shared`);

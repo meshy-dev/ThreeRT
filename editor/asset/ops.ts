@@ -271,7 +271,7 @@ export const OPERATIONS: Record<string, Operation> = {
         if (only(inside)) { const { min, max } = body.bounds(inside); cx = (min[0] + max[0]) / 2; cz = (min[2] + max[2]) / 2; }
         else job.warn("nothing lies between those heights, so this step changed little");
       }
-      const lift = target.part ? carried(job, f) : undefined, gain = grown[steps] * f.height;
+      const gain = grown[steps] * f.height, lift = target.part && gain ? carried(job, f) : undefined;
       // A part that only hangs from something above keeps its upper end in place.
       const sink = lift?.hangs ? gain : 0;
       for (let i = 0; i < body.count; i++) {
