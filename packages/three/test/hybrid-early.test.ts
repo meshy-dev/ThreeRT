@@ -4,6 +4,7 @@ import * as T from "three/webgpu";
 import { EarlyDraws, SpareTime } from "../src/hybrid/raster/early.ts";
 import { NormalMaterials } from "../src/hybrid/raster/prepass.ts";
 import { surfaceLayout } from "../src/hybrid/view/gbuffer.ts";
+import { drawsAlike } from "../src/hybrid/raster/depth-seed.ts";
 import { compileDraws, compilesDraws, fillVolumes, type Draw } from "../src/three-compat.ts";
 
 type Item = { object: T.Object3D; geometry: T.BufferGeometry; material: T.Material; z: number; group: { count: number } | null };
@@ -125,6 +126,58 @@ test("an occlusion query and the camera of a nested render only see what is in t
     assert.deepEqual(list(renderer, inner, other), []);
   });
   assert.equal(renderer.drawingPipeline, own);
+});
+
+test("the depth of the G-buffer comes before the objects of the camera's own list", t => {
+  const { scene, camera, early, renderer } = stage(t), lead = meshAt(0), box = meshAt(0);
+  scene.add(box);
+  const drawn = (bundles: unknown[] = []) => {
+    const lists: T.Object3D[][] = [];
+    const project = (from: T.Scene, eye: T.Camera) => {
+      const items: T.Object3D[] = [];
+      lists.push(items);
+      const into = { bundles: from === scene ? bundles : [], begin() {}, finish() {}, pushLight() {},
+        push: (object: T.Object3D) => { items.push(object); }, unshift: (object: T.Object3D) => { items.unshift(object); } };
+      const pipeline = renderer.drawingPipeline as T.StandardDrawingPipeline;
+      pipeline.begin(eye, {});
+      pipeline.beginRenderList(into);
+      pipeline.project(from, eye, 0, into, {} as never);
+      pipeline.finishRenderList(into);
+    };
+    early.render(renderer, scene, camera, () => {}, () => {
+      project(scene, camera);
+      project(new T.Scene().add(meshAt(0)) as T.Scene, camera);
+    }, lead);
+    return lists;
+  };
+  const [own, nested] = drawn();
+  assert.deepEqual(own, [lead, box]);
+  assert.ok(early.led);
+  assert.ok(!nested.includes(lead));
+  // Three replays those first, whatever is in them.
+  assert.deepEqual(drawn([{}])[0], [box]);
+  assert.ok(!early.led);
+});
+
+test("the depth is only for surfaces that both passes draw alike", () => {
+  const alike = (change: (m: T.MeshStandardMaterial, o: T.Mesh) => void) => {
+    const m = new T.MeshStandardMaterial(), o = new T.Mesh(new T.BoxGeometry(), m);
+    change(m, o);
+    return drawsAlike(o, m);
+  };
+  const offset = (factor: number, units: number) => alike(m => { Object.assign(m, { polygonOffset: true, polygonOffsetFactor: factor, polygonOffsetUnits: units }); });
+  assert.ok(alike(() => {}));
+  assert.ok(alike(m => { m.depthTest = false; m.depthFunc = T.GreaterDepth; }));
+  assert.ok(offset(-2, -8));
+  assert.ok(drawsAlike(new T.BatchedMesh(1, 3), new T.MeshStandardMaterial()), "a batch has a callback of its own");
+  assert.ok(!offset(1, 0) && !offset(-1, 4));
+  assert.ok(!alike(m => { m.colorWrite = false; }));
+  assert.ok(!alike(m => { m.stencilWrite = true; }));
+  assert.ok(!alike(m => { m.blending = T.AdditiveBlending; }));
+  assert.ok(!alike(m => { m.depthFunc = T.EqualDepth; }));
+  assert.ok(!alike(m => { m.onBeforeRender = () => {}; }));
+  assert.ok(!alike((_, o) => { o.onBeforeRender = () => {}; }));
+  assert.ok(!alike((_, o) => { o.onAfterRender = () => {}; }));
 });
 
 test("the prepass writes with the same nodes for all materials of a kind", () => {

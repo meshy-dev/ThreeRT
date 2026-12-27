@@ -343,6 +343,9 @@ function surfaceAttributes(builder: HitBuilder, on: NodeMaterialContext) {
   return { instanced, named, getAttribute };
 }
 
+/** What `dropped` has for a slot that leaves out pixels and is none of those that say what a material covers. */
+export const LATE_DISCARD = "discard outside a candidate coverage graph";
+
 // A failed graph must release every resource it reserved before another slot is compiled.
 function buildSlot(
   builder: HitBuilder,
@@ -371,7 +374,7 @@ function buildSlot(
         const reject = slot === "colorNode" ? "fx.drop = true; fx.shadowDrop = true;" : "fx.drop = true;";
         flow.code = flow.code.replace(/\bdiscard\s*;/g, reject);
       }
-      if (/\bdiscard\b/.test(flow.code)) builder.missing("discard outside a candidate coverage graph");
+      if (/\bdiscard\b/.test(flow.code)) builder.missing(LATE_DISCARD);
     }
   } catch (err) {
     builder.missing(buildFailure(err));

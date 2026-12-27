@@ -391,15 +391,49 @@ interface Compiler extends T.WebGPURenderer {
   _finishPreCompile?(): void;
 }
 
+type RenderList = { bundles: unknown[]; unshift(...item: unknown[]): void };
+
+/** Three's own pipeline, which can draw something of ours before all else. */
+export class LeadingDraw extends T.StandardDrawingPipeline {
+  protected lead?: T.Mesh;
+  private list?: RenderList;
+  /** The last list had it. */
+  led = false;
+
+  /** In the next list. Three replays the bundles of a list before its draws and tells nobody what is in them, so a list
+   * with bundles goes without. */
+  protected begins(lead?: T.Mesh) {
+    this.lead = lead;
+    this.list = undefined;
+    this.led = false;
+  }
+
+  override beginRenderList(list: unknown) {
+    super.beginRenderList(list);
+    this.list ??= list as RenderList;
+  }
+
+  override finishRenderList(list: unknown) {
+    const { lead } = this;
+    if (lead && list === this.list) {
+      this.lead = undefined;
+      this.led = !this.list!.bundles.length;
+      if (this.led) this.list!.unshift(lead, lead.geometry, lead.material, -Infinity, 0, null, null);
+    }
+    super.finishRenderList(list);
+  }
+}
+
 /** Leaves nothing out, wherever it is. */
-class EveryDraw extends T.StandardDrawingPipeline {
+class EveryDraw extends LeadingDraw {
+  start(lead?: T.Mesh) { this.begins(lead); }
   override isCulled() { return false; }
 }
 
 /** Puts something in place and gives back what takes it away again. */
 export type Enter = () => () => void;
 const enters = new WeakMap<object, Enter>();
-const compilers = new WeakMap<T.WebGPURenderer, T.StandardDrawingPipeline>();
+const compilers = new WeakMap<T.WebGPURenderer, EveryDraw>();
 
 /** Whether `compileDraws` can stand in for the renderer's own compile. */
 export function compilesDraws(renderer: T.WebGPURenderer) {
@@ -409,8 +443,9 @@ export function compilesDraws(renderer: T.WebGPURenderer) {
 
 /** Has Three make everything that `draw` needs for its objects, those outside the picture included. r188 collects the
  * draws before `compile` returns. It then prepares one after the other between the frames, each with the target, the
- * outputs and the context that it was collected with. `enter` is for whatever else a shader is built from. */
-export function compileDraws(renderer: T.WebGPURenderer, compile: () => Promise<void>, draw: Draw, enter: Enter) {
+ * outputs and the context that it was collected with. `enter` is for whatever else a shader is built from, and `lead` is
+ * drawn before the objects. */
+export function compileDraws(renderer: T.WebGPURenderer, compile: () => Promise<void>, draw: Draw, enter: Enter, lead?: T.Mesh) {
   const r = renderer as Compiler;
   let every = compilers.get(renderer);
   if (!every) {
@@ -445,6 +480,7 @@ export function compileDraws(renderer: T.WebGPURenderer, compile: () => Promise<
   };
   try {
     renderer.drawingPipeline = every;
+    every.start(lead);
     return compile();
   } finally {
     renderer.drawingPipeline = drawingPipeline;

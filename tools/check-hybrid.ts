@@ -1120,6 +1120,10 @@ if (!log.includes("hardware ray queries: true")) {
   equivalent("early-mirror-steady","early-mirror-first");
   equivalent("early-mirror-order","early-mirror-edit");
   compare("early-mirror-first","early-mirror-edit");
+  await runFixture("depth-seed",/depth seed checks passed/);
+  for (let i=0;i<12;i++) compare("seed-all"+i,"seed-all"+i+"-without",true);
+  for (const odd of ["colour","offset","stencil","blend","hidden","callback","output","glow","bundle"])
+    for (const i of [0,1]) compare("seed-"+odd+i,"seed-"+odd+i+"-without",true);
   await runFixture("material-scheduling", /material scheduling checks passed/);
   for (const step of ["start", "edit", "empty"]) {
     // Without room for its hits all rays are shaded where they were traced.

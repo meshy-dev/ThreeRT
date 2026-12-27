@@ -46,9 +46,17 @@ const RECHECK = 60;
 // render a portal recursively, or hand a game's uniforms a normal material.
 // Restore even inherited properties and their exact descriptors on failure.
 export function mutePrepassCallbacks(object: THREE.Object3D) {
-  // A batch notes in one of its own that the list of its draws changes.
-  const proto = (object as THREE.BatchedMesh).isBatchedMesh ? THREE.BatchedMesh.prototype : THREE.Object3D.prototype;
-  if (object.onBeforeRender !== proto.onBeforeRender || object.onAfterRender !== proto.onAfterRender) return mute(object, proto);
+  if (callsBack(object)) return mute(object, prototypeOf(object));
+}
+
+// A batch notes in a callback of its own that the list of its draws changes.
+const prototypeOf = (object: THREE.Object3D) =>
+  (object as THREE.BatchedMesh).isBatchedMesh ? THREE.BatchedMesh.prototype : THREE.Object3D.prototype;
+
+/** Whether the application has a render callback on the object. */
+export function callsBack(object: THREE.Object3D) {
+  const proto = prototypeOf(object);
+  return object.onBeforeRender !== proto.onBeforeRender || object.onAfterRender !== proto.onAfterRender;
 }
 
 function mute(object: THREE.Object3D, proto: THREE.Object3D) {
@@ -374,6 +382,8 @@ export class SurfaceContext {
     this.version = original.version;
     return this.node = context({
       ...coordinates,
+      // The camera's draw has it too, see depth-seed.ts.
+      invariant: true,
       ...(this.textures && { getTextureBias: this.textures.getTextureBias }),
       ...(aa && {
         // The unlit material writes its guide after getOutput.

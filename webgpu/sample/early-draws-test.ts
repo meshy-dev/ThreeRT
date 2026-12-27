@@ -75,7 +75,9 @@ async function main() {
   const debug = renderer.debug as unknown as { onNodeBuilderCreated: ((b: unknown, o: { object: T.Object3D }) => void) | null };
   const wall = new T.PlaneGeometry(100, 6), known = new Set<T.Object3D>();
   let builds: T.Object3D[] = [];
-  debug.onNodeBuilderCreated = (_, { object }) => { if (known.has(object)) builds.push(object); };
+  debug.onNodeBuilderCreated = (_, { object }) => {
+    if (known.has(object) || (object as T.Mesh<T.BufferGeometry, T.Material>).material.name === "ThreeRT depth seed") builds.push(object);
+  };
 
   for (const path of ["control", "frame", "late", "compile"]) {
     const scene = new T.Scene(), camera = makeCamera(), objects = kinds();

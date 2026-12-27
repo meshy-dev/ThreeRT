@@ -368,6 +368,15 @@ These read level 0: maps on `uv1` to `uv3` of a mesh whose positions are only on
 
 Three makes the shader, the buffers and the textures of an object when it first draws it, which can take longer than a frame has. The first frame of a scene therefore takes every visible object through the camera passes, wherever it is. Outside the picture an object is drawn with zero vertices and without its render callbacks. Later frames do the same for objects that are new or have another material or geometry, for about 2 ms per frame. One shader can take longer than that, and the next frames then wait until it is paid off. `stats.earlyDraws` counts these draws and `stats.earlyMs` is their time.
 
+The camera pass starts with the depth that the G-buffer has found, so the material of a surface only runs where nothing is in front of it. That needs both passes to agree on every surface. A frame goes without it, and `stats.depthReused` is false, while the picture shows a traced object with one of these:
+
+- a render callback, on the object, its material or the scene, because only the camera pass calls it
+- `colorWrite: false`, a blending other than normal, `stencilWrite`, or a depth test for what is behind
+- a `polygonOffset` that pushes it back
+- a node beside `colorNode`, `opacityNode`, `alphaTestNode`, `maskNode` and `fragmentNode` that discards, or an `outputNode` that rays cannot repeat
+
+An object with `stencilWrite` that is not traced and a `BundleGroup` have the same effect. MSAA, a logarithmic depth buffer and `scene.overrideMaterial` do not use it either.
+
 This makes the first frame of a scene longer. Use `compileAsync` to prepare it behind a loading screen. Another set of lights, another environment or another effect can need new shaders for everything. What is in the picture then gets them at once and the rest as time allows. An object that is added inside the picture is drawn right away and can hold up that frame. Objects with `visible = false` and those on layers that the camera does not show are not prepared. Neither are auxiliary cameras or views without rays.
 
 Try [Spectral Bloom](sample/spectral-bloom.ts) with `node cli/threert.ts build webgpu/sample/spectral-bloom.ts --renderer hybrid --out out/bloom --quality medium --ray-sampling sobol --render-scale 1 --analyze-frames 120`. Run the executable with `--window --mode hybrid --size 1280x720`. Use 1–3 for wide, macro and mirror views, 4 for the tour, M for selected material layers, V for local media, arrow keys to orbit and Space to pause.

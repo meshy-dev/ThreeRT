@@ -304,6 +304,8 @@ export interface HybridStats {
   /** Objects outside the picture that this frame has made ready, counted once for each pass of the camera, and the time it took. */
   earlyDraws: number;
   earlyMs: number;
+  /** The draw of the camera began with the depth of the G-buffer, so that hidden pixels were not shaded. */
+  depthReused: boolean;
   /** The fog of the scene is lit by its lights. */
   volumetricFog: boolean;
   volumetricFogBytes: number;
@@ -418,6 +420,7 @@ export const emptyStats = (): HybridStats => ({
   programmedMaterials: 0,
   earlyDraws: 0,
   earlyMs: 0,
+  depthReused: false,
   volumetricFog: false,
   volumetricFogBytes: 0,
   thinReflections: false,

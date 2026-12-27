@@ -73,7 +73,7 @@ interface CameraView {
   trace?: () => void;
   variant?: VisibilityVariant;
   /** Takes the draws of such a view. */
-  collect?: (scene: THREE.Scene, camera: THREE.Camera, draw: Draw) => void;
+  collect?: (scene: THREE.Scene, camera: THREE.Camera, draw: Draw, lead?: THREE.Mesh) => void;
 }
 
 /** What the parts of the pass have to say about the draws of a view while their shaders are built. */
@@ -331,6 +331,7 @@ export class VisibilityPass {
       traceReflections: params.reflectionRays > 0 && options.reflectionGuide !== false,
       materialGuides: this.reconstruction?.wantsMaterial,
     });
+    this.seed = new DepthSeed(this.renderer.reversedDepthBuffer);
     this.lighting = new CameraLighting({
       outputs: this.outputs,
       gloss: this.gloss,
@@ -547,8 +548,8 @@ export class VisibilityPass {
       size.set(...scaled.provider?.input ?? scaled.desired);
     }
     const jobs: Promise<void>[] = [];
-    view.collect = (stage, eye, draw) => {
-      jobs.push(compileDraws(renderer, () => compile(stage, eye), draw, () => this.enter(state)));
+    view.collect = (stage, eye, draw, lead) => {
+      jobs.push(compileDraws(renderer, () => compile(stage, eye), draw, () => this.enter(state), lead));
     };
     try {
       if (picture) renderer.setRenderTarget(picture.target);
@@ -714,21 +715,26 @@ export class VisibilityPass {
   }
   private readonly guides = new GuidePipeline((object, geometry, material) => {
     const receives = this.receives(object, material);
-    this.checkSky(object, this.projected?.batch(object)?.source ?? material, receives);
+    this.checkCoverage(object, this.projected?.batch(object)?.source ?? material, receives);
     if (!receives) return;
     const normal = this.normalFor(object, geometry, material);
     return this.deformations.has(object) ? this.deformations.material(object, material, normal) : normal;
   });
 
-  // Background motion needs known depth coverage. Ordinary draws and the
-  // meshlet pipeline submit the same view through different paths.
-  private checkSky(object: THREE.Object3D, material: THREE.Material, receives: boolean) {
+  // Background motion and the depth seed need known depth coverage. Ordinary
+  // draws and the meshlet pipeline submit the same view through different paths.
+  private checkCoverage(object: THREE.Object3D, material: THREE.Material, receives: boolean) {
     if (this.sky && (!receives || !skyOccluder(object, material))) this.sky = undefined;
+    // Three batches only what a depth pass of its own could draw first.
+    if (!this.projected?.batch(object)) this.seed.add(object, material, receives, this.discardsLate);
   }
+
+  private readonly discardsLate = (material: THREE.Material) =>
+    !!(material as THREE.NodeMaterial).isNodeMaterial && this.hits.discardsLate(material as THREE.MeshPhysicalNodeMaterial);
 
   private drawNormals: Draw = (object, scene, camera, geometry, material, group, lights, clipping, id) => {
     const receives = this.receives(object, material);
-    if (!this.early.normals.drawing) this.checkSky(object, material, receives);
+    if (!this.early.normals.drawing) this.checkCoverage(object, material, receives);
     if (!receives) return;
     const deformed = this.deformations.has(object);
     const normal = this.normalFor(object, geometry, material, deformed);
@@ -764,15 +770,15 @@ export class VisibilityPass {
 
   /** Draws the scene with one of the passes of the camera. A pipeline of the application or a diagnostic has its own way. */
   private drawScene({ collect }: CameraView, early: EarlyDraws, scene: THREE.Scene, camera: THREE.Camera, draw: Draw,
-    render: (draw: Draw) => void = () => this.renderer.render(scene, camera)) {
-    if (collect) return collect(scene, camera, draw);
+    render: (draw: Draw) => void = () => this.renderer.render(scene, camera), lead?: THREE.Mesh) {
+    if (collect) return collect(scene, camera, draw, lead);
     const { renderer } = this;
     const submit = (draw: Draw) => {
       renderer.setRenderObjectFunction(draw);
       render(draw);
     };
     if (this.projected || this.inspector?.visual) submit(draw);
-    else early.render(renderer, scene, camera, draw, submit);
+    else early.render(renderer, scene, camera, draw, submit, lead);
   }
 
   /** The attachments of the G-buffer, with those that the upscaler wants. */
@@ -829,6 +835,7 @@ export class VisibilityPass {
     const specularAA = this.activeSpecularAA(view);
     stats.specularAA = !!specularAA;
     const surfaces = this.surfaceContext.update(contextNode, specularAA);
+    this.seed.begin(scene);
     const restore = mutePrepassCallbacks(scene);
     try {
       // SceneDraws.collect() already updated world matrices and prepass mutes
@@ -1221,17 +1228,15 @@ export class VisibilityPass {
     }
   };
 
-  private seed?: { depth: THREE.DepthTexture; draw: DepthSeed };
-  // Every pixel of the G-buffer has to be a sample of the target.
-  private depthSeed(scene: THREE.Scene, target: THREE.RenderTarget | null) {
-    const { renderer, gbuffer, size } = this, depth = gbuffer.depthTexture!;
-    if (scene.overrideMaterial || this.inspector?.visual || (target ? target.samples : renderer.samples) > 1 ||
-        (target && (!target.depthBuffer || target.width !== size.x || target.height !== size.y || target.scissorTest))) return;
-    if (this.seed?.depth !== depth) {
-      this.seed?.draw.dispose();
-      this.seed = { depth, draw: new DepthSeed(depth, renderer.reversedDepthBuffer) };
-    }
-    return this.seed.draw.mesh;
+  private readonly seed: DepthSeed;
+  // Every pixel of the G-buffer has to be a sample of the target. With a logarithmic depth the materials write their own,
+  // and are rejected after they have run.
+  private depthSeed(scene: THREE.Scene, target: THREE.RenderTarget | null, { gbuffer, size, collect }: CameraView) {
+    const { renderer } = this;
+    if (scene.overrideMaterial || this.inspector?.visual || renderer.logarithmicDepthBuffer ||
+        (target ?? renderer).samples > 1 || !(target ? target.depthBuffer : renderer.depth) ||
+        (!collect && target && (target.width !== size.x || target.height !== size.y || target.scissorTest))) return;
+    return this.seed.of(gbuffer.depthTexture!, !!collect);
   }
 
   private draw(scene: THREE.Scene, camera: THREE.Camera, view: CameraView) {
@@ -1262,11 +1267,13 @@ export class VisibilityPass {
       renderer.contextNode = this.context(view, variant, original, enabled);
       this.lighting.state.drawing = true;
       if (view.on.volumetricFog) scene.backgroundNode = volumetricFog!.plain(scene, renderer) ?? backgroundNode;
+      const seed = this.depthSeed(scene, target, view);
       if (this.projected) {
         renderer.drawingPipeline = this.projected;
-        this.projected.seed = this.depthSeed(scene, target);
+        this.projected.seed = seed;
         renderer.render(scene, camera);
-      } else this.drawScene(view, this.early.lit, scene, camera, this.drawLit);
+      } else this.drawScene(view, this.early.lit, scene, camera, this.drawLit, undefined, seed);
+      stats.depthReused = !!seed && (!!this.projected || this.early.lit.led);
       stats.earlyDraws = this.spare.objects;
       stats.earlyMs = this.spare.spent;
       stats.active = true;
@@ -1360,7 +1367,7 @@ export class VisibilityPass {
     this.chunks?.dispose();
     this.rays.destroy();
     this.gbuffer.dispose();
-    this.seed?.draw.dispose();
+    this.seed.dispose();
     this.retainedPrepass?.clear();
     this.normals.dispose();
     for (const t of [...this.outputs, this.gloss]) t.dispose();

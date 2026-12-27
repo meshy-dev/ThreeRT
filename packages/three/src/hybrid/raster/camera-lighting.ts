@@ -230,6 +230,8 @@ export class CameraLighting {
       if (moves) frame.velocity!.install(overrides, object => setup.batch(object));
       return context({
         ...hooks,
+        // To the bit where the G-buffer has them.
+        invariant: true,
         ...((shadows.used || moves) && { overrideNodes: overrides }),
         ...(setup.textures && { getTextureBias: setup.textures.getTextureBias }),
         ...(setup.occlusion && !sparse && { ao: indirect.occlusion }),

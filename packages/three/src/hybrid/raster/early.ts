@@ -1,7 +1,7 @@
 // Three.js makes the shader, the buffers and the textures of an object when it first draws it, which can take longer than
 // a frame has. Here every object goes through the passes of the camera as soon as it is in the scene, wherever it is.
 import * as THREE from "three/webgpu";
-import { programKey, type Draw } from "../../three-compat.ts";
+import { LeadingDraw, programKey, type Draw } from "../../three-compat.ts";
 import { mutePrepassCallbacks } from "./prepass.ts";
 
 /** What a frame spends on objects that have come later, in milliseconds. */
@@ -41,7 +41,7 @@ const versionOf = ({ material }: Drawn) =>
 
 /** Draws one pass of the camera. In the first frame of a scene it takes all objects along, later those that are new as
  * far as the time allows. */
-export class EarlyDraws extends THREE.StandardDrawingPipeline {
+export class EarlyDraws extends LeadingDraw {
   private readonly time: SpareTime;
   private readonly scenes = new WeakMap<THREE.Scene, { key: string; ready: WeakMap<THREE.Object3D, Ready> }>();
   private ready = new WeakMap<THREE.Object3D, Ready>();
@@ -57,8 +57,10 @@ export class EarlyDraws extends THREE.StandardDrawingPipeline {
     this.time = time;
   }
 
-  /** Runs a render of the scene with this pipeline. `draw` is what the pass does for an object. */
-  render(renderer: THREE.WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera, draw: Draw, render: (draw: Draw) => void) {
+  /** Runs a render of the scene with this pipeline. `draw` is what the pass does for an object, and `lead` comes before
+   * them all. */
+  render(renderer: THREE.WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera, draw: Draw, render: (draw: Draw) => void,
+    lead?: THREE.Mesh) {
     const { drawingPipeline } = renderer;
     let state = this.scenes.get(scene), checked = false;
     this.first = !state;
@@ -91,8 +93,10 @@ export class EarlyDraws extends THREE.StandardDrawingPipeline {
     };
     try {
       renderer.drawingPipeline = this;
+      this.begins(lead);
       render(hook);
     } finally {
+      this.lead = undefined;
       renderer.drawingPipeline = drawingPipeline;
       this.camera = undefined;
     }

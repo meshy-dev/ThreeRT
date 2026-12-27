@@ -2,7 +2,7 @@
 // types, tangent normals and BSDF math come from the native GPU library.
 import * as THREE from "three/webgpu";
 import { SkyMap } from "../lights/environment.ts";
-import { compileNodeMaterial, type TSLMaterial } from "../../tsl.ts";
+import { compileNodeMaterial, LATE_DISCARD, type TSLMaterial } from "../../tsl.ts";
 import { directLighting, hitModel, modelMap, modelMapNames, modelProperties, type HitModel } from "../materials/models.ts";
 import type { NodeMaterialFrame } from "../../types.ts";
 import { reflectionWGSL } from "./reflections.ts";
@@ -464,6 +464,14 @@ export class BounceMaterials {
       entry.failure = error;
     }
     return entry;
+  }
+
+  /** Whether a slot of a material beside those of its coverage may leave out pixels. What an `outputNode` does is only
+   * known if a hit can run it. */
+  discardsLate(mat: Surface) {
+    const programs = this.cache.get(mat)?.entries ?? [];
+    return programs.some(({ result }) => result?.dropped.some(d => d.needs.includes(LATE_DISCARD))) ||
+      (!!mat.outputNode && !programs.some(({ result }) => result?.used.includes("outputNode")));
   }
 
   private findProgram(mat: Surface, geometry: THREE.BufferGeometry, count: number, object?: THREE.Object3D) {
