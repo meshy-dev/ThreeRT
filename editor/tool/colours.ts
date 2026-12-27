@@ -6,8 +6,8 @@
 // palette, where many places share one colour, is left out, and the colours go on the corners. Each way is compared with what
 // is to be seen, all over the surface, and the closest one is taken. A part that none of them is close enough for is named.
 import { isDeepStrictEqual } from "node:util";
-import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
-import { toLinear, type Model, type Part } from "../asset/model.ts";
+import { GlbWriter, readGLB, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
+import { cross, toLinear, turn, type Model, type Part, type Vec3 } from "../asset/model.ts";
 import { pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
 
 /** Paint makes a light spot at most this much lighter than itself. */
@@ -23,7 +23,7 @@ const REPEATS = 64;
 
 interface Pixels { width: number; height: number; data: Uint8Array; opaque: boolean }
 /** A primitive with a picture. For each corner three numbers of what tints the picture, and three of the paint over it. */
-interface Use { prim: GltfPrimitive; part: Part; own: GltfMaterial; index: Uint32Array; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
+interface Use { prim: GltfPrimitive; part: Part; own: GltfMaterial; index: Uint32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
 /** What a use gets: a picture with the paint in it, or a colour for each corner and no picture. `off`: on how much of its
  *  surface that shows. */
 interface Dress { picture?: Uint8Array; corners?: Map<Use, Float32Array>; off: Map<Use, number> }
@@ -55,7 +55,7 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
   for (const { picture, wear } of groups) {
     const seen = await decode(picture.bytes);
     if (!seen) { keep(wear, "its picture can't be read"); continue; }
-    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
+    const uses = wear.map(p => useOf(json.materials![p.material!], picture, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
     keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
     if (!some.length) continue;
     // Planks that differ only in their size are measured together, or each would get a picture of its own.
@@ -113,21 +113,17 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 }
 
 /** Undefined: it can't be told which places of the picture are on it. */
-function useOf(glb: Glb, own: GltfMaterial, { info }: Picture, prim: GltfPrimitive, part: Part): Use | undefined {
-  const { attributes: a, extensions } = prim, over = part.paint!, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
-  if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined) return;
-  try {
-    const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : new Uint32Array(readAccessor(glb, prim.indices).array);
-    const { offset: [ox, oy] = [0, 0], scale: [sx, sy] = [1, 1], rotation = 0 } = shift ?? {}, c = Math.cos(rotation), s = Math.sin(rotation);
-    for (let i = 0; i < uv.length; i += 2) { const x = uv[i] * sx, y = uv[i + 1] * sy; uv[i] = c * x + s * y + ox; uv[i + 1] = c * y - s * x + oy; }
-    const color = a.COLOR_0 === undefined ? undefined : readFloats(glb, a.COLOR_0), base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1];
-    const coat = new Float32Array(count * 6), alpha = color?.size === 4 ? Float32Array.from({ length: count }, (_, i) => color.array[i * 4 + 3]) : undefined;
-    for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) {
-      const all = color ? color.array[i * color.size + k] : 1, share = Math.min(all, over[i * 3 + k]);
-      coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
-    }
-    return { prim, part, own, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 0 };
-  } catch { return undefined; }
+function useOf(own: GltfMaterial, { info }: Picture, prim: GltfPrimitive, part: Part): Use | undefined {
+  const { index, color } = part, over = part.paint!, count = over.length / 3, shift = info.extensions?.KHR_texture_transform, uv = part.rest.find(r => r.name === `TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`)?.array.slice();
+  if (!uv) return;
+  const { offset: [ox, oy] = [0, 0], scale: [sx, sy] = [1, 1], rotation = 0 } = shift ?? {}, c = Math.cos(rotation), s = Math.sin(rotation);
+  for (let i = 0; i < uv.length; i += 2) { const x = uv[i] * sx, y = uv[i + 1] * sy; uv[i] = c * x + s * y + ox; uv[i + 1] = c * y - s * x + oy; }
+  const base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1], coat = new Float32Array(count * 6), alpha = color && Float32Array.from({ length: count }, (_, i) => color[i * 4 + 3]);
+  for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) {
+    const all = color ? color[i * 4 + k] : 1, share = Math.min(all, over[i * 3 + k]);
+    coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
+  }
+  return { prim, part, own, index, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 0 };
 }
 
 /** Finds what takes the picture's light to 1 where the paint is, on average over the surfaces. The corners say little of
@@ -174,11 +170,11 @@ const coatAt = (u: Use, i: number[], s: number[]) => [0, 1, 2, 3, 4, 5].map(k =>
 function share(uses: Use[], is: (u: Use, i: number[], s: number[], area: number) => boolean | void): Map<Use, number> {
   return new Map(uses.map(u => {
     // The two triangles of a wall have as many as a fine mesh, or a few pixels would speak for all of its bricks.
-    const { index, at } = u, some = Math.max(7, Math.ceil(12000 / index.length));
+    const { index, part: { position: at, toAsset } } = u, some = Math.max(7, Math.ceil(12000 / index.length));
     let all = 0, so = 0, next = 0;
     for (let t = 0; t < index.length; t += 3) {
-      const i = [index[t], index[t + 1], index[t + 2]], [p, q, r] = [0, 1, 2].map(k => [at[i[1] * 3 + k] - at[i[0] * 3 + k], at[i[2] * 3 + k] - at[i[0] * 3 + k]]);
-      const area = Math.sqrt((q[0] * r[1] - r[0] * q[1]) ** 2 + (r[0] * p[1] - p[0] * r[1]) ** 2 + (p[0] * q[1] - q[0] * p[1]) ** 2);
+      // As large as its node makes it: a wall is often a cube that only its node makes wide and thin.
+      const i = [index[t], index[t + 1], index[t + 2]], [p, q] = [1, 2].map(n => turn(toAsset, [0, 1, 2].map(k => at[i[n] * 3 + k] - at[i[0] * 3 + k]) as Vec3)), area = Math.hypot(...cross(p, q));
       all += area * some;
       for (let n = 0; n < some; n++) if (is(u, i, SPOTS[next++ % SPOTS.length], area)) so += area;
     }

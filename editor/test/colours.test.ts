@@ -206,6 +206,16 @@ test("paint is as light on a floor of 400 tiles as on a single one", async () =>
   assert.ok(Math.abs(one - many) < 5, `${one} and ${many}`);
 });
 
+test("paint is as light on a part that its node makes wide as on one that is wide itself", async () => {
+  // A thin dark side and a wide white top.
+  const table = (wide: number, node: number) => {
+    const w = new GlbWriter(readGLB(shaped(checks([255, 255, 255], [60, 60, 60], 16), [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, wide, 1, 0, 0], [0.1, 0.1, 0.4, 0.1, 0.1, 0.4, 0.6, 0.1, 0.9, 0.1, 0.6, 0.4])));
+    w.json.nodes![part(crate, "Lid").node].scale = [1, 1, node];
+    return firstRed(w.finish());
+  };
+  assert.equal(await table(1, 10), await table(10, 1));
+});
+
 test("paint on black has its own colour, also when only one spot of a palette is black", async () => {
   for (const dark of [0, 5, 17]) {
     const palette = checks([40, 160, 60], [230, 200, 60], 16, ({ data }) => { for (let i = 0; i < 256; i++) if (i < 128 && i % 16 < 8) data.fill(dark, i * 4, i * 4 + 3); });

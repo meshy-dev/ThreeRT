@@ -89,7 +89,7 @@ export function normalize(v: ArrayLike<number>): Vec3 {
   return [v[0] / l, v[1] / l, v[2] / l];
 }
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+export const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 /** The rotation from asset space to a frame whose y axis is `up`. The identity when up is already +y. */
 function uprightFrame(up: Vec3): number[] {
