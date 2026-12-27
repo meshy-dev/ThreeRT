@@ -20,10 +20,11 @@ const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("he
 const slashes = (path: string) => path.split(sep).join("/");
 /** One spelling for a name: an "ä" on the disk can also be an "a" and two dots, which looks the same. */
 const spelled = (name: string) => name.normalize("NFC");
-/** The name of an asset's draft. What a file name can't say goes into a hash, so no two assets share one. */
+/** The name of an asset's draft. What a file name can't say goes into a hash, so no two assets share one. Upper and lower
+ *  case it can say, so the hash leaves them out: where My-Rock.glb and my-rock.glb are one file, their draft is one too. */
 const fileName = (key: string) => {
   const short = key.replace(/\.glb$/i, "").replace(/[^\w.]+/g, "-").replace(/^-+|-+$/g, "") || "asset";
-  return /^[\w./]+\.glb$/.test(key) ? short : `${short}-${sha(new TextEncoder().encode(key)).slice(0, 8)}`;
+  return /^[\w./]+\.glb$/.test(key) ? short : `${short}-${sha(new TextEncoder().encode(key.replace(/[A-Z](?=.*\.)/g, c => c.toLowerCase()))).slice(0, 8)}`;
 };
 
 /** Whether a disk can take two names for one: many don't tell upper from lower case. */

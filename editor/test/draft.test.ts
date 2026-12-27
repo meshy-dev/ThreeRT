@@ -160,16 +160,20 @@ test("a name that can be spelled in two ways is one asset", () => {
 });
 
 test("an asset whose name changes from lower to upper case keeps its draft where both are one file", t => {
-  const dir = project(), s = new Drafts(dir), now = "assets/Rock.glb";
-  s.apply(rock, FLAT);
-  renameSync(join(dir, rock), join(dir, now));
-  if (!existsSync(join(dir, rock))) return t.diagnostic("this disk tells upper from lower case");
-  assert.deepEqual([s.resolveKey("Rock"), s.resolveKey(rock), ids(s, now)], [now, now, ["flatten1"]]);
-  assert.deepEqual(s.edited(s.glbs()), { keys: [now], problems: [] });
-  assert.deepEqual([s.apply(now, MOSS).version, s.move(now, -1), ids(s, now), s.edited().keys], [2, 1, ["flatten1"], [now]]);
-  // The folder can be spelled in another way than the project says. That is no second asset.
-  renameSync(join(dir, "assets"), join(dir, "Assets"));
-  assert.deepEqual([s.resolveKey("Rock"), ids(s, now), s.edited(s.glbs()).keys], [now, ["flatten1"], [now]]);
+  // The second one's draft has a hash in its name.
+  for (const [was, name] of [["rock", "Rock"], ["my-rock", "My-Rock"]]) {
+    const dir = project(), s = new Drafts(dir), old = `assets/${was}.glb`, now = `assets/${name}.glb`;
+    renameSync(join(dir, rock), join(dir, old));
+    s.apply(old, FLAT);
+    renameSync(join(dir, old), join(dir, now));
+    if (!existsSync(join(dir, old))) return t.diagnostic("this disk tells upper from lower case");
+    assert.deepEqual([s.resolveKey(name), s.resolveKey(old), ids(s, now)], [now, now, ["flatten1"]]);
+    assert.deepEqual(s.edited(s.glbs()), { keys: [now], problems: [] });
+    assert.deepEqual([s.apply(now, MOSS).version, s.move(now, -1), ids(s, now), s.edited().keys], [2, 1, ["flatten1"], [now]]);
+    // The folder can be spelled in another way than the project says. That is no second asset.
+    renameSync(join(dir, "assets"), join(dir, "Assets"));
+    assert.deepEqual([s.resolveKey(name), ids(s, now), s.edited(s.glbs()).keys], [now, ["flatten1"], [now]]);
+  }
 });
 
 test("no name leads out of the project", () => {
