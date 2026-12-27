@@ -878,8 +878,8 @@ const at = (a: ArrayLike<number>, v: number, size = 3): Vec3 => [a[v * size], a[
 /** `old` turned as far as the surface under it has turned. So a file keeps the shading that its maker gave it, which is often not the plain one of its faces. */
 function turned(old: Vec3, was: Vec3, now: Vec3): Vec3 {
   const a = normalize(was), b = normalize(now), c = dot(a, b);
-  if (!dot(b, b) || c > 1 - 1e-7 && dot(old, old)) return old;
-  if (!dot(a, a) || !dot(old, old) || c < 1e-6 - 1) return b;
+  if (dot(old, old) && (!dot(a, a) || !dot(b, b) || c > 1 - 1e-7)) return old;
+  if (!dot(old, old) || c < 1e-6 - 1) return b;
   const axis = cross(a, b), side = cross(axis, old), on = cross(axis, side);
   return normalize(old.map((x, k) => x + side[k] + on[k] / (1 + c)));
 }

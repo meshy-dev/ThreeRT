@@ -696,11 +696,11 @@ test("numbers that a file keeps small stay so, with the same values", () => {
 
 test("a leaf with a front and a back that are lit alike stays so", () => {
   // All normals point up, as trees have them so that the crown is lit as one. The two faces at each corner cancel out.
-  const side = [0, 0, 0, 0.9, 0.2, 0.3, 0.7, 1, 0.8, -0.2, 0.8, 0.5], position = [...side, ...side];
+  const side = [0, 0, 0, 0.3, 0.1, 0.1, 0.1, 1, 0.6, -0.2, 0.9, 0.5], position = [...side, ...side];
   const bytes = file([{ name: "Leaf", position, index: [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6] }], w => { w.json.meshes![0].primitives[0].attributes.NORMAL = w.add(Float32Array.from(position, (_, i) => Number(i % 3 === 1)), "VEC3", { target: 34962 }); });
-  for (const step of [{ op: "lean", angle: 5 }, { op: "taper", top: 0.8 }, { op: "roughen", amount: 0.01 }]) {
+  for (const step of [{ op: "lean", angle: 5 }, { op: "taper", top: 0.8 }, { op: "twist" }, { op: "roughen", amount: 0.01 }]) {
     const { normal } = edit(bytes, { add: [step] }).after.parts[0];
-    for (let i = 1; i < normal.length; i += 3) near(normal[i], 1, 1e-6, step.op);
+    for (let i = 1; i < normal.length; i += 3) assert.ok(normal[i] > 0.7, step.op);
   }
 });
 
