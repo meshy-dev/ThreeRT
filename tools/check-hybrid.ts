@@ -1115,7 +1115,8 @@ if (!log.includes("hardware ray queries: true")) {
   compare("bins-edit", "bins-empty");
   await runFixture("physical",/physical checks passed/);
   equivalent("physical-constant","physical-node");
-  equivalent("physical-constant","physical-mapped");
+  // Only the scene with constants has a program, and with it a queue. Its glass ball shows the rounded directions.
+  equivalent("physical-constant","physical-mapped",0.01,2,12);
   equivalent("physical-detail","physical-detail-node");
   equivalent("physical-relief","physical-relief-uv1");
   equivalent("physical-relief","physical-relief-both");
