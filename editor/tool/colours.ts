@@ -12,6 +12,9 @@ import { pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
 
 /** Paint makes a light spot at most this much lighter than itself. */
 const TOP = 1.6;
+/** A little light for every place of a picture, about that of #030303, which nobody sees. A black tyre has no light and dark
+ *  to keep, and with it the paint comes out as it is there, and not times nothing. */
+const FAINT = 0.001;
 /** How far a colour may be off, of 255. More than that is seen, and `SHARE` of a surface may have it. Of what has more, only
  *  more than `MUCH` is worth a word. */
 const APART = 12, SHARE = 0.02, MUCH = 0.1;
@@ -131,7 +134,7 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
       weight += part;
       return true;
     });
-    use.gain = 1 / Math.min(1, Math.max(0.02, weight ? sum / weight : 0.25));
+    use.gain = 1 / (FAINT + (weight ? sum / weight : 0.25));
     return use;
   } catch { return undefined; }
 }
@@ -148,7 +151,7 @@ function texels({ wrapS = 10497, wrapT = 10497 }: Record<string, number>, { widt
 
 /** What is to be seen: the tint times the picture, and the paint times how light that is there. */
 function shown(out: Uint8Array | number[], o: number, pic: Uint8Array, p: number, coat: ArrayLike<number>, c: number, unit: number, gain: number) {
-  const [x, y, z] = [toLinear[pic[p]], toLinear[pic[p + 1]], toLinear[pic[p + 2]]], lit = Math.min(TOP, light(x, y, z) * gain);
+  const [x, y, z] = [toLinear[pic[p]], toLinear[pic[p + 1]], toLinear[pic[p + 2]]], lit = Math.min(TOP, (FAINT + light(x, y, z)) * gain);
   out[o] = byte((coat[c] * x + coat[c + 3] * lit) / unit); out[o + 1] = byte((coat[c + 1] * y + coat[c + 4] * lit) / unit); out[o + 2] = byte((coat[c + 2] * z + coat[c + 5] * lit) / unit);
 }
 

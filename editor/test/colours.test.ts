@@ -151,6 +151,14 @@ test("paint has its own colour also where all corners of a box are on the light 
   }
 });
 
+test("paint on black has its own colour, also when only one spot of a palette is black", async () => {
+  for (const dark of [0, 5, 17]) {
+    const palette = checks([40, 160, 60], [230, 200, 60], 16, ({ data }) => { for (let i = 0; i < 256; i++) if (i < 128 && i % 16 < 8) data.fill(dark, i * 4, i * 4 + 3); });
+    const { bytes } = await painted(placed(pictured({ Lid: palette }), () => 0.1), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+    assert.deepEqual([...new Set((await seen(bytes, "Lid")).map(c => c.hex))], ["#d02020"], `a black of ${dark}`);
+  }
+});
+
 test("what is clear in the picture stays clear, and never goes on the corners", async () => {
   const holes = checks([40, 160, 60], [25, 110, 40], 64, ({ data }) => { for (let i = 3; i < data.length / 2; i += 4) data[i] = 0; });
   const leaves = material(pictured({ Lid: holes }), m => { if (m.pbrMetallicRoughness?.baseColorTexture) m.alphaMode = "MASK"; }), { tinted, bytes } = await painted(leaves, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]);
