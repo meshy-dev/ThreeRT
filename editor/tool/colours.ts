@@ -127,16 +127,18 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
     const use: Use = { prim, part, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 1 }, texel = texels(sampler, seen);
     // What takes the picture's light to 1 where the paint is, on average over the surface. The corners say little of that: a
     // box has all of its own on the frame of its picture.
-    let sum = 0, weight = 0;
+    const lights = new Float64Array(100001);
     share([use], (_, i, s, area) => {
       const c = coatAt(use, i, s), paint = light(c[3], c[4], c[5]);
       if (!paint) return false;
       const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, part = area * paint / (paint + light(c[0], c[1], c[2])) * seen.data[o + 3] / 255;
-      sum += part * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]);
-      weight += part;
+      lights[Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]))] += part;
       return true;
     });
-    use.gain = 1 / (FAINT + (weight ? sum / weight : 0.25));
+    // What is cut off at the top counts as little as it shows, or a few white spots would make the paint dark.
+    const weight = lights.reduce((s, v) => s + v, 0);
+    use.gain = weight ? 1 / FAINT : 4;
+    for (let n = 0; n < 30 && weight; n++) use.gain *= weight / lights.reduce((s, v, l) => s + v * Math.min(TOP, (FAINT + l / 1e5) * use.gain), 0);
     return use;
   } catch { return undefined; }
 }
@@ -157,21 +159,22 @@ function shown(out: Uint8Array | number[], o: number, pic: Uint8Array, p: number
   out[o] = byte((coat[c] * x + coat[c + 3] * lit) / unit); out[o + 1] = byte((coat[c + 1] * y + coat[c + 4] * lit) / unit); out[o + 2] = byte((coat[c + 2] * z + coat[c + 5] * lit) / unit);
 }
 
-/** A place on a triangle has a share of each of its corners. All of these are inside: on the corners themselves, colours for
- *  the corners are always right, also where all between them is wrong. */
-const SPOTS = [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8], [0.45, 0.45, 0.1], [0.1, 0.45, 0.45], [0.45, 0.1, 0.45], [1 / 3, 1 / 3, 1 / 3]];
+/** Places on a triangle, evenly spread: the share that each has of the corners. All are inside: on the corners themselves,
+ *  colours for the corners are always right, also where all between them is wrong. */
+const spots = (n: number) => Array.from({ length: n }, (_, i) => { const a = Math.sqrt((i + 0.5) / n), b = (i + 0.5) * 0.618034 % 1; return [1 - a, a * (1 - b), a * b]; });
 const mix = (a: Float32Array, size: number, k: number, i: number[], s: number[]) => s[0] * a[i[0] * size + k] + s[1] * a[i[1] * size + k] + s[2] * a[i[2] * size + k];
 const coatAt = (u: Use, i: number[], s: number[]) => [0, 1, 2, 3, 4, 5].map(k => mix(u.coat, 6, k, i, s));
 /** On how much of each surface something is so. */
 function share(uses: Use[], is: (u: Use, i: number[], s: number[], area: number) => boolean): Map<Use, number> {
   return new Map(uses.map(u => {
-    const { index, at } = u;
+    // The two triangles of a wall have as many as a fine mesh, or a few pixels would speak for all of its bricks.
+    const { index, at } = u, some = spots(Math.max(7, Math.ceil(12000 / index.length)));
     let all = 0, so = 0;
     for (let t = 0; t < index.length; t += 3) {
       const i = [index[t], index[t + 1], index[t + 2]], [p, q, r] = [0, 1, 2].map(k => [at[i[1] * 3 + k] - at[i[0] * 3 + k], at[i[2] * 3 + k] - at[i[0] * 3 + k]]);
       const area = Math.sqrt((q[0] * r[1] - r[0] * q[1]) ** 2 + (r[0] * p[1] - p[0] * r[1]) ** 2 + (p[0] * q[1] - q[0] * p[1]) ** 2);
-      all += area * SPOTS.length;
-      for (const s of SPOTS) if (is(u, i, s, area)) so += area;
+      all += area * some.length;
+      for (const s of some) if (is(u, i, s, area)) so += area;
     }
     return [u, all ? so / all : 0];
   }));

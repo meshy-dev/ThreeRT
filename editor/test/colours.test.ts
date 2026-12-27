@@ -164,7 +164,18 @@ test("paint has its own colour also where all corners of a box are on the light 
   for (const [frame, inside] of [[255, 60], [20, 200]]) {
     const all = [inside, inside, inside], framed = checks(all, all, 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (i < 64 || i >= 4032 || i % 64 === 0 || i % 64 === 63) data.fill(frame, i * 4, i * 4 + 3); });
     const { bytes } = await painted(pictured({ Lid: framed }), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
-    assert.deepEqual([...new Set((await seen(bytes, "Lid")).map(c => c.hex))], ["#d02020"], `a frame of ${frame}`);
+    for (const { hex } of await seen(bytes, "Lid")) assert.ok(channels(hex).every((v, k) => Math.abs(v - [208, 32, 32][k]) < 8), `a frame of ${frame}: ${hex}`);
+  }
+});
+
+test("paint is as light as it was asked for on bricks that repeat, whichever of their pixels are at round places", async () => {
+  const bricks = checks([140, 80, 60], [140, 80, 60], 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (i % 32 < 2 || (i >> 6) % 16 < 2) data.set([165, 155, 140], i * 4); }), light = ([r, g, b]: number[]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  for (const n of [1, 5, 10]) {
+    const { bytes } = await painted(pictured({ Lid: { bytes: bricks, extensions: { KHR_texture_transform: { scale: [n, n] } } } }), [{ op: "recolor", color: "#d02020", part: "Lid" }]), data = await sharp(pictureOf(bytes, "Lid").bytes).removeAlpha().raw().toBuffer();
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 3) sum += light(hexToLinear("#" + data.subarray(i, i + 3).toString("hex")));
+    const now = sum / 4096 / light(hexToLinear("#d02020"));
+    assert.ok(Math.abs(now - 1) < 0.05, `${n} times: ${now}`);
   }
 });
 
