@@ -798,7 +798,7 @@ export class HitBuilder extends Builder {
       if (owner && this.hybrid && this.kind !== "particle") {
         // Do not probe a gameplay callback with synthetic objects. The
         // compute path can allocate a distinct output per mesh when needed.
-        if (owner.updateType === "object" && !owner.isTextureNode &&
+        if (owner.updateType === "object" && !owner.isTextureNode && !owner.isMaterialReferenceNode &&
             !(this.kind === "hit" && uniform.type === "mat3" && textureMatrixUniform(owner, this.textureUniforms.values()))) {
           this.perObject = true;
         }
@@ -836,7 +836,7 @@ export class HitBuilder extends Builder {
         this.missing(`more than ${limit * 4} parameter floats`);
         return this.generateConst(uniform.type);
       }
-      p = { uniform, slot, at: this.hit.slots[slot]!, width, columns };
+      p = { uniform, slot, at: this.hit.slots[slot]!, width, columns, integers: integers || Number(uniform.type === "int" || uniform.type === "uint") };
       for (let c = 0; c < (columns ?? 1); c++) this.hit.slots[slot + c]! += width;
       this.hit.params.push(p);
     }

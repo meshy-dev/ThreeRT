@@ -10,6 +10,8 @@ export interface Param {
   at: number;
   width: number;
   columns?: number;
+  /** How many integers it is, each kept as two halves. */
+  integers?: number;
   /** A dynamically indexed uniformArray occupies consecutive aligned rows. */
   array?: { source: Node; length: number };
 }
@@ -74,17 +76,17 @@ export function ofEachObject(n: Node, builder: HitBuilder): boolean {
 
 /**
  * The parameter floats of a function as its uniforms are now (`hit`: its builder's parameters and textures), for
- * the object in `frame.object` where the function is an object's (a particle function).
+ * the object in `frame.object` where the function is an object's (a particle function). `out`: those of an earlier call,
+ * to be written again.
  */
-export function paramsOf(builder: HitBuilder): (frame: NodeMaterialFrame) => number[] {
+export function paramsOf(builder: HitBuilder): (frame: NodeMaterialFrame, out?: number[]) => number[] {
   const hit = builder.hit;
   // (A particle function's parameters are its object's: every node is updated, for the frame's object.)
   const updates = [...hit.updates].map(n => ({
     n,
     own: builder.kind !== "particle" && !builder.hybrid && ofEachObject(n, builder),
   }));
-  return frame => {
-    const out = new Array<number>(Math.max(32, hit.slots.length * 4)).fill(0);
+  return (frame, out = new Array<number>(Math.max(32, hit.slots.length * 4)).fill(0)) => {
     for (const [k, compiled] of hit.textures.entries()) {
       const t = builder.fields[k]?.value ?? compiled;
       if (t.matrixAutoUpdate === true) t.updateMatrix();
@@ -114,10 +116,9 @@ export function paramsOf(builder: HitBuilder): (frame: NodeMaterialFrame) => num
       }
       const n = p.uniform.node;
       const v = n.value;
-      const integers = /^(?:int|uint|[iu]vec([234]))$/.exec(p.uniform.type);
-      if (integers) {
+      if (p.integers) {
         // The lower halves come first, then the upper ones: in the same row, or for more than two in the next.
-        const n = Number(integers[1] ?? 1), all: number[] = n > 1 ? v.toArray() : [Number(v)];
+        const n = p.integers, all: number[] = n > 1 ? v.toArray() : [Number(v)];
         for (let c = 0; c < n; c++) {
           const at = p.slot * 4 + p.at + c;
           out[at] = all[c]! & 0xffff;

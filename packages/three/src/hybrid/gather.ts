@@ -13,9 +13,8 @@ import type { TemporalFilter } from "./lighting/temporal.ts";
 import type { HybridOptions, HybridStats } from "./settings/options.ts";
 import type { ReflectionEmitters } from "./lights/emitter-sampling.ts";
 import type { ReflectionPass } from "./tracing/reflections.ts";
-import { type ParticlePass, particleDraw, type ParticleBatch } from "./scene/particles.ts";
+import { type ParticlePass, particleDraw, type ParticleBatch, usesObject } from "./scene/particles.ts";
 import type { ParticleSet } from "./scene/particle-sets.ts";
-import type { TSLMaterial } from "../tsl.ts";
 import { effectSettings, unmarkedParticles, type RayEffects } from "./scene/effects.ts";
 import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
@@ -105,14 +104,6 @@ function plainlyDrawn(m: Surface) {
 }
 
 const identity = new THREE.Matrix4();
-const usingObject = new WeakMap<TSLMaterial, boolean>();
-/** Whether a program asks for the space of the object that a ray meets (materials/inputs.ts). */
-function usesObject(fn?: TSLMaterial) {
-  if (!fn) return false;
-  let uses = usingObject.get(fn);
-  if (uses === undefined) usingObject.set(fn, uses = [fn.code, fn.helpers, fn.afterLighting].some(text => /\bobject_|\bray(Model|Inverse)\b/.test(text ?? "")));
-  return uses;
-}
 
 /** One mesh to trace, or the part of it that moves with one material. */
 interface Drawn {
@@ -394,6 +385,16 @@ export class SceneDraws {
         stats.skippedMeshes = skipped + Number(stats.skippedMeshes - skipped === groups.size);
       }
     };
+    const addEffect = (o: EffectObject, batch: ReturnType<ParticlePass["add"]>) => {
+      if (!("reason" in batch)) return this.addGroup(view, batch.mesh, o, batch);
+      const { index, attributes: { position } } = o.geometry;
+      const row = inspector?.record(o, o.material as THREE.Material, -1, 0, index?.count ?? position?.count ?? 0, batch.reason);
+      if (row) {
+        row.issues[0].slot = batch.slot;
+        row.issues[0].needs = batch.needs;
+      }
+      stats.skippedMeshes++;
+    };
     scene.traverseVisible(o => {
       if (!preview && motion && o instanceof THREE.BundleGroup) motion.hasBundle = true;
       if (!o.layers.test(camera.layers)) {
@@ -468,35 +469,24 @@ export class SceneDraws {
           blendLayer(o, m, true) &&
           (particleDraw(o, m) || (o instanceof THREE.Points && (settings.batch ?? (this.input.effects === "world" || this.mirrored(o, m)))))
         ) {
-          const batch = particles.add(o, m, settings);
-          if ("reason" in batch) {
-            const row = inspector?.record(
-              o,
-              m,
-              -1,
-              0,
-              o.geometry.index?.count ?? o.geometry.getAttribute("position")?.count ?? 0,
-              batch.reason
-            );
-            if (row) {
-              row.issues[0].slot = batch.slot;
-              row.issues[0].needs = batch.needs;
-            }
-            stats.skippedMeshes++;
-          } else this.addGroup(view, batch.mesh, o, batch);
+          // Diagnostics have a row for each sprite.
+          const joined = o instanceof THREE.Sprite && o.count === 1 &&
+            particles.join(o, m, !this.mirrored(o, m), inspector ? o : m);
+          if (joined !== true) addEffect(o, joined || particles.add(o, m, settings));
           return;
         }
         const effect = !this.input.bounce
           ? "effect-visibility"
           : !blendLayer(o, m, true) || o instanceof THREE.Mesh || o instanceof THREE.Line
             ? "effect-blend"
-            : effects.add(o, m as THREE.SpriteMaterial | THREE.PointsMaterial, settings);
+            : effects.add(o as THREE.Points, m as THREE.PointsMaterial, settings);
         if (typeof effect === "string") {
           inspector?.other(o, effect);
           stats.skippedMeshes++;
         } else this.addGroup(view, effect, o);
       } else inspector?.other(o);
     });
+    for (const { sprite, batch } of particles.joined()) addEffect(sprite, batch);
 
     const { shadows, fixedLights } = this.input;
     // Lamps can trade places where a uniform selects them. With few lights each has a place of its own in the material.

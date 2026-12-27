@@ -500,8 +500,8 @@ export interface CompiledParticleFunction {
   code: string;
   /** Module-scope WGSL the body calls. */
   helpers: string;
-  /** The 32 parameter floats as the uniforms are now, for the object in `frame.object`. */
-  params(frame: NodeMaterialFrame): number[];
+  /** The 32 parameter floats as the uniforms are now, for the object in `frame.object`. It can write over earlier ones. */
+  params(frame: NodeMaterialFrame, out?: number[]): number[];
   /** Native hybrid placement inputs, addressed by the source instance or point index. */
   attributes?: HybridAttribute[];
   /** vec4s of data a particle has (`engine.particleData`): the attributes that are a value of each instance. 0: none. */
