@@ -206,6 +206,15 @@ function box(n = 1, size = 1, at = [0, 0, 0]) {
 const edit = (bytes: Uint8Array, plan: Plan, place: Place = {}) => { const before = loadModel(bytes), r = evaluate(before, applyPlan([], plan, partsOf(before), { up: [0, 1, 0], ...place })); return { before, after: r.model, warnings: r.warnings.map(w => w.message).join() }; };
 const highest = (m: Model, part: string) => { const b = new Body(m); return b.bounds(b.mask(part)); };
 
+test("painting a part leaves those beside it alone, but for the corners along an edge that they share", () => {
+  const { before, after } = run("lantern", { add: [{ op: "recolor", part: "Post", where: "top", color: "#ff0000" }] });
+  assert.deepEqual(after.parts.filter((p, i) => p !== before.parts[i]).map(p => p.name), ["Post"]);
+  const square = (x: number) => ({ position: [x, 0, 0, x + 1, 0, 0, x + 1, 1, 0, x, 1, 0], index: [0, 1, 2, 0, 2, 3] });
+  const r = edit(file([{ name: "Left", ...square(0) }, { name: "Right", ...square(1) }]), { add: [{ op: "recolor", part: "Left", above: 0.5 }] });
+  assert.ok(joined(r.after) > 30, "a crack opens there when bones bend it");
+  assert.ok(r.after.parts[1].index.length < r.after.parts[0].index.length / 20);
+});
+
 test("a mirrored part has its top at the top", () => {
   const { after } = edit(file([{ name: "Left", ...box(6) }, { name: "Right", ...box(6), node: { scale: [-1, 1, 1], translation: [3, 0, 0] } }]), { add: [{ op: "cover", with: "snow", where: "top", amount: 1, thickness: 0.05 }] });
   for (const name of ["Left", "Right"]) assert.ok(highest(after, name).max[1] > 0.52, `${name} grew upwards`);

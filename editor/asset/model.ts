@@ -632,9 +632,10 @@ export class Body {
    * Splits edges longer than `longest` where the mask is set, until none is left or `most` triangles have come on top.
    * Every split is decided by an edge's two points alone, so the faces on both sides of a seam split alike
    * and no gap opens. (Conforming refinement by edge marking: Bank, Sherman and Weiser, "Refinement algorithms and
-   * data structures for regular local mesh refinement", 1983.)
+   * data structures for regular local mesh refinement", 1983.) `limbs`: those whose edges count. The others are only split
+   * where they share one of these.
    */
-  refine(longest: number, mask?: ArrayLike<number>, most = 60000, rounds = 8): boolean {
+  refine(longest: number, mask?: ArrayLike<number>, most = 60000, rounds = 8, limbs = this.limbs): boolean {
     const limit = longest * longest, end = this.triangles + most;
     let changed = false;
     for (let round = 0; round < rounds && this.triangles < end; round++) {
@@ -653,7 +654,7 @@ export class Body {
         split.set(k, count + grown.length / 3);
         grown.push((p[a * 3] + p[b * 3]) / 2, (p[a * 3 + 1] + p[b * 3 + 1]) / 2, (p[a * 3 + 2] + p[b * 3 + 2]) / 2);
       };
-      for (const { part: { index }, point } of this.limbs) for (let t = 0; t < index.length; t += 3) {
+      for (const { part: { index }, point } of limbs) for (let t = 0; t < index.length; t += 3) {
         const [a, b, c] = [point[index[t]], point[index[t + 1]], point[index[t + 2]]];
         mark(a, b); mark(b, c); mark(c, a);
       }

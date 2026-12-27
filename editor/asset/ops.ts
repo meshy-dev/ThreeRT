@@ -564,7 +564,8 @@ function stiff(job: Job, bonesFollow = false) {
 function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, fresh: number, more = false) {
   const f = frameOf(job), where = job.target.where ?? "all";
   const partial = where !== "all" || job.target.above !== undefined || job.target.below !== undefined;
-  if (partial) { job.body.refine(f.size / 30, f.mask); f.mask = job.body.mask(job.target.part); }
+  // Paint bends nothing, so the parts beside this one need no finer faces, only the same corners along a shared edge.
+  if (partial) { job.body.refine(f.size / 30, f.mask, undefined, undefined, limbsOf(job)); f.mask = job.body.mask(job.target.part); }
   const w = region(job, f, true, 0.2);
   needPoints(job, w);
   if (more) {
