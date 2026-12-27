@@ -255,13 +255,19 @@ function faceNormals(p: Float32Array, index: Uint32Array): Float32Array {
 const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
 /** The scale of a whole animated object as matrices for right above its skeleton's top bones, from the inside out. One is
- *  enough unless the skeleton stands askew. A node can't be sheared, so then one turns it upright and one turns it back. */
-function aboveBones(stretch: number[], frame: number[], name: string): number[][] {
-  const back = invert(frame), one = multiply(multiply(back, stretch), frame), three = [frame, stretch, back];
-  const sheared = (m: number[]) => { const [x, y, z] = [0, 4, 8].map(k => normalize(m.slice(k, k + 3))); return [[x, y], [y, z], [z, x]].some(([a, b]) => Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) > 1e-6); };
-  if (!sheared(one)) return [one];
-  if (three.some(sheared)) throw new Error(`The skeleton of ${name} stands at an angle at which a file can't have it only taller or wider. Scale it by size instead`);
-  return three;
+ *  enough unless the skeleton stands askew. A node can't be sheared, so then there is a turn below a plain scale (Hestenes,
+ *  "Inversion of Matrices by Biorthogonalization and Related Results", 1958). */
+function aboveBones(stretch: number[], frame: number[]): number[][] {
+  let scale = multiply(multiply(invert(frame), stretch), frame), turned = IDENTITY;
+  // Turns two of the axes at a time until they are at right angles.
+  for (let n = 0; n < 30; n++) {
+    const i = n % 3, j = (n + 1) % 3, a = at(scale, i, 4), b = at(scale, j, 4), ab = dot(a, b);
+    if (Math.abs(ab) <= 1e-6 * Math.sqrt(dot(a, a) * dot(b, b))) continue;
+    const h = (dot(b, b) - dot(a, a)) / (2 * ab), t = (h < 0 ? -1 : 1) / (Math.abs(h) + Math.sqrt(1 + h * h)), c = 1 / Math.sqrt(1 + t * t), m = IDENTITY.slice();
+    m[i * 5] = m[j * 5] = c; m[j * 4 + i] = t * c; m[i * 4 + j] = -t * c;
+    scale = multiply(scale, m); turned = multiply(invert(m), turned);
+  }
+  return turned === IDENTITY ? [scale] : [turned, scale];
 }
 
 /** A part as it has to be under a skeleton that carries its `stretch`. `was` is the part before any edit: what only the
@@ -304,7 +310,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model): Uint
     for (const { tops, frame } of part.stretch && part.bones || []) if (!scaled.has(tops[0])) {
       const first = json.nodes!.length;
       let over = tops;
-      for (const matrix of aboveBones(part.stretch!, frame, part.name)) over = [json.nodes!.push({ name: "Scale", matrix, children: over }) - 1];
+      for (const matrix of aboveBones(part.stretch!, frame)) over = [json.nodes!.push({ name: "Scale", matrix, children: over }) - 1];
       for (const list of [...json.nodes!.slice(0, first).map(n => n.children), ...(json.scenes ?? []).map(n => n.nodes)]) {
         const at = list?.indexOf(tops[0]) ?? -1;
         if (at >= 0) list!.splice(0, list!.length, ...list!.flatMap((n, i) => i === at ? over : tops.includes(n) ? [] : [n]));

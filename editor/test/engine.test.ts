@@ -661,13 +661,18 @@ test("an animated object that was scaled has its new size in the file, and its s
   assert.ok(loadModel(saveModel(face, big.before, big.after)).parts[0].targets[0].NORMAL.every(v => v === 0.5), "the normals of a morph target");
 });
 
-test("a skeleton that stands askew gets taller without a sheared node, which no program shows", () => {
-  const g = readGLB(bytesOf("sprout")), nodes = g.json.nodes!;
-  g.json.scenes![0].nodes = [0, nodes.push({ rotation: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)], children: [1] }) - 1];
-  const bytes = writeGLB(g), { before, after } = edit(bytes, { add: [{ op: "scale", height: 2 }] }), saved = saveModel(bytes, before, after), added = readGLB(saved).json.nodes!.slice(nodes.length);
-  assert.equal(added.length, 3);
-  for (const { matrix: m } of added) near(m![0] * m![4] + m![1] * m![5] + m![2] * m![6], 0, 1e-9, "the angle of its axes");
-  near(slice(loadModel(saved), 0, 1).height, slice(after, 0, 1).height, 1e-5, "the height");
+test("a skeleton that stands askew grows edit after edit without a sheared node, which no program shows", () => {
+  // At 45 degrees; upright, but for the few digits that its file has; and upright with another way up for the edit.
+  for (const [rotation, up] of [[[0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)]], [[-0.7071, 0, 0, 0.7071]], [[0, 0, 0, 1], [1, 1, 0]]] as [number[], Vec3?][]) {
+    const g = readGLB(bytesOf("sprout")), nodes = g.json.nodes!;
+    g.json.scenes![0].nodes = [0, nodes.push({ rotation, children: [1] }) - 1];
+    let bytes = writeGLB(g);
+    for (const more of [{ height: 2 }, { width: 1.5 }]) {
+      const { before, after } = edit(bytes, { add: [{ op: "scale", ...more }] }, { up }), [was, now] = [after, loadModel(bytes = saveModel(bytes, before, after))].map(m => highest(m, "Sprout"));
+      for (const { matrix: m } of readGLB(bytes).json.nodes!.slice(nodes.length)) for (const [a, b] of [[0, 4], [4, 8], [8, 0]]) near(m![a] * m![b] + m![a + 1] * m![b + 1] + m![a + 2] * m![b + 2], 0, 1e-5, "the angle of its axes");
+      for (const k of [0, 1, 2]) { near(now.min[k], was.min[k], 1e-5, "its lower end"); near(now.max[k], was.max[k], 1e-5, "its upper end"); }
+    }
+  }
 });
 
 test("numbers that a file keeps small stay so, with the same values", () => {
