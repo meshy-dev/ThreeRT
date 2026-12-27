@@ -856,6 +856,8 @@ function settle(body: Body, limb: Limb, toBody: number[]) {
       const [a, b, c] = [part.index[t], part.index[t + 1], part.index[t + 2]];
       addFaceNormal(p, sum, a * 3, b * 3, c * 3, group[a] * 3, group[b] * 3, group[c] * 3);
     }
+    // Where the faces around a corner cancel out, as on a leaf with a front and a back, what is left is rounding.
+    for (let v = 0; v < point.length; v++) if (dot(at(sum, v), at(sum, v)) < FAINT * FAINT) sum.fill(0, v * 3, v * 3 + 3);
     return sum;
   });
   const normal = new Float32Array(position.length);
