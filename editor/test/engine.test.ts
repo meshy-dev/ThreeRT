@@ -677,9 +677,13 @@ test("no side is without a direction for its bumps", () => {
   const flat = box(2), n = flat.position.length / 3, up = Array.from({ length: n }, () => [0, 1, 0]);
   const bytes = file([{ name: "Box", ...flat }], w => Object.assign(w.json.meshes![0].primitives[0].attributes, {
     NORMAL: w.add(Float32Array.from(up.flat()), "VEC3", { target: 34962 }), TANGENT: w.add(Float32Array.from(up.flatMap(v => [...v, 1])), "VEC4", { target: 34962 }), TEXCOORD_0: w.add(new Float32Array(n * 2), "VEC2", { target: 34962 }) }));
-  const { normal, tangent } = edit(bytes, { add: [{ op: "roughen", amount: 0.1 }] }).after.parts[0];
-  for (let v = 0; v < normal.length / 3; v++) {
+  const upright = ({ parts }: Model) => { for (const { normal, tangent } of parts) for (let v = 0; v < normal.length / 3; v++) {
     const [x, y, z] = tangent!.subarray(v * 4);
     near(Math.hypot(x, y, z), 1, 1e-4, `the length at vertex ${v}`); near(x * normal[v * 3] + y * normal[v * 3 + 1] + z * normal[v * 3 + 2], 0, 1e-4, `along the normal at vertex ${v}`);
-  }
+  } };
+  upright(edit(bytes, { add: [{ op: "roughen", amount: 0.1 }] }).after);
+  // Halfway between two corners of a round cap, the blend of their tangents leans out of the surface.
+  const round = loadModel(bytesOf("mushroom"));
+  for (const p of round.parts) p.tangent = Float32Array.from(Array.from({ length: p.normal.length / 3 }, (_, v) => { const [x, y, z] = p.normal.subarray(v * 3); return [...normalize([y * 3 - z * 2, z - x * 3, x * 2 - y]), 1]; }).flat());
+  for (const step of [{ op: "taper" }, { op: "recolor", where: "top" }]) upright(evaluate(round, applyPlan([], { add: [step] }, partsOf(round))).model);
 });

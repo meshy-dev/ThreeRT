@@ -769,6 +769,8 @@ function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefi
   }
   if (!points.length) return;
   part.index = Uint32Array.from(faces);
+  const joined = limb.point = new Uint32Array(point.length + points.length);
+  joined.set(point); joined.set(points, point.length);
   const blend = (array: Float32Array, size: number) => {
     const out = new Float32Array(array.length + from.length / 2 * size);
     out.set(array);
@@ -777,25 +779,17 @@ function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefi
     }
     return out;
   };
-  const unit = (array: Float32Array, size: number) => {
-    const out = blend(array, size);
-    for (let i = array.length; i < out.length; i += size) out.set(normalize([out[i], out[i + 1], out[i + 2]]), i);
-    return out;
-  };
   part.position = blend(part.position, 3);
-  part.normal = unit(part.normal, 3);
+  const normal = part.normal = blend(part.normal, 3);
+  for (let v = count; v < joined.length; v++) normal.set(normalize(at(normal, v)), v * 3);
   if (part.color) part.color = blend(part.color, 4);
   if (part.paint) part.paint = blend(part.paint, 3);
   if (part.tangent) {
-    const { tangent } = part;
-    part.tangent = unit(tangent, 4);
-    for (let i = tangent.length + 3, k = 0; i < part.tangent.length; i += 4, k += 2) part.tangent[i] = tangent[from[k] * 4 + 3];
+    const { tangent } = part, to = part.tangent = blend(tangent, 4);
+    for (let v = count, k = 0; v < joined.length; v++, k += 2) to.set([...along(at(to, v, 4), at(normal, v)), tangent[from[k] * 4 + 3]], v * 4);
   }
   part.rest = blendRest(part.rest, from, blend);
   part.targets = part.targets.map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, blend(v, 3)])));
-  const joined = new Uint32Array(point.length + points.length);
-  joined.set(point); joined.set(points, point.length);
-  limb.point = joined;
 }
 
 /** Texture coordinates and the like are averaged. Joints can't be: the new vertex gets the strongest four of both. */
@@ -876,6 +870,13 @@ function turned(old: Vec3, was: Vec3, now: Vec3): Vec3 {
   return normalize(old.map((x, k) => x + side[k] + on[k] / (1 + c)));
 }
 
+/** A tangent as it lies on the surface, at a right angle to its normal. */
+function along(t: Vec3, n: Vec3): Vec3 {
+  const flat = (v: Vec3) => { const d = dot(v, n); return v.map((x, k) => x - n[k] * d) as Vec3; }, to = flat(t);
+  // What is left of one along the normal is rounding. Any direction at a right angle does better than none.
+  return normalize(dot(to, to) < 1e-6 ? flat(Math.abs(n[0]) < 0.8 ? [1, 0, 0] : [0, 0, 1]) : to);
+}
+
 /** Tangents turned with the texture coordinates on the surface (Lengyel, "Computing Tangent Space Basis Vectors for an Arbitrary Mesh", 2001). */
 function tangents(part: Part, position: Float32Array, n: Float32Array): Float32Array {
   const { index } = part, old = part.tangent!, uv = part.rest.find(a => a.name === "TEXCOORD_0")?.array;
@@ -897,11 +898,7 @@ function tangents(part: Part, position: Float32Array, n: Float32Array): Float32A
   for (let v = 0; v < n.length / 3; v++) {
     const i = v * 3, had = at(old, v, 4), way = turned(had, at(was, v), at(now, v));
     if (way === had && [0, 1, 2].every(k => n[i + k] === part.normal[i + k])) continue;
-    const flat = ([x, y, z]: Vec3): Vec3 => { const d = x * n[i] + y * n[i + 1] + z * n[i + 2]; return [x - n[i] * d, y - n[i + 1] * d, z - n[i + 2] * d]; };
-    let to = flat(way);
-    // What is left of one along the normal is rounding. Any direction at a right angle does better than none.
-    if (to[0] * to[0] + to[1] * to[1] + to[2] * to[2] < 1e-6) to = flat(Math.abs(n[i]) < 0.8 ? [1, 0, 0] : [0, 0, 1]);
-    out.set(normalize(to), v * 4);
+    out.set(along(way, at(n, v)), v * 4);
   }
   return out;
 }
