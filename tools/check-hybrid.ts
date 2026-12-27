@@ -215,7 +215,7 @@ if (!log.includes("hardware ray queries: true")) {
   assert.ok(report.draws[0].compiled.includes("positionNode"));
   assert.ok(report.draws[1].compiled.includes("roughnessNode"));
   assert.equal(report.draws[1].issues[0].slot, "emissiveNode");
-  assert.equal(report.draws[3].issues[0].reason, "positionNode");
+  assert.equal(report.draws[3].issues[0].reason, "vertexNode");
   const timeline = JSON.parse(reportLog.match(/^\[log\] threeRT-timeline (\{[^\n]+\})/m)![1]);
   assert.equal(timeline.frames.length,3);
   const flash = timeline.findings.find((f: {draw: {object: string}}) => f.draw.object === "Transient");
