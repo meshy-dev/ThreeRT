@@ -25,7 +25,7 @@ export interface Gltf {
 }
 export interface GltfNode {
   name?: string; mesh?: number; skin?: number; children?: number[];
-  matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[];
+  matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[]; weights?: number[];
 }
 export interface GltfPrimitive {
   attributes: Record<string, number>; indices?: number; material?: number; mode?: number;

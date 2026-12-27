@@ -34,8 +34,8 @@ export interface Part {
    *  from 0 to the colour itself. It covers the hue of the picture and leaves its light and dark, so that the grain of the
    *  wood still shows. The rest of the colour tints the picture. Absent: all of it does. */
   paint?: Float32Array;
-  /** Morph target deltas. */
-  targets: Record<string, Float32Array>[];
+  /** Morph target deltas, and how much of each the file shows where no animation says otherwise. */
+  targets: Record<string, Float32Array>[]; weights?: number[];
   index: Uint32Array;
   look: Look;
 }
@@ -204,13 +204,13 @@ export function loadModel(source: Uint8Array | Glb): Model {
 }
 
 function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned" | "bones" | "hinges">): Part {
-  const p = glb.json.meshes![at.mesh].primitives[at.primitive];
+  const mesh = glb.json.meshes![at.mesh], p = mesh.primitives[at.primitive];
   const position = readFloats(glb, p.attributes.POSITION).array, count = position.length / 3;
   const index = p.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i)
     : Uint32Array.from(readAccessor(glb, p.indices).array);
   const part: Part = {
     ...at, id: `${at.node}/${at.primitive}`, material: p.material ?? -1, position, index, look: look(p.material === undefined ? undefined : glb.json.materials![p.material]),
-    targets: (p.targets ?? []).map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, readFloats(glb, v).array]))),
+    targets: (p.targets ?? []).map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, readFloats(glb, v).array]))), weights: glb.json.nodes![at.node].weights ?? mesh.weights,
   }, { NORMAL, TANGENT, COLOR_0 } = p.attributes;
   if (NORMAL !== undefined) part.normal = readFloats(glb, NORMAL).array;
   if (TANGENT !== undefined) part.tangent = readFloats(glb, TANGENT).array;
@@ -342,8 +342,8 @@ export class Body {
    *  those that a part's own faces use count. */
   bounds(parts = this.parts): Bounds {
     const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
-    for (const { position: p, index, toAsset } of parts) {
-      const m = multiply(this.frame, toAsset);
+    for (const { position, index, toAsset, targets, weights = [] } of parts) {
+      const m = multiply(this.frame, toAsset), p = weights.reduce((list, w, i) => { const by = w && targets[i]?.POSITION; return by ? list.map((v, k) => v + w * by[k]) : list; }, position);
       for (const v of index) for (let k = 0; k < 3; k++) {
         const x = m[k] * p[v * 3] + m[4 + k] * p[v * 3 + 1] + m[8 + k] * p[v * 3 + 2] + m[12 + k];
         if (x < min[k]) min[k] = x;

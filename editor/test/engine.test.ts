@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
-import { cross, loadModel, normalize, saveModel, type Model, type Vec3 } from "../asset/model.ts";
-import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
+import { Body, cross, loadModel, normalize, saveModel, type Model, type Vec3 } from "../asset/model.ts";
+import { applyPlan, evaluate, measureChange, PlanError, type Plan } from "../asset/plan.ts";
 import { boxOf, bytesOf, NAMES, partsOf, placesOf, raw, run } from "./samples.ts";
 
 const near = (a: number, b: number, by: number, what: string) => assert.ok(Math.abs(a - b) <= by, `${what}: ${a}, not ${b}`);
@@ -229,6 +229,21 @@ test("sparse data is read, and a part scaled to nothing keeps nobody else from c
   assert.deepEqual([...before.parts[0].targets[0].POSITION.subarray(3, 9)], [0, 0, 0, 0, 0.5, 0]);
   near(after.parts[0].targets[0].POSITION[7], 1, 1e-6, "what a moving face moves by grows with it");
   assert.match(before.skipped.join(), /Helper is scaled to nothing/);
+});
+
+test("a face that moves is measured as the file shows it, and one that only moves farther has changed", () => {
+  // A sheet on the ground whose middle a clip lifts by 1, and a box that is shown half way up to where its face goes.
+  const lifted = (w: GlbWriter, i: number, by: number[]) => { w.json.meshes![i].primitives[0].targets = [{ POSITION: w.add(Float32Array.from(by), "VEC3", { target: 34962 }) }]; };
+  const sheet = edit(file([{ name: "Sheet", position: [0, 0, 0, 1, 0, 0, 0, 0, 1], index: [0, 1, 2] }], w => lifted(w, 0, [0, 0, 0, 0, 1, 0, 0, 0, 0])), { add: [{ op: "scale", height: 2 }] });
+  assert.deepEqual(measureChange(sheet.before, sheet.after).partsChanged, ["Sheet"]);
+  for (const place of ["node", "mesh"] as const) {
+    const bytes = file([{ name: "Box", ...box(1) }, { name: "Other", ...box(1), node: { translation: [9, 0, 0] } }], w => { lifted(w, 0, box(1).position.map((_, i) => i % 3 === 1 ? 2 : 0)); Object.assign(place === "node" ? w.json.nodes![0] : w.json.meshes![0], { weights: [0.5] }); });
+    const { before, after } = edit(bytes, { add: [{ op: "scale", part: "Box", height: 3 }] }), shown = (m: Model) => partFacts(m).parts[0];
+    // It is shown from 0.5 to 1.5, and its lower end stays there: 0.5 to 3.5.
+    const y = after.parts[0].position.map((v, i) => v + after.parts[0].targets[0].POSITION[i] / 2).filter((_, i) => i % 3 === 1);
+    near(Math.min(...y), 0.5, 1e-6, `${place}: its lower end`); near(Math.max(...y), 3.5, 1e-6, `${place}: its upper end`);
+    assert.deepEqual([shown(before).size, shown(after).size, new Body(after).bounds().max[1]], [[1, 1, 1], [1, 3, 1], 3.5]);
+  }
 });
 
 test("joints and hinges that stay behind are named", () => {
