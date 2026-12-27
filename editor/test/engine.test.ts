@@ -215,6 +215,14 @@ test("painting a part leaves those beside it alone, but for the corners along an
   assert.ok(r.after.parts[1].index.length < r.after.parts[0].index.length / 20);
 });
 
+test("faces of a file without normals stay flat when it is scaled or painted", () => {
+  const bytes = file([{ name: "Fold", position: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], index: [0, 1, 2, 0, 3, 1] }]);
+  for (const step of [{ op: "scale", size: 2 }, { op: "recolor", above: 0.5 }]) {
+    const { before, after } = edit(bytes, { add: [step] }), saved = saveModel(bytes, before, after);
+    assert.ok(saved !== bytes && !("NORMAL" in readGLB(saved).json.meshes![0].primitives[0].attributes), step.op);
+  }
+});
+
 test("a mirrored part has its top at the top", () => {
   const { after } = edit(file([{ name: "Left", ...box(6) }, { name: "Right", ...box(6), node: { scale: [-1, 1, 1], translation: [3, 0, 0] } }]), { add: [{ op: "cover", with: "snow", where: "top", amount: 1, thickness: 0.05 }] });
   for (const name of ["Left", "Right"]) assert.ok(highest(after, name).max[1] > 0.52, `${name} grew upwards`);

@@ -330,7 +330,8 @@ export function saveModel(source: Uint8Array, before: Model, after: Model): Uint
 function writeSurface(w: GlbWriter, target: GltfPrimitive, part: Part, was: Part) {
   const VERTEX = 34962, INDEX = 34963;
   if (part.position !== was.position) target.attributes.POSITION = w.add(part.position, "VEC3", { target: VERTEX, bounds: true });
-  if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
+  // A file without normals asks for flat faces. The ones that were made for it here would round them off.
+  if (target.attributes.NORMAL !== undefined && part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
   if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
   if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
   if (part.index !== was.index) {
