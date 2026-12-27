@@ -67,20 +67,34 @@ test("red paint on a green picture is red in every program, and the grain is sti
   assert.equal(share(await seen(bytes, "Box"), isGreen), 1);
 });
 
-test("parts that share a picture get one new picture together", async () => {
+test("parts of one paint and one light share a new picture, and others get one each", async () => {
   const together = (bytes: Uint8Array, scale: number[]) => { const both = { bytes, extensions: { KHR_texture_transform: { scale } } }, w = new GlbWriter(readGLB(pictured({ Lid: both, Box: both }))), [one, other] = w.json.materials!.slice(-2).map(m => m.pbrMetallicRoughness!.baseColorTexture!); other.index = one.index; return w.finish(); };
-  // Two paints, each with its half of the picture. Then one paint, on a picture that repeats and is a little lighter where the lid begins,
-  // and on one with a light top, which is half of the flat lid and a sixth of the box.
-  const halves = placed(together(GREEN, [1, 1]), (v, i, name) => i & 1 ? v : (v + (name === "Lid" ? 0 : 1)) / 2), red = { op: "recolor", color: "#d02020" }, both = [{ ...red, part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }];
-  const tiled = placed(together(checks([40, 160, 60], [42, 164, 62]), [9, 9]), (v, i, name) => i & 1 || name === "Box" ? v : v + 0.015);
-  const topped = placed(together(checks([40, 160, 60], [40, 150, 60], 64, ({ data }) => { for (let i = 0; i < 2048; i++) if (i % 64 > 42) data.set([80, 220, 100], i * 4); }), [1, 1]), side);
-  for (const [source, add] of [[halves, both], [tiled, [red]], [topped, [red]]] as const) {
+  const lit = (is: (x: number, y: number) => boolean) => checks([40, 160, 60], [40, 150, 60], 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (is(i % 64, i >> 6)) data.set([80, 220, 100], i * 4); });
+  const halves = (picture: Uint8Array) => placed(together(picture, [1, 1]), (v, i, name) => i & 1 ? v : (v + (name === "Lid" ? 0 : 1)) / 2), red = { op: "recolor", color: "#d02020" };
+  for (const [source, add, made] of [
+    // Two paints, each with its half of the picture, and one paint on halves with another light.
+    [halves(GREEN), [{ ...red, part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }], 2], [halves(lit(x => x < 32)), [red], 2],
+    // One paint, on a picture that repeats and is a little lighter where the lid begins, and on one with a light top, which is half of the flat lid and a sixth of the box.
+    [placed(together(checks([40, 160, 60], [42, 164, 62]), [9, 9]), (v, i, name) => i & 1 || name === "Box" ? v : v + 0.015), [red], 1], [placed(together(lit((x, y) => x > 42 && y < 32), [1, 1]), side), [red], 1],
+  ] as const) {
     const { bytes, left } = await painted(source, [...add]);
-    assert.deepEqual([left, pictures(bytes) - pictures(source), share(await seen(bytes, "Lid"), isRed), share(await seen(bytes, "Box"), isGreen)], [[], 1, 1, 0]);
+    assert.deepEqual([left, pictures(bytes) - pictures(source), share(await seen(bytes, "Lid"), isRed), share(await seen(bytes, "Box"), isGreen)], [[], made, 1, 0]);
   }
-  // The halves touch, and each has its colour up to its last pixel, also at the edge of the picture.
-  const data = await sharp(pictureOf((await painted(halves, both)).bytes, "Lid").bytes).ensureAlpha().raw().toBuffer();
-  for (let i = 0; i < 64 * 64; i++) assert.equal(data[i * 4] > 2 * data[i * 4 + 2], i % 64 < 32, `${i % 64}, ${i >> 6}`);
+});
+
+test("over colours of the corners the paint and the grain stay, and a part that comes out otherwise is named", async () => {
+  const coloured = (picture: Uint8Array) => { const w = new GlbWriter(readGLB(pictured({ Lid: picture }))); w.json.meshes![part(crate, "Lid").mesh].primitives[0].attributes.COLOR_0 = w.add(Float32Array.from({ length: 96 }, (_, i) => i % 4 === 3 ? 1 : 1 - (i >> 2) % 4 / 4), "VEC4", { target: 34962 }); return w.finish(); };
+  // All of the paint hides them. A part of it leaves as much of them as of the picture.
+  const full = await painted(coloured(GREEN), [{ op: "recolor", color: "#d02020", part: "Lid" }]), half = await painted(coloured(GREEN), [{ op: "recolor", color: "#d02020", amount: 0.5, part: "Lid" }, { op: "shade", lightness: 0.1, part: "Lid" }]);
+  assert.deepEqual([full.left, part(full.bytes, "Lid").color, share(await seen(full.bytes, "Lid"), isRed)], [[], undefined, 1]);
+  assert.deepEqual([half.left, part(half.bytes, "Lid").look.textured], [[], true]);
+  const mean = async (picture: Uint8Array) => { const data = await sharp(picture).removeAlpha().raw().toBuffer(); return [0, 1, 2].map(k => data.reduce((sum, v, i) => i % 3 === k ? sum + hexToLinear("#" + v.toString(16).padStart(2, "0").repeat(3))[0] : sum, 0) / 4096); };
+  const p = named(half.model, "Lid"), { look, color } = part(half.bytes, "Lid"), before = await mean(GREEN), now = await mean(pictureOf(half.bytes, "Lid").bytes);
+  for (const v of p.index) for (let k = 0; k < 3; k++) {
+    const all = p.look.color[k] * p.color![v * 4 + k], paint = p.look.color[k] * p.paint![v * 3 + k], want = (all - paint) * before[k] + paint, is = now[k] * look.color[k] * color![v * 4 + k];
+    assert.ok(Math.abs(want - is) < 0.02, `corner ${v}: ${want} and ${is}`);
+  }
+  assert.match((await painted(coloured(checks([255, 255, 255], [0, 0, 0])), [{ op: "recolor", color: "#ffffff", amount: 0.3, part: "Lid" }])).left.join(), /^Lid: its corners have many colours under the paint\. In other programs about \d+ % of it has another colour than here$/);
 });
 
 test("objects of one form with one paint share a new picture", async () => {
@@ -100,7 +114,7 @@ test("two paints on one place of a picture get a picture each, so that a fine gr
   assert.deepEqual([left, ["Lid", "Box"].map(n => part(bytes, n).look.textured)], [[], [true, true]]);
 });
 
-test("one paint on a picture that repeats needs no places on it, also when the part's list has vertices of another part", async () => {
+test("a picture that repeats is painted, also when the part's list has vertices of another part", async () => {
   const glb = readGLB(pictured({ Lid: { bytes: GREEN, extensions: { KHR_texture_transform: { scale: [9, 9] } } } })), w = new GlbWriter(glb), { attributes } = w.json.meshes![part(crate, "Lid").mesh].primitives[0];
   for (const [name, size] of [["POSITION", 3], ["NORMAL", 3], ["TEXCOORD_0", 2]] as const) { const { array } = readFloats(glb, attributes[name]); attributes[name] = w.add(Float32Array.of(...array, ...Array(size).fill(9)), `VEC${size}`, { target: 34962, bounds: size === 3 }); }
   const { bytes, left } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
