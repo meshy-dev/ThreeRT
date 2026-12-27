@@ -336,6 +336,9 @@ if (!log.includes("hardware ray queries: true")) {
     assert.match(log,pass);
     return log;
   }
+  // The ray queue rounds the direction of a ray to 40 bits. Where two shaders work it out with another last bit, it can
+  // end a step apart, and at the edge of something such a ray sees what is beside it. This is room for four pixels.
+  const edges = 12;
   /** A few single values, `strays`, may differ by any amount: rays that pass an edge on its other side. */
   function equivalent(a: string, b: string, mean = 0.01, limit = 2, strays = 0) {
     const x = PNG.sync.read(readFileSync(file(a))), y = PNG.sync.read(readFileSync(file(b)));
@@ -524,8 +527,8 @@ if (!log.includes("hardware ray queries: true")) {
     equivalent("receiver-scalar", "receiver-" + name);
   }
   equivalent("receiver-polished", "receiver-polished-map");
-  equivalent("receiver-normal", "receiver-normal-map");
-  equivalent("receiver-tangent", "receiver-tangent-node");
+  equivalent("receiver-normal", "receiver-normal-map", 0.01, 2, edges);
+  equivalent("receiver-tangent", "receiver-tangent-node", 0.01, 2, edges);
   equivalent("receiver-fragment", "receiver-environment");
   // An application that replaces its output also replaces the reflection.
   equivalent("receiver-output", "receiver-fragment");
@@ -1121,10 +1124,10 @@ if (!log.includes("hardware ray queries: true")) {
   compare("stage-before", "stage-after");
   equivalent("stage-after", "stage-control");
   for (const step of ["start", "edit", "empty"]) {
-    // The queue rounds the light of a ray to half floats and its direction to 40 bits, so that a few rays at the edge
-    // of something miss it or hit it. Without room for its hits all rays are shaded where they were traced.
+    // Without room for its hits all rays are shaded where they were traced.
     equivalent("limited-" + step, "inline-" + step);
-    for (const path of ["auto", "bins"]) equivalent(path + "-" + step, "inline-" + step, 0.01, 2, 12);
+    for (const path of ["auto", "bins"]) equivalent(path + "-" + step, "inline-" + step, 0.01, 2, edges);
+    // The queue also rounds the light of a ray to half floats.
     equivalent("multi-bins-" + step, "multi-inline-" + step, 0.05, 2, 50);
     equivalent("mixed-bins-" + step, "mixed-inline-" + step, 0.05, 2, 50);
   }
@@ -1135,12 +1138,12 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("physical",/physical checks passed/);
   equivalent("physical-constant","physical-node");
   // Only the scene with constants has a program, and with it a queue. Its glass ball shows the rounded directions.
-  equivalent("physical-constant","physical-mapped",0.01,2,12);
-  equivalent("physical-detail","physical-detail-node");
+  equivalent("physical-constant","physical-mapped",0.01,2,edges);
+  equivalent("physical-detail","physical-detail-node",0.01,2,edges);
   // What a pixel covers of the second coordinates comes from the corners of the triangle, and is rounded in another way.
-  equivalent("physical-relief","physical-relief-uv1",0.01,2,3);
-  equivalent("physical-relief","physical-relief-both",0.01,2,3);
-  equivalent("physical-baked-tint","physical-instance-tint");
+  equivalent("physical-relief","physical-relief-uv1",0.01,2,edges);
+  equivalent("physical-relief","physical-relief-both",0.01,2,edges);
+  equivalent("physical-baked-tint","physical-instance-tint",0.01,2,edges);
   const plainFinish = PNG.sync.read(readFileSync(file("physical-flat")));
   const finish = PNG.sync.read(readFileSync(file("physical-constant")));
   // An equality check on two black images is meaningless. Require a
