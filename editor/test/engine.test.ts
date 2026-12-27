@@ -362,14 +362,20 @@ test("a skeleton that can't grow along is named", () => {
 });
 
 test("what stands on a leaning part goes along, upright", () => {
-  const { before, after } = run("lantern", { add: [{ op: "lean", part: "Post", angle: 20 }] }), far = Math.tan(20 * Math.PI / 180) * (highest(before, "Post").max[1] - highest(before, "Post").min[1]);
-  for (const name of ["Lamp", "Cap"]) {
-    const [a, b] = [before, after].map(m => m.parts.find(p => p.name === name)!.position);
-    for (let i = 0; i < a.length; i += 3) { near(b[i] - a[i], far, 1e-4, `${name} sideways`); near(b[i + 1], a[i + 1], 1e-6, `${name} up`); }
+  // The mushroom's cap reaches down over the top of its stem.
+  for (const [asset, part, above] of [["lantern", "Post", ["Lamp", "Cap"]], ["mushroom", "Stem", ["Cap"]]] as const) {
+    const { before, after } = run(asset, { add: [{ op: "lean", part, angle: 20 }] }), far = Math.tan(20 * Math.PI / 180) * (highest(before, part).max[1] - highest(before, part).min[1]);
+    for (const name of above) {
+      const [a, b] = [before, after].map(m => m.parts.find(p => p.name === name)!.position);
+      for (let i = 0; i < a.length; i += 3) { near(b[i] - a[i], far, 1e-4, `${name} sideways`); near(b[i + 1], a[i + 1], 1e-6, `${name} up`); }
+    }
+    assert.equal(after.parts.find(p => p.name === "Base"), before.parts.find(p => p.name === "Base"));
   }
-  assert.equal(after.parts.find(p => p.name === "Base"), before.parts.find(p => p.name === "Base"));
   // What hangs keeps its upper end where it hangs.
   const slab = (name: string, x: number, y: number, w: number, h: number) => ({ name, ...box(2), node: { scale: [w, h, 0.2], translation: [x, y, 0] } });
+  // What is at its side stays there.
+  const arm = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 2, 2, 0.2)]), { add: [{ op: "lean", part: "Pole", angle: 45 }] });
+  near(highest(arm.after, "Arm").min[0], 1.9, 1e-4, "the arm on its pole");
   const lamp = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8)]), { add: [{ op: "lean", part: "Sign", angle: 30 }] });
   const ends = (m: Model) => { const b = new Body(m), { max } = b.bounds(b.mask("Sign")); const at = (y: number) => b.bounds(b.mask("Sign").map((v, i) => v && Math.abs(b.p[i * 3 + 1] - y) < 1e-3 ? 1 : 0)).min[0]; return [at(max[1]), at(max[1] - 0.8)]; };
   near(ends(lamp.after)[0], ends(lamp.before)[0], 1e-5, "the upper end of the sign");

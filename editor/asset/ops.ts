@@ -438,7 +438,8 @@ export const OPERATIONS: Record<string, Operation> = {
       const { above = 0, below = 1 } = job.target, shift = (h: number) => through(job.target, h) * (below - above) * f.height * s / c * sign / flat;
       const lift = job.target.part ? carried(job, f) : undefined, hold = lift?.hangs ? shift(1) : 0;
       for (let i = 0; i < body.count; i++) if (f.mask[i] || lift?.mask[i]) {
-        const h = shift((p[i * 3 + 1] - f.min[1]) / f.height) - hold;
+        // A crown that covers the top of its trunk is not bent by it. A window goes with its wall.
+        const h = shift(lift?.mask[i] === 2 ? 1 : (p[i * 3 + 1] - f.min[1]) / f.height) - hold;
         p[i * 3] += d[0] * h; p[i * 3 + 2] += d[2] * h;
       }
       body.touch(lift ? f.mask.map((m, i) => m || lift.mask[i]) : f.mask);
@@ -706,7 +707,8 @@ function relax(body: Body, w: Float64Array, rounds: number) {
   body.p = p;
 }
 
-/** The parts that a scaled or leaning part carries: everything that rests on it, on something that rests on it, and so on. */
+/** The parts that a scaled or leaning part carries: everything that rests on it, on something that rests on it, and so on.
+ *  The mask is 2 for those that stand on its top and 1 for those at its side. */
 function carried(job: Job, f: Frame): { mask: Float64Array; hangs: boolean } {
   const { body } = job, names = [...new Set(body.limbsOf().map(l => l.part.name))];
   const boxes = new Map(names.map(name => [name, body.bounds(body.mask(name))]));
@@ -728,6 +730,6 @@ function carried(job: Job, f: Frame): { mask: Float64Array; hangs: boolean } {
   // Hanging: something holds it from above, nothing from below, and it does not stand on the ground.
   const hangs = up.size > 0 && down.size === 0 && f.min[1] > whole.min[1] + gap;
   const mask = new Float64Array(body.count);
-  if (!hangs) for (const name of up) for (const [i, m] of body.mask(name).entries()) if (m && !f.mask[i]) mask[i] = 1;
+  if (!hangs) for (const name of up) for (const [i, m] of body.mask(name).entries()) if (m && !f.mask[i]) mask[i] = middle(name) > f.max[1] ? 2 : 1;
   return { mask, hangs };
 }
