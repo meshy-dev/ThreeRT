@@ -74,6 +74,21 @@ function onlyTraced(o: THREE.Object3D) {
 /** All that rays need of it is made, and none meets it yet. */
 const parked = (o: THREE.Object3D) => o.userData.threeRTTraced === "soon";
 
+/** The bits after an instance's mask: rays that cull meet the front of its triangles only, or their back, for which the
+ * instance is turned round. Without them they meet both. */
+const FRONT = 0x100, BACK = 0x300;
+/** The side that all of these parts show. What light passes through needs both, and sheets compare theirs at each hit. */
+function facesOf(parts: readonly Part[], grouped: boolean) {
+  const { side } = parts[0];
+  for (const p of parts) {
+    if (p.side !== side || p.decal || p.layer || transmits(p.traced)) return 0;
+    // The hits' own material may have been left at the default.
+    if (side === THREE.FrontSide && p.material.side !== side) return 0;
+  }
+  // A hit on several rows cannot tell that its instance was turned (tracing/paths.ts).
+  return side === THREE.FrontSide ? FRONT : side === THREE.BackSide && !grouped ? BACK : 0;
+}
+
 /** A material that is only drawn: the checks of the cached plan that its hits' own material does not cover. */
 function plainlyDrawn(m: Surface) {
   return m.visible && !m.transparent && m.depthWrite && m.depthTest && m.colorWrite && !m.stencilWrite && !m.polygonOffset &&
@@ -86,6 +101,8 @@ interface Drawn {
   o: THREE.Mesh;
   geometry: THREE.BufferGeometry;
   mask: number;
+  /** The sides that rays which cull meet of it, see facesOf. */
+  faces?: number;
   parts: Part[];
   sections?: Uint32Array;
   triangles: number;
@@ -140,6 +157,7 @@ interface CachedOpaquePlan {
   /** The drawn material, where hits have one of their own. */
   shown: Surface;
   shownVer: number;
+  shownSide: THREE.Side;
   pos: THREE.BufferAttribute;
   posCount: number;
   index: THREE.BufferAttribute | null;
@@ -700,7 +718,7 @@ export class SceneDraws {
     const shown = o.material as Surface;
     const m = hitMaterial(shown) as Surface;
     if (g !== c.geometry || shown !== c.shown || m !== c.material) return false;
-    if (shown !== m && (shown.version !== c.shownVer || !plainlyDrawn(shown))) return false;
+    if (shown !== m && (shown.version !== c.shownVer || shown.side !== c.shownSide || !plainlyDrawn(shown))) return false;
     const { shadows, bounce, occlusion, traceReflections } = this.input;
     if (
       c.shadows !== shadows ||
@@ -1059,7 +1077,8 @@ export class SceneDraws {
     if (effect) stats.effectInstances += batch?.count ?? (o as THREE.InstancedMesh).count;
     if (batch) stats.particleBatches++;
     const solid = opaque && !(layers || glass || decals || masked || tinted || effect || batch || shadowOnly);
-    visible.push({ o, owner, geometry, mask, parts, sections, triangles, deformed, batch, batched, shadowOnly, solid });
+    const faces = mask & 2 && rays.supportsSides ? facesOf(parts, parts.length > 1 || !!deformed?.instances) : 0;
+    visible.push({ o, owner, geometry, mask, faces, parts, sections, triangles, deformed, batch, batched, shadowOnly, solid });
     if (
       !inspector &&
       !effect &&
@@ -1121,6 +1140,7 @@ export class SceneDraws {
           material: m,
           shown,
           shownVer: shown.version,
+          shownSide: shown.side,
           pos,
           posCount: pos.count,
           index: idx,
@@ -1146,7 +1166,7 @@ export class SceneDraws {
           receiveShadow: o.receiveShadow,
           sky: view.sky,
           reflectionSurface,
-          draw: { o, owner: o, geometry: o.geometry, mask, parts: [cachedPart], triangles, shadowOnly, solid: !shadowOnly },
+          draw: { o, owner: o, geometry: o.geometry, mask, faces, parts: [cachedPart], triangles, shadowOnly, solid: !shadowOnly },
         });
       }
     }
@@ -1188,12 +1208,16 @@ export class SceneDraws {
     const waiting = pending && new Set<THREE.Mesh>();
     const chunks = view.projection || inspector ? undefined : this.input.chunks;
     if (!chunks) this.input.chunks?.suspend();
-    chunks?.arrange(visible, ({ o, mask }) => parked(o) ? 0 : mask & 1 ? (mask & ~1) | hits.shadowLayers.caster(o) : mask);
+    chunks?.arrange(visible, ({ o, mask, faces = 0 }) => {
+      const met = parked(o) ? 0 : mask & 1 ? (mask & ~1) | hits.shadowLayers.caster(o) : mask;
+      return met && met | faces;
+    });
     for (const {
       o,
       owner,
       geometry,
       mask: categories,
+      faces = 0,
       parts,
       sections,
       triangles,
@@ -1215,7 +1239,7 @@ export class SceneDraws {
         for (const part of parts) if (part.diagnostic) inspector?.reject(part.diagnostic, "surface-compiling");
       }
       // An instance of no category is in the scene and out of every ray's way.
-      const met = parked(o) ? 0 : mask;
+      const met = parked(o) || !mask ? 0 : mask | faces;
       if (inspector)
         for (const part of parts) {
           if (part.diagnostic && part.hit)
@@ -1279,7 +1303,8 @@ export class SceneDraws {
       const pv = deforming && !placed && this.input.distantRefits
         ? this.pose(o, geometry, latest, camera, this.input.distantRefits) : latest;
       // A camera ray goes through a figure whose traced pose is an old one. It hides other surfaces than the drawn one.
-      const kind = seen?.kind(o, first.material, geometry, camera, !!solid && pv === latest, !array && !placed && owner === o) ?? 0;
+      const kind = seen?.kind(o, first.material, geometry, camera, !!solid && pv === latest, !array && !placed && owner === o,
+        faces === BACK) ?? 0;
       const iv = idx?.usage === THREE.DynamicDrawUsage ? this.frame : (idx?.version ?? 0);
       // A rigid object already moving in the previous frame has its last
       // world matrix in the motion table. While it keeps moving the full

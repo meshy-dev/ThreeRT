@@ -283,11 +283,10 @@ export class VisibleTriangles {
 
   /** What the instances of a mesh are to a camera ray. A whole mesh with one
    * material keeps its triangle numbers and can be drawn from the list. */
-  kind(o: T.Mesh, m: T.Material, geometry: T.BufferGeometry, camera: T.Camera, solid: boolean, whole: boolean) {
+  kind(o: T.Mesh, m: T.Material, geometry: T.BufferGeometry, camera: T.Camera, solid: boolean, whole: boolean, turned = false) {
     if (!solid || !m.depthTest || !m.depthWrite || !o.layers.test(camera.layers)) return 0;
     let kind = SOLID;
-    if (m.side === T.FrontSide) kind |= FRONT;
-    else if (m.side === T.BackSide) kind |= BACK;
+    if (m.side !== T.DoubleSide) kind |= (m.side === T.FrontSide) !== turned ? FRONT : BACK;
     const position = geometry.getAttribute("position"), index = geometry.index;
     const count = index?.count ?? position.count, triangles = count / 3;
     const { start, count: limit } = o.geometry.drawRange;

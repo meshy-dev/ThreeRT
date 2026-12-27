@@ -383,6 +383,7 @@ export class VisibilityPass {
     const code = () => viewShaders({
       ...variant,
       library: this.rays.library,
+      oneSided: !!this.rays.supportsSides,
       radianceLibrary: this.rays.radianceLibrary,
       grid: plan.rays.grid,
       signals,

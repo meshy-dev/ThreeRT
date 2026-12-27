@@ -132,6 +132,9 @@ export interface RayScene extends ReconstructionAPI {
   readonly blasSampled?: number;
   readonly tlasRefit?: boolean;
   readonly supportsSections?: boolean;
+  /** An instance can keep to one side for rays that cull. Above the eight bits of its mask, one says so, and the next
+   * one that it is the back. */
+  readonly supportsSides?: boolean;
   profileHybrid?(pass: object): void;
   prepareShader?(descriptor: { code: string; label: string }): Promise<GPUShaderModule>;
   /** What is wrong with what `make` creates, or null, without waiting. */

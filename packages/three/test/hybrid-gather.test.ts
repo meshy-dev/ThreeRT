@@ -67,6 +67,7 @@ function fixture() {
   const ranges: number[][] = [];
   const rays = {
     supportsSections: true,
+    supportsSides: true,
     build() { return updates.build(() => 0); },
     abort() { updates.abort(); },
     begin() {
@@ -719,7 +720,8 @@ test("opaque reuse respects live feature toggles and attribute layouts", () => {
   input.traceReflections = false;
   input.bounce = false;
   assert.equal(frame().instances, 1);
-  assert.equal(submitted[0][8], 2);
+  // The front only, see the next test.
+  assert.equal(submitted[0][8], 0x102);
   assert.ok(!draws.reflectionSurfaces.has(mat));
   input.occlusion = false;
   assert.equal(frame().instances, 0);
@@ -743,6 +745,57 @@ test("opaque reuse respects live feature toggles and attribute layouts", () => {
   mat.roughnessMap!.dispose();
   mesh.geometry.dispose();
   mat.dispose();
+});
+
+test("rays that cull are told which side of a mesh is drawn, whenever it changes", () => {
+  const { scene, frame, draws, submitted } = fixture();
+  const mat = new T.MeshStandardMaterial(), other = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), mat);
+  scene.add(mesh);
+  /** What is sent of the mesh after an edit: the bits of the sides, or nothing if it stays as it was. */
+  const sides = () => { submitted.length = 0; assert.equal(frame().instances, 1); return submitted.length ? submitted[0][8] >> 8 : undefined; };
+  const FRONT = 1, BACK = 3, BOTH = 0;
+  assert.equal(sides(), FRONT);
+  assert.equal(sides(), undefined);
+  mat.side = T.BackSide;
+  assert.equal(sides(), BACK);
+  assert.equal(sides(), undefined);
+  mat.side = T.DoubleSide;
+  assert.equal(sides(), BOTH);
+  // Light goes through glass from both sides, and a sheet compares its side at each hit.
+  mat.side = T.FrontSide;
+  assert.equal(sides(), FRONT);
+  mat.transparent = true;
+  mat.opacity = 0.5;
+  assert.equal(sides(), BOTH);
+  mat.transparent = false;
+  assert.equal(sides(), FRONT);
+  const glass = new T.MeshPhysicalMaterial({ transmission: 1 });
+  mesh.material = glass;
+  assert.equal(sides(), BOTH);
+  // The side of the drawn material counts if that of its hits was left at the default.
+  mat.userData.threeRTHitMaterial = other;
+  mesh.material = mat;
+  assert.equal(sides(), FRONT);
+  mat.side = T.DoubleSide;
+  assert.equal(sides(), BOTH);
+  other.side = T.BackSide;
+  assert.equal(sides(), BACK);
+  // Several materials: one side if they agree. An instance with rows of its own for each part is never turned.
+  const several = (...list: T.Side[]) => { (mesh as T.Mesh).material = list.map(side => new T.MeshStandardMaterial({ side })); };
+  several(...Array<T.Side>(6).fill(T.FrontSide));
+  assert.equal(sides(), FRONT);
+  several(T.FrontSide, T.FrontSide, T.DoubleSide, T.FrontSide, T.FrontSide, T.FrontSide);
+  assert.equal(sides(), BOTH);
+  several(...Array<T.Side>(6).fill(T.BackSide));
+  assert.equal(sides(), BOTH);
+  // Out of the way of every ray there is no side either.
+  mesh.material = other;
+  mesh.userData.threeRTTraced = "soon";
+  submitted.length = 0;
+  frame();
+  assert.equal(submitted[0][8], 0);
+  draws.dispose();
+  mesh.geometry.dispose();
 });
 
 test("what only rays meet, and nodes of a hit material, are classified once until an edit", () => {

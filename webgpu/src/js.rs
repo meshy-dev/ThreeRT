@@ -223,6 +223,7 @@ pub fn install(c: Ctx, native: Value) {
         o.set(c, "rayLibrary", c.str(crate::ray::SHADER_LIBRARY));
         o.set(c, "rayRadianceLibrary", c.str(crate::ray::RADIANCE_LIBRARY));
         o.set(c, "raySections", c.num(1.0));
+        o.set(c, "raySides", c.num(1.0));
         // Triangles of static meshes regrouped in space (ray/chunks.rs): add each mesh, sort, take every chunk, sort 0.
         o.set(c, "rayChunkAdd", c.function(|c, _, a| {
             use crate::ray::chunks::{Indices, with};
@@ -2626,7 +2627,7 @@ fn world_upsert_primitive(c: Ctx, a: &[Value]) -> NativeResult {
         object_id: u64a(c, a, 1),
         flags: crate::world::PrimFlags(u(c, a, 2)),
         layers: u(c, a, 3),
-        rt_mask: u(c, a, 4).min(u8::MAX as u32) as u8,
+        rt_mask: u(c, a, 4).min(u16::MAX as u32) as u16,
         mesh: crate::world::MeshId(u(c, a, 5)),
         material: crate::world::MaterialId(u(c, a, 6)),
         group_order: 0.0,

@@ -176,6 +176,7 @@ var<private> pathFrom: f32; // it passes everything nearer
 var<private> pathReach: f32; // and ends here, unless zero
 var<private> pathStops: bool; // the hidden side of a solid surface is black and ends it
 var<private> pathBehind: bool; // it met one
+var<private> pathSides: u32; // DRAWN_SIDES, or zero to meet the hidden sides as well
 
 fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
   let frame = params.frame;

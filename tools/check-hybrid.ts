@@ -1183,6 +1183,14 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("visible-triangles", /visible triangles checks passed/);
   // A ray and the raster can disagree about a pixel on an edge.
   for (const name of ["seen", "chunks"]) equivalent("visible-all", "visible-" + name, 0.02, 255);
+  await runFixture("one-sided", /one-sided checks passed/);
+  for (const name of ["mirror", "queue", "occlusion", "coarse", "probes"]) {
+    const probes = name === "probes", none = `sides-${name === "queue" ? "mirror" : name}-none`;
+    // The world probes see hidden sides as black.
+    equivalent(none, `sides-${name}-hidden`, probes ? 1 : 0.01, probes ? 8 : 2);
+    equivalent(`sides-${name}-both`, `sides-${name}-shown`, probes ? 0.1 : 0.01, 2);
+    compare(none, `sides-${name}-shown`);
+  }
   await runFixture("batched-mesh", /batched mesh checks passed/);
   // The pixels on an edge can go to the other side of it.
   for (let step = 0; step < 6; step++) equivalent(`batched-meshes-${step}`, `batched-batch-${step}`, 0.01, 255);

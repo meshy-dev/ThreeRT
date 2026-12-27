@@ -212,6 +212,18 @@ Pure expressions over positions, UVs and vertex attributes can estimate derivati
 
 A local medium uses an ordinary object in the scene. Its transform places a unit sphere or a box with half-extents of one. Set `field.userData.threeRTVolume = { shape: "sphere", density: 0.1, color: 0xaadfff, intensity: 0.5 }`. With secondary rays enabled, the camera integrates to participating mesh surfaces and rays integrate along their actual segments. Three.js still applies its built-in scene fog to the camera. Reflections can also use `Fog` or `FogExp2`. Up to eight active fields are integrated in ray order. Homogeneous fields use a closed form in each span. Overlapping sampled fields share the finest requested spacing, bounded to 64 samples per span. Read `volumes` and `skippedVolumes`. The model omits multiple scattering, noise fields, empty sky composition and arbitrary volume shaders.
 
+### Sides of a surface
+
+Rays keep to `material.side`. What the camera would not draw from where a ray comes, the ray passes: the outside of a room with `BackSide`, the hull around a figure with an outline, a wall with `FrontSide` seen from behind. This goes for reflections, for the indirect light of a pixel or of a screen probe, and for ambient occlusion. A mesh with several materials keeps to a side if all of them are `FrontSide`. If they differ, or if a vertex program places its copies, rays meet both sides. A mirrored mesh shows the side that Three.js draws. Three.js does not support copies of an `InstancedMesh` or `BatchedMesh` with a negative scale: the camera shows their other side, and rays do not follow it.
+
+Three things meet both sides whatever the material says:
+
+- **Shadow rays.** Three.js draws the back of a `FrontSide` caster into the shadow map to avoid shadow acne, so a plane lets light through on one side. Rays have no acne, and a plane blocks light from both. `material.shadowSide` has no effect.
+- **Glass.** Light needs the way in and the way out.
+- **The radiance cache and the world probes.** The hidden side of a surface is black to them, as they can stand inside a wall.
+
+The visible side of an outline hull faces the figure, so rays that leave the figure still end there and bring it no light. Set `userData.threeRTTraced = false` on the hull to keep it out of all rays, reflections included.
+
 ### Dynamic lighting across views
 
 The native entry renderer and the ThreeRT project client expose `renderer.rayTracingEnabled` for the current switch setting before drawing. A project can use it to budget a conventional shadow map while tracing is off. It does not guarantee hardware support. Read `renderer.getHybridStats()?.active` and `rasterReason` after rendering to inspect actual coverage. Both wrappers also expose `createExposureMeter`, `createWhiteBalance`, `createMotionResolve`, `reserveGpuTime`, `setIndirectDiffuseVisible` and `setIndirectSpecularVisible`. Feature-test these optional methods for older clients and standard Three.js.

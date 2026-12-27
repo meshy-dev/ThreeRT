@@ -62,6 +62,8 @@ export type PathUse = "receivers" | "queue" | "cells" | "probes";
 export interface ViewProgram extends VisibilityVariant {
   /** The functions that the path tracer has too, and those of its radiance cache. */
   library: string;
+  /** Rays can cull the side of a surface that is not drawn. */
+  oneSided: boolean;
   radianceLibrary: string;
   grid: RayGrid;
   signals: SignalPlan;

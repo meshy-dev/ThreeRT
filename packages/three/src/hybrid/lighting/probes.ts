@@ -635,6 +635,7 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     pathStart = probe.position;
     pathLevel = worldLevel(probe.position);
     pathReach = select(0.0, worldReach(pathLevel), pathLevel < ${surfaceWorld.levels}u);
+    pathSides = DRAWN_SIDES;
     let hit = incoming(origin, d, 1u, false);
     if (hit.w > 0.0) {
       let own = movementAt(textureLoad(normals, pixel, 0));

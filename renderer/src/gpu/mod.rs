@@ -11,7 +11,7 @@ mod checked;
 mod compiler;
 mod effects;
 mod textures_blas;
-use threert_rt_scene::{BuildMode, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
+use threert_rt_scene::{BuildMode, Faces, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 #[cfg(test)]
 mod tests;
 
@@ -1372,12 +1372,12 @@ impl Gpu {
             }
             // The instances, of the BLASes as they are now, and the TLAS over them.
             for (k, inst) in scene.instances.iter().enumerate() {
-                a.tlas.place(k, a.meshes[inst.mesh as usize].handle(), tlas_rows(inst.world), k as u32, instance_mask(inst.cast_shadow, inst.hidden));
+                a.tlas.place(k, a.meshes[inst.mesh as usize].handle(), tlas_rows(inst.world), k as u32, instance_mask(inst.cast_shadow, inst.hidden), Faces::Both);
             }
             for (j, p) in scene.procs.iter().enumerate() {
                 let record = (scene.gpu_instances.len() + j) as u32;
                 let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
-                a.tlas.place(proc_base + j, &geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden));
+                a.tlas.place(proc_base + j, &geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden), Faces::Both);
             }
             let mut enc = d.create_command_encoder(&Default::default());
             a.tlas.encode(&mut enc, &[]);

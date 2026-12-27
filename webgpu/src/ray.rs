@@ -3,7 +3,7 @@
 //! same buffers, as the page's draws. Optional maintenance reads back only
 //! a bounded sample of positions from deforming meshes.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use threert_rt_scene::{BuildMode, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
+use threert_rt_scene::{BuildMode, Faces, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 
 use crate::res::{MapState, Res, Slab};
 use crate::{Gpu, State, encode_writes, frame_encoder};
@@ -278,7 +278,20 @@ struct Update {
     slot: usize,
     geometry: Option<Geometry>,
     mask: u8,
+    faces: Faces,
     transform: [f32; 12],
+}
+
+/// The low byte says which rays see an instance. Above it: rays that cull meet one side of its
+/// triangles only, and that side is their back.
+fn visibility(mask: u32) -> Option<(u8, Faces)> {
+    let faces = match mask >> 8 {
+        0 => Faces::Both,
+        1 => Faces::Front,
+        3 => Faces::Back,
+        _ => return None,
+    };
+    Some((mask as u8, faces))
 }
 
 fn decode_rows(
@@ -324,14 +337,15 @@ fn decode_rows(
                 sections: sections.remove(&slot),
             });
             let transform: [f32; 12] = std::array::from_fn(|i| f32::from_bits(row[9 + i]));
-            if row[8] > 255 || !transform.iter().all(|v| v.is_finite()) {
+            let Some((mask, faces)) = visibility(row[8]).filter(|_| transform.iter().all(|v| v.is_finite())) else {
                 return Err("buildRayScene: invalid mask or transform".into());
-            }
+            };
             Ok(Update {
                 slot,
                 geometry,
                 transform,
-                mask: row[8] as u8,
+                mask,
+                faces,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -375,6 +389,7 @@ fn transaction(
             m.idx_width as u32,
             0,
         ];
+        let (mask, faces) = visibility(batch.mask.into()).ok_or("buildRayScene: invalid retained mask")?;
         seen.reserve(batch.moved.len());
         updates.reserve(batch.moved.len());
         for &local in batch.moved {
@@ -396,7 +411,8 @@ fn transaction(
             updates.push(Update {
                 slot,
                 geometry: Some(key),
-                mask: batch.mask,
+                mask,
+                faces,
                 transform,
             });
         }
@@ -560,12 +576,14 @@ pub(crate) fn build(
         slot,
         geometry,
         mask,
+        faces,
         transform,
     } in updates
     {
         let old = std::mem::replace(&mut scene.slots[slot], geometry.clone());
         if old == geometry {
             top.update(slot, transform, Some(mask));
+            stable &= !top.show(slot, faces);
             continue;
         }
         // Even equal population can mean that a different slot became active.
@@ -581,7 +599,7 @@ pub(crate) fn build(
         if let Some(key) = geometry {
             let entry = scene.geometries.get_mut(&key).unwrap();
             entry.references += 1;
-            top.place(slot, entry.blas.handle(), transform, slot as u32, mask);
+            top.place(slot, entry.blas.handle(), transform, slot as u32, mask, faces);
         } else {
             top.remove(slot);
         }
@@ -793,7 +811,7 @@ mod tests {
                 object_id: 1,
                 flags: world::PrimFlags::VISIBLE,
                 layers: 1,
-                rt_mask: 0x81,
+                rt_mask: 0x181,
                 mesh,
                 material,
                 group_order: 0.0,
@@ -851,7 +869,7 @@ mod tests {
         assert_eq!(direct.len(), 1);
         for update in [&direct[0], &mixed[1]] {
             assert_eq!(update.slot, 1);
-            assert_eq!(update.mask, 0x81);
+            assert_eq!((update.mask, update.faces), (0x81, Faces::Front));
             assert_eq!(update.transform[3], 4.);
             let geometry = update.geometry.as_ref().unwrap();
             assert_eq!(geometry.buffers[2], 1);
@@ -926,6 +944,12 @@ mod tests {
         assert_eq!(edits[0].transform, transform);
         assert_eq!(edits[1].slot, 4);
         assert_eq!(edits[1].geometry, None);
+        assert_eq!(edits[0].faces, Faces::Both);
+        for (word, faces) in [(0x181, Some(Faces::Front)), (0x381, Some(Faces::Back)), (0x281, None), (0x481, None)] {
+            words[8] = word;
+            let edit = decode(&words, &[], 46).ok().map(|edits| (edits[0].mask, edits[0].faces));
+            assert_eq!(edit, faces.map(|f| (0x81, f)));
+        }
     }
 
     #[test]
@@ -937,7 +961,7 @@ mod tests {
             assert!(decode(&words, &[], 10).is_err());
         }
         words[STRIDE] = 9;
-        words[STRIDE + 8] = 256;
+        words[STRIDE + 8] = 0x200;
         assert!(decode(&words, &[], 10).is_err());
         words[STRIDE + 8] = 255;
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
