@@ -395,20 +395,18 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("pipeline-api",/pipeline API checks passed true/);
   await runFixture("compile-api",/compile API checks passed/);
   await runFixture("slice-targets", /slice target checks passed/);
-  // Exercise the native entry policy without needing an OS window. Both
-  // variants still call Three's compileAsync and finish with active RT.
-  for (const prewarm of [false, true]) {
-    const script = join(out, "test/loop-compile-" + prewarm + ".js");
+  // Exercise the native entry policy without needing an OS window. What a loader has compiled
+  // while its loop runs is there in the first frame.
+  {
+    const script = join(out, "test/loop-compile.js");
     writeFileSync(script, "__native.sys.backgroundCompile = 1;\n" + await bundleHybridEntry(
-      join(root, "webgpu/tests/entries/loop-compile.ts"), { defaults: { quality: "medium", upscaler: "off", reflectionSamples: 1, prewarm } }));
+      join(root, "webgpu/tests/entries/loop-compile.ts"), { defaults: { quality: "medium", upscaler: "off", reflectionSamples: 1 } }));
     const states = readings(run(["--script", script, "--frames", "2", "--mode", "hybrid",
-      "--shot", file("loop-compile-" + prewarm)], true));
-    assert.equal(states[0].active, prewarm);
-    assert.equal(states[0].rasterReason, prewarm ? null : "pipeline-compiling");
-    assert.equal(states.at(-1).active, true);
-    assert.equal(states.at(-1).pipelineSource, prewarm ? "cache" : "compileAsync");
+      "--shot", file("loop-compile")], true));
+    assert.deepEqual(states.map(s => [s.active, s.rasterReason]), states.map(() => [true, null]));
+    assert.equal(states[0].pipelineSource, "compileAsync");
+    assert.equal(states.at(-1).pipelineSource, "cache");
   }
-  equivalent("loop-compile-true","loop-compile-false");
   await runFixture("render-alignment",/render alignment checks passed/);
   // Sample the three reflected panels well inside their edges. They use
   // a texture-backed irradiance node, an analytic direct light and both.
@@ -1116,17 +1114,13 @@ if (!log.includes("hardware ray queries: true")) {
     assert.ok(three[0][2]<5 && four[0][2]>125,"fourth scene light ignored on secondary hits");
     assert.ok(Math.max(...four[1])<5 && four[2][1]>125 && four[2][2]<5,"scene list replaced a local override");
   }
-  await runFixture("prewarm",/prewarm checks passed/);
-  for (const prefix of ["warm-on-","warm-off-"]) {
-    equivalent(prefix+"first","warm-off-first");
-    equivalent(prefix+"steady","warm-off-first");
-    equivalent(prefix+"edit","warm-off-edit");
-    equivalent(prefix+"order","warm-off-edit");
-  }
-  compare("warm-on-first","warm-on-edit");
+  await runFixture("early-draws",/early draws checks passed/);
+  for (const path of ["frame","late","compile"]) equivalent("early-"+path,"early-control");
+  compare("early-before","early-frame");
+  equivalent("early-mirror-steady","early-mirror-first");
+  equivalent("early-mirror-order","early-mirror-edit");
+  compare("early-mirror-first","early-mirror-edit");
   await runFixture("material-scheduling", /material scheduling checks passed/);
-  compare("stage-before", "stage-after");
-  equivalent("stage-after", "stage-control");
   for (const step of ["start", "edit", "empty"]) {
     // Without room for its hits all rays are shaded where they were traced.
     equivalent("limited-" + step, "inline-" + step);

@@ -35,7 +35,7 @@ export function historyAttachment(target: THREE.RenderTarget, mrt: boolean) {
 
 /** The frame's way through the reconstruction. Planning changes no history, so
  * a frame that is not drawn after all loses nothing. */
-interface DisplayPlan extends FramePlan {
+export interface DisplayPlan extends FramePlan {
   readonly target: THREE.RenderTarget | null;
   /** The view shares nothing with the last frame. */
   readonly restart: boolean;
@@ -182,6 +182,19 @@ export class Reconstruction {
     const period = method === "fsr" ? Math.floor(8 * (w / iw) ** 2) : 32;
     const i = frame % period + 1;
     return [halton(i,2),halton(i,3)];
+  }
+
+  /** What the camera draws into with this plan. Its programs can be made without the images of the view. */
+  preview({ target, view }: DisplayPlan) {
+    if (!view || view.preserve) return { target, dispose() {} };
+    if (view.redirect) {
+      const attachments = new AttachmentResolve(target!, this.output);
+      attachments.input.setSize(1, 1);
+      return { target: attachments.input, dispose: () => attachments.dispose() };
+    }
+    const input = this.single.clone();
+    input.samples = view.provider ? 0 : target?.samples ?? this.renderer.samples;
+    return { target: input, dispose: () => input.dispose() };
   }
 
   render(plan: DisplayPlan, camera: THREE.Camera, temporal: TemporalFilter | undefined,

@@ -191,7 +191,7 @@ test("retained scalar draws follow visibility, parents, layers, buffer replaceme
   assert.equal(motion.moving, 0);
   mesh.layers.set(2);
   assert.equal(frame().instances, 0);
-  assert.equal(draws.receives(mesh, mesh.material), false);
+  assert.equal(draws.camera.receives(mesh, mesh.material), false);
   camera.layers.enable(2);
   assert.equal(frame().reusedInstances, 0);
   assert.equal(frame().reusedInstances, 1);
@@ -321,7 +321,7 @@ test("group changes invalidate the slot and each material retains its own histor
   b.visible = false;
   assert.equal(frame().reusedInstances, 0);
   assert.deepEqual([...submitted[0][10]!], [0, 3, 0]);
-  assert.equal(draws.receives(mesh, b), false);
+  assert.equal(draws.camera.receives(mesh, b), false);
   b.visible = true;
   assert.equal(frame().reusedInstances, 0);
   assert.equal(frame().reusedInstances, 1);
@@ -645,19 +645,19 @@ test("albedo demand survives cached draws independently of reflection eligibilit
   scene.add(mesh);
   input.traceReflections = false;
   frame();
-  assert.equal(draws.albedoSurfaces.size, 0);
+  assert.equal(draws.camera.albedoSurfaces.size, 0);
   input.materialGuides = true;
   assert.equal(frame().reflectionGuide, false);
-  assert.ok(draws.albedoSurfaces.has(material));
+  assert.ok(draws.camera.albedoSurfaces.has(material));
   material.transparent = true;
   frame();
-  assert.equal(draws.albedoSurfaces.size, 0);
+  assert.equal(draws.camera.albedoSurfaces.size, 0);
   material.transparent = false;
   frame();
-  assert.ok(draws.albedoSurfaces.has(material));
+  assert.ok(draws.camera.albedoSurfaces.has(material));
   mesh.onBeforeRender = () => {};
   frame();
-  assert.equal(draws.albedoSurfaces.size, 0);
+  assert.equal(draws.camera.albedoSurfaces.size, 0);
   draws.dispose();
   mesh.geometry.dispose();
   material.dispose();
@@ -676,7 +676,7 @@ test("retained opaque classification cache invalidates immediately on unversione
 
   // Frame 1 populates opaqueCache; Frame 2 hits cache.
   assert.equal(frame().instances, 1);
-  assert.equal(draws.receives(mesh, mat), true);
+  assert.equal(draws.camera.receives(mesh, mat), true);
   assert.equal(frame().reusedInstances, 1);
 
   // Unversioned alphaTest edit must invalidate cache and mark maskedGroups / candidates.
@@ -690,10 +690,10 @@ test("retained opaque classification cache invalidates immediately on unversione
   // Unversioned transparent edit must bypass opaque cache.
   mat.transparent = true;
   assert.equal(frame().transparentGroups, 1);
-  assert.equal(draws.receives(mesh, mat), false);
+  assert.equal(draws.camera.receives(mesh, mat), false);
   mat.transparent = false;
   assert.equal(frame().transparentGroups, 0);
-  assert.equal(draws.receives(mesh, mat), true);
+  assert.equal(draws.camera.receives(mesh, mat), true);
 
   // Unversioned compositeOnly userData edit must drop the mesh from ray gather.
   mesh.userData.threeRTComposite = true;
@@ -702,14 +702,14 @@ test("retained opaque classification cache invalidates immediately on unversione
   assert.equal(frame().instances, 1);
 
   // Unversioned roughnessMap toggle must update reflectionSurfaces immediately.
-  assert.equal(draws.reflectionSurfaces.has(mat), false);
+  assert.equal(draws.camera.reflectionSurfaces.has(mat), false);
   mat.roughnessMap = new T.Texture();
   frame();
-  assert.equal(draws.reflectionSurfaces.has(mat), true);
+  assert.equal(draws.camera.reflectionSurfaces.has(mat), true);
   mat.roughnessMap.dispose();
   mat.roughnessMap = null;
   frame();
-  assert.equal(draws.reflectionSurfaces.has(mat), false);
+  assert.equal(draws.camera.reflectionSurfaces.has(mat), false);
 
   // Unversioned castShadow toggle must update submitted mask.
   mesh.castShadow = false;
@@ -728,13 +728,13 @@ test("opaque reuse respects live feature toggles and attribute layouts", () => {
   scene.add(mesh);
   assert.equal(frame().instances, 1);
   assert.equal(frame().reusedInstances, 1);
-  assert.ok(draws.reflectionSurfaces.has(mat));
+  assert.ok(draws.camera.reflectionSurfaces.has(mat));
   input.traceReflections = false;
   input.bounce = false;
   assert.equal(frame().instances, 1);
   // The front only, see the next test.
   assert.equal(submitted[0][8], 0x102);
-  assert.ok(!draws.reflectionSurfaces.has(mat));
+  assert.ok(!draws.camera.reflectionSurfaces.has(mat));
   input.occlusion = false;
   assert.equal(frame().instances, 0);
   mesh.castShadow = true;
@@ -862,7 +862,7 @@ test("what only rays meet, and nodes of a hit material, are classified once unti
   assert.ok(first);
   assert.equal(frame().reusedInstances, 1);
   assert.equal(plan(shell), first);
-  assert.equal(draws.receives(shell, lit), false);
+  assert.equal(draws.camera.receives(shell, lit), false);
 
   // Every edit is seen, with or without a new version.
   lit.alphaTest = 0.5;
@@ -881,10 +881,10 @@ test("what only rays meet, and nodes of a hit material, are classified once unti
   // On the camera's layer it is a surface like any other.
   shell.layers.enable(0);
   assert.equal(frame().instances, 1);
-  assert.equal(draws.receives(shell, lit), true);
+  assert.equal(draws.camera.receives(shell, lit), true);
   shell.layers.disable(0);
   assert.equal(frame().instances, 1);
-  assert.equal(draws.receives(shell, lit), false);
+  assert.equal(draws.camera.receives(shell, lit), false);
 
   // Drawn with one graph and hit with another: both have nodes.
   const shown = new T.MeshStandardNodeMaterial();
@@ -895,7 +895,7 @@ test("what only rays meet, and nodes of a hit material, are classified once unti
   assert.equal(frame().instances, 2);
   assert.ok(plan(wall));
   assert.equal(frame().reusedInstances, 2);
-  assert.equal(draws.receives(wall, shown), true);
+  assert.equal(draws.camera.receives(wall, shown), true);
   // A graph that is drawn and hit can ask for the camera once it is compiled. It is looked at each time.
   shown.userData.threeRTHitMaterial = undefined;
   shown.needsUpdate = true;
@@ -956,7 +956,7 @@ test("a cached mesh with zero draws leaves the ray scene and can rejoin", () => 
     assert.equal(frame().reusedInstances, 1);
     setCount(0);
     assert.equal(frame().instances, 0);
-    assert.equal(draws.receives(mesh, mesh.material), false);
+    assert.equal(draws.camera.receives(mesh, mesh.material), false);
     setCount(1);
     assert.equal(frame().instances, 1);
     draws.dispose();
@@ -1755,7 +1755,7 @@ for (const [way, make] of [["native", nativeFixture], ["script", fixture]] as co
     assert.deepEqual(sent(), [[0, parts[0], 0], [1, parts[1], 1], [2, parts[0], 2], [3, parts[1], 3]]);
     // A hit looks its triangle up from where the shape begins.
     assert.deepEqual(starts.slice(-4), [0, parts[1][0] / 3, 0, parts[1][0] / 3]);
-    assert.equal(f.draws.receives(batch, batch.material as T.Material), true);
+    assert.equal(f.draws.camera.receives(batch, batch.material as T.Material), true);
     assert.equal(f.frame().reusedInstances, 4);
 
     put(2, 7);

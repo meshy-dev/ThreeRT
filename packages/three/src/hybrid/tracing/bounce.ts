@@ -207,6 +207,8 @@ export class BounceMaterials {
   /** The same with the shading of what it hits. Shadows and occlusion alone have none. */
   paths?: (use: PathUse, queued?: boolean) => string;
   shaderKey = "";
+  /** Rays that miss everything meet an environment. */
+  seesSky = false;
   // Rays read the radiance cache and fill it.
   sharesRadiance = false;
   private program = "";
@@ -290,6 +292,7 @@ export class BounceMaterials {
     } else params.environment = !this.visibilityOnly && env && ((env as THREE.CubeTexture).isCubeTexture ||
       env.mapping === THREE.EquirectangularReflectionMapping ||
       env.mapping === THREE.EquirectangularRefractionMapping) ? this.textures.add(env) : 0;
+    this.seesSky = params.environment !== 0;
     params.environmentIntensity = scene.environmentIntensity;
     params.time = time;
     const { elements } = this.rotation.makeRotationFromEuler(scene.environmentRotation).transpose();

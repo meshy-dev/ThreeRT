@@ -55,7 +55,7 @@ import {
 import { ShadowSet } from "./lights/shadow-set.ts";
 import { castsShadow, isDirectLight, isDistant, sunOf, type DirectLight as Light } from "./lights/lights.ts";
 import { reflectionInput, reflectivePane, sharpPane, takesAirLight, supportsAlbedo, tracedSky, type Sky } from "./view/receiver.ts";
-import type { Panes } from "./raster/panes.ts";
+import { CameraDraws } from "./view/camera-draws.ts";
 import { type BounceMaterials, missingCoverage } from "./tracing/bounce.ts";
 
 type EffectObject = THREE.Sprite | THREE.Points | THREE.Mesh | THREE.Line;
@@ -296,16 +296,11 @@ export class SceneDraws {
     mirrored: false,
     triangles: 0,
   };
-  private readonly receivers = new Map<THREE.Object3D, THREE.Material | Set<THREE.Material>>();
-  readonly reflectionSurfaces = new Set<THREE.Material>();
-  readonly albedoSurfaces = new Set<THREE.Material>();
-  readonly panes: Panes = { draws: new Map(), mapped: new Set() };
+  /** Those of the view being gathered and drawn. A compile puts its own here. */
+  camera = new CameraDraws();
   private readonly frustum = new THREE.Frustum();
   private readonly clip = new THREE.Matrix4();
   private readonly selection = new ShadowSet();
-  // Preserve the candidate list only for oversubscribed views. The material
-  // graph sees the candidates, while the ray passes keep the selected list.
-  readonly shadowCandidates: Light[] = [];
   /** What the parameters of the view have as their sun. */
   sun?: Light;
   private readonly positionGroups = new PositionGroups();
@@ -337,11 +332,6 @@ export class SceneDraws {
     this.geometry = new RayGeometry(_attributes, _geometries?.attributeCall);
   }
 
-  receives(object: THREE.Object3D, material: THREE.Material) {
-    const selection = this.receivers.get(object);
-    return selection instanceof Set ? selection.has(material) : selection === material;
-  }
-
   collect(scene: THREE.Scene, camera: THREE.Camera, view: View) {
     const { renderer, rays, motion } = this.input;
     const { hits, effects, particles, lights, params, inspector, stats, preview, routed } = view;
@@ -355,11 +345,6 @@ export class SceneDraws {
       this.lastTarget = target;
       this.pending = true;
       lights.length = 0;
-      this.receivers.clear();
-      this.reflectionSurfaces.clear();
-      this.albedoSurfaces.clear();
-      this.panes.draws.clear();
-      this.panes.mapped.clear();
       this.visible.length = this.backs.length = 0;
       motion?.begin(cut);
       if (cut || motion?.renewed) {
@@ -372,6 +357,8 @@ export class SceneDraws {
       rays.world?.beginFrame();
       this.currentFrame++;
     }
+    this.camera.clear();
+    this.camera.discards = hits.discards;
     const clock = rendererTime(renderer);
     const size = target ?? renderer.getDrawingBufferSize(this.size);
     effects.begin(camera, size.height);
@@ -459,7 +446,7 @@ export class SceneDraws {
       if (o instanceof THREE.Mesh && (Array.isArray(o.material) || !particleDraw(o, o.material))) {
         if (!preview) view.projection?.rays.delete(o);
         addMesh(o);
-        if (view.velocity && (!this.input.motion || !this.receivers.has(o))) (view.rasterPoses ??= []).push(o);
+        if (view.velocity && (!this.input.motion || !this.camera.receivers.has(o))) (view.rasterPoses ??= []).push(o);
       } else if (
         o instanceof THREE.Points ||
         o instanceof THREE.Sprite ||
@@ -514,13 +501,10 @@ export class SceneDraws {
     const { shadows, fixedLights } = this.input;
     // Lamps can trade places where a uniform selects them. With few lights each has a place of its own in the material.
     const free = shadows && routed && lights.length > fixedLights;
-    if (!preview) {
-      const pool = this.shadowCandidates;
-      pool.length = 0;
-      if (shadows && (free || lights.length > shadowLightCapacity)) {
-        for (const light of lights) pool.push(light);
-        pool.sort((a, b) => a.id - b.id);
-      }
+    if (shadows && (free || lights.length > shadowLightCapacity)) {
+      const pool = this.camera.shadowCandidates;
+      for (const light of lights) pool.push(light);
+      pool.sort((a, b) => a.id - b.id);
     }
     this.selection.select(lights, camera, shadowLightCapacity, !!preview, free);
     // Defer registration until the selected set is stable. Geometry masks
@@ -824,7 +808,7 @@ export class SceneDraws {
       return false;
     const copies = drawInstances(o);
     if (!copies) return true;
-    if (!c.shadowOnly) this.receivers.set(o, shown);
+    if (!c.shadowOnly) this.camera.receivers.set(o, shown);
     const { draw } = c, part = draw.parts[0];
     if (!draw.mask && !this.input.motion) return true;
     part.hit = draw.mask && this.input.bounce ? view.hits.reserve(m, g, o, part, undefined, undefined, false, g) : undefined;
@@ -833,10 +817,10 @@ export class SceneDraws {
       this.visible.push(draw);
       return true;
     }
-    if (this.input.materialGuides && !this.albedoSurfaces.has(shown) && supportsAlbedo(shown, o)) this.albedoSurfaces.add(shown);
+    if (this.input.materialGuides && !this.camera.albedoSurfaces.has(shown) && supportsAlbedo(shown, o)) this.camera.albedoSurfaces.add(shown);
     if (c.reflectionSurface) {
       view.stats.reflectionGuide = true;
-      this.reflectionSurfaces.add(shown);
+      this.camera.reflectionSurfaces.add(shown);
     }
     if (part.side === THREE.BackSide) this.backs.push(this.visible.length);
     this.visible.push(draw);
@@ -852,12 +836,11 @@ export class SceneDraws {
   }
 
   private addPanes(view: View, o: THREE.Mesh, parts: readonly Part[]) {
-    const { draws, mapped } = this.panes;
+    const { draws, mapped } = this.camera.panes;
     for (const { material } of parts) {
       const sharp = reflectivePane(material, view.sky) && sharpPane(material, o);
       if (!sharp) continue;
       view.glass = true;
-      if (view.preview) return;
       const selected = draws.get(o);
       if (selected) selected.add(material);
       else draws.set(o, new Set([material]));
@@ -876,7 +859,7 @@ export class SceneDraws {
   ) {
     const { rays, motion } = this.input;
     const { hits, inspector, stats, preview } = view;
-    const { visible, receivers: meshes } = this;
+    const { visible, camera: { receivers: meshes, reflectionSurfaces, albedoSurfaces } } = this;
     const owner = split?.owner ?? o;
     /** What the camera draws. */
     const drawn = batched?.source ?? o;
@@ -898,7 +881,7 @@ export class SceneDraws {
       mirrored,
       triangles,
     } = selection;
-    if (!preview && opaque && !shadowOnly) {
+    if (opaque && !shadowOnly) {
       if (!split && parts.length === 1) meshes.set(drawn, parts[0].material);
       else {
         const previous = meshes.get(drawn);
@@ -1088,13 +1071,13 @@ export class SceneDraws {
     // A compiled Fn can reveal camera callbacks hidden by a closure.
     // Decide once per draw and use the same selection for the prepass.
     let reflectionSurface = false;
-    const albedo = this.input.materialGuides && !preview && !effect && !batch;
+    const albedo = this.input.materialGuides && !effect && !batch;
     if ((this.input.traceReflections || albedo) && opaque && !shadowOnly) {
       for (const part of parts) {
         if (part.layer || part.decal || transmits(part.traced)) continue;
         const updates = part.traced === part.material && part.hit?.info.entry.result?.cameraUpdates;
-        if (albedo && !updates && !this.albedoSurfaces.has(part.material) && supportsAlbedo(part.material, o))
-          this.albedoSurfaces.add(part.material);
+        if (albedo && !updates && !albedoSurfaces.has(part.material) && supportsAlbedo(part.material, o))
+          albedoSurfaces.add(part.material);
         if (!this.input.traceReflections) continue;
         let input = reflectionInput(part.material, view.sky, o);
         if (input === "surface" && updates) input = "fallback";
@@ -1102,7 +1085,7 @@ export class SceneDraws {
         if (input === "surface") {
           stats.reflectionGuide = true;
           reflectionSurface = true;
-          if (!preview) this.reflectionSurfaces.add(part.material);
+          reflectionSurfaces.add(part.material);
         }
       }
     }
@@ -1116,8 +1099,11 @@ export class SceneDraws {
           this.input.deformations.preview(
             preview.vertices,
             o,
+            first,
             vertex,
             parts.map(part => part.hit),
+            vertex !== parts[0].vertex,
+            owner,
             pose,
             track && vertex === parts[0].vertex
           );
@@ -1347,7 +1333,7 @@ export class SceneDraws {
       const history = first.history;
       // The parts of a mesh move as one.
       const pose: Part["history"] = history ?? tracks?.values().next().value;
-      if (view.velocity && motion && !shadowOnly && !deformed && !placed && this.receivers.has(o)) {
+      if (view.velocity && motion && !shadowOnly && !deformed && !placed && this.camera.receivers.has(o)) {
         for (const part of parts) if (part.history)
           view.velocity.add(o, count, part.history.offset, view.seedVelocity ? part.history.instances : undefined,
             part.history.prevWorlds);
@@ -1832,10 +1818,7 @@ export class SceneDraws {
     this.regrouped.clear();
     this.opaqueCache = new WeakMap();
     this.geometry.dispose();
-    this.receivers.clear();
-    this.reflectionSurfaces.clear();
-    this.albedoSurfaces.clear();
-    this.shadowCandidates.length = 0;
+    this.camera.clear();
     this.sun = undefined;
     this.visible.length = 0;
     const s = this.sectionState;

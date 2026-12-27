@@ -884,18 +884,19 @@ test("edited normals do not re-upload distant clean geometry after a reorder", (
 test("the HDR raster draw isolates its pass and preserves application hooks and errors", () => {
   type Hook = (...args: unknown[]) => void;
   const target = new THREE.RenderTarget(16, 16);
-  let hook: Hook | null = null;
+  let hook: Hook | null = null, canvas = true;
   const ids: unknown[] = [];
   const get = () => hook;
   const renderer = {
-    getRenderTarget: () => target,
+    getRenderTarget: () => canvas ? null : target,
     getRenderObjectFunction: get,
     setRenderObjectFunction: (fn: Hook | null) => { hook = fn; },
     renderObject: (...args: unknown[]) => { ids.push(args.at(-1)); },
   } as unknown as THREE.WebGPURenderer;
-  renderRasterView(renderer,() => assert.equal(get(),null));
-  target.texture.userData.threeRTMainView = true;
-  assert.throws(() => renderRasterView(renderer, () => {
+  const scene = new THREE.Scene();
+  renderRasterView(renderer, scene, () => assert.equal(get(),null));
+  canvas = false;
+  assert.throws(() => renderRasterView(renderer, scene, () => {
     get()!(...new Array(8));
     get()!(...new Array(8), "depth");
     throw new Error("canceled draw");
@@ -904,7 +905,7 @@ test("the HDR raster draw isolates its pass and preserves application hooks and 
   assert.equal(get(), null);
   const custom = () => {};
   hook = custom;
-  renderRasterView(renderer,() => assert.equal(get(), custom));
+  renderRasterView(renderer, scene, () => assert.equal(get(), custom));
   assert.equal(get(), custom);
   target.dispose();
 });
