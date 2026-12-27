@@ -1,7 +1,7 @@
 // The edit engine on the sample game's files: what an edit may change in a GLB, and what a plan may ask for.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { partFacts } from "../asset/describe.ts";
+import { describe, partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
 import { Body, cross, loadModel, normalize, saveModel, type Model, type Vec3 } from "../asset/model.ts";
 import { applyPlan, evaluate, measureChange, PlanError, type Plan } from "../asset/plan.ts";
@@ -202,8 +202,13 @@ test("textures that hide a change are named", () => {
   assert.match(edit(bytes, { add: [{ op: "finish", shine: 0 }] }).warnings, /texture for shine/);
   assert.match(edit(bytes, { add: [{ op: "glow", strength: 5 }] }).warnings, /have a picture for the glow, and what is black in it stays dark/);
   assert.equal(edit(bytes, { add: [{ op: "glow", strength: 0 }] }).warnings, "");
-  for (const more of [{ lightness: 0.5 }, { colorfulness: -1 }, { lightness: -0.2, colorfulness: -0.5 }]) assert.match(edit(bytes, { add: [{ op: "shade", ...more }] }).warnings, /can't get lighter, paler/);
+  for (const more of [{ lightness: 0.5 }, { colorfulness: -1 }, { lightness: -0.2, colorfulness: -0.5 }]) assert.match(edit(bytes, { add: [{ op: "shade", ...more }] }).warnings, /can't get lighter than the picture is, paler/);
   assert.equal(edit(bytes, { add: [{ op: "shade", lightness: -0.5 }] }).warnings, "");
+  // What only the texture knows is not said as a fact.
+  const says = (source: Uint8Array) => describe("crate", partFacts(loadModel(source)), [], []);
+  assert.match(says(bytes), /height, a picture( tinted #\w+)?, whose light and dark stay under a new colour, shine and metal from a texture/); assert.doesNotMatch(says(bytes), /matte|metal,/); assert.match(says(bytesOf("crate")), /height, #\w+, matte .*, not metal/);
+  const many = file(Array.from({ length: 8 }, (_, i) => ({ name: "Plank" + i, ...box(1, 1, [i, 0, 0]) })), ({ json }) => { json.materials = [{ extensions: { KHR_materials_unlit: {} } }]; for (const m of json.meshes!) m.primitives[0].material = 0; });
+  assert.match(edit(many, { add: [{ op: "glow" }] }).warnings, /^Plank0, Plank1, Plank2 and 5 more have an unlit material/);
   // Paint hides the picture's own colours only as far as it goes, also paint that was shaded or lies over colours of the corners.
   const dyed = new GlbWriter(readGLB(bytes)), { attributes } = dyed.json.meshes![0].primitives[0];
   attributes.COLOR_0 = dyed.add(Float32Array.from({ length: dyed.json.accessors![attributes.POSITION].count * 4 }, (_, i) => i % 4 === 3 ? 1 : 1 / (1 + (i >> 2) % 3)), "VEC4", { target: 34962 });

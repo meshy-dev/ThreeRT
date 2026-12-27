@@ -19,7 +19,7 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit apply <asset> --step '{"op":"scale","height":1.5}'   add one operation
   threert edit apply <asset> --plan <file.json | ->   a whole plan, such as
                                  {"add":[{"op":"glow","part":"Lamp"}],"change":[{"step":"scale1","height":2}],"remove":["recolor1"]}
-  threert edit set <asset> <step>.<value> <number>    change one number of a step
+  threert edit set <asset> <step>.<value> <number or colour>    change one value of a step
   threert edit undo <asset>      back to the version before. The next change drops the versions that were undone
   threert edit redo <asset>
   threert edit history <asset>   all versions
@@ -53,7 +53,7 @@ export async function edit(args: Args) {
   for (const f of ["dry-run", "json"]) if (typeof flags.get(f) === "string") throw new Error(`--${f} takes no value. Nothing was done.`);
   if (args.twice.length) throw new Error(`threert edit ${command} takes --${args.twice[0]} once. Nothing was done.${args.twice[0] === "step" ? " Several operations go into one --plan." : ""}`);
   const words = args._.slice(2), most = command === "list" ? 0 : command === "set" ? 3 : 1;
-  if (words.length > most) throw new Error(`threert edit ${command} takes ${["nothing more", `one ${command === "ops" ? "operation" : "asset"}`, "", "one asset and one number"][most]}, and ${words.slice(most).join(" ")} is left over. Nothing was done.`);
+  if (words.length > most) throw new Error(`threert edit ${command} takes ${["nothing more", `one ${command === "ops" ? "operation" : "asset"}`, "", "one asset and one value"][most]}, and ${words.slice(most).join(" ")} is left over. Nothing was done.`);
   if (!existsSync(project)) throw new Error(`There is no folder ${project}`);
   if (command === "ops") {
     if (name && !Object.hasOwn(OPERATIONS, name)) throw new Error(`There is no operation ${name}. Operations: ${Object.keys(OPERATIONS).join(", ")}.`);
@@ -106,8 +106,8 @@ export async function edit(args: Args) {
       return;
     }
     case "set": {
-      const [id, param, ...more] = (rest[0] ?? "").split("."), value = number(rest[1] ?? "");
-      if (!id || !param || more.length || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(drafts, key)}`);
+      const [id, param, ...more] = (rest[0] ?? "").split("."), text = rest[1] ?? "", value = text.startsWith("#") ? text : number(text);
+      if (!id || !param || more.length || Number.isNaN(value)) throw new Error(`threert edit set ${name} <step>.<value> <number or colour>, for example ${example(drafts, key)}`);
       report(drafts.set(key, id, param, value, { dry: flags.has("dry-run"), expect }));
       return;
     }
@@ -155,10 +155,10 @@ function assetsOf(project: string): string {
 }
 
 function example(drafts: Drafts, key: string) {
-  const s = drafts.get(key).steps.find(x => Object.values(OPERATIONS[x.op].params).some(p => p.kind === "number"));
-  if (!s) return "scale1.height 1.5 (it has no steps with numbers yet)";
-  const [param, p] = Object.entries(OPERATIONS[s.op].params).find(([, q]) => q.kind === "number")!;
-  return `${s.id}.${param} ${p.default}`;
+  const s = drafts.get(key).steps.find(x => Object.keys(x.values).length);
+  if (!s) return "scale1.height 1.5 (it has no steps yet)";
+  const [param, value] = Object.entries(s.values)[0];
+  return `${s.id}.${param} ${typeof value === "string" ? `'${value}'` : value}`;
 }
 
 const STEP = '{"op":"scale","height":1.5}';
@@ -172,7 +172,7 @@ function catalogue(name?: string) {
 }
 
 function helpFor(name?: string) {
-  const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`)].join("\n");
+  const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default ?? "as it is"}. ${p.doc}`)].join("\n");
   const text = Object.entries(OPERATIONS).filter(([op]) => !name || op === name).map(one).join("\n\n");
   return `${text}\n\n${REACH}`;
 }

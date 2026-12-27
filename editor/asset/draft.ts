@@ -226,8 +226,8 @@ export class Drafts {
     }, expect);
   }
 
-  /** Changes one number of a step. */
-  set(key: string, id: string, param: string, value: number, how: How = {}) {
+  /** Changes one value of a step. */
+  set(key: string, id: string, param: string, value: number | string, how: How = {}) {
     return this.apply(key, { change: [{ step: id, [param]: value }] }, { note: `set ${id} ${param} ${value}`, ...how });
   }
 

@@ -37,7 +37,7 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
   for (const [key, value] of Object.entries(given)) {
     const p = Object.hasOwn(params, key) ? params[key] : undefined;
     if (!bad.has(key) && (p || key === "part")) out[key] = value;
-    else if (p) out[key] = p.kind === "number" && typeof value === "number" ? Math.min(p.max, Math.max(p.min, value)) : p.default;
+    else if (p) out[key] = p.kind === "number" && typeof value === "number" ? Math.min(p.max, Math.max(p.min, value)) : p.default ?? (p.kind === "number" ? p.max : "#808080");
   }
   return out;
 }
@@ -72,7 +72,7 @@ function checkStep(label: string, written: Record<string, unknown>, parts: strin
     problems.push(...found.map(f => ({ ...f, example })));
     return;
   }
-  for (const [name, p] of Object.entries(spec.params)) values[name] ??= p.default;
+  for (const [name, p] of Object.entries(spec.params)) if (p.default !== undefined) values[name] ??= p.default;
   return { target, values };
 }
 
@@ -93,7 +93,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], up?: Vec3)
   checkPlan(plan);
   const problems: Problem[] = [], next = [...steps], ids = new Set(steps.map(s => s.id));
   // What a change of a step looks like, and a plan that has such a field.
-  const changeOf = (s: Step) => { const [name] = Object.keys(OPERATIONS[s.op].params); return { step: s.id, [name]: s.values[name] }; };
+  const changeOf = (s: Step) => ({ step: s.id, ...Object.fromEntries(Object.entries(s.values).slice(0, 1)) });
   const planWith = (field: string): Plan => steps[0] && field === "remove" ? { remove: [steps[0].id] } : field === "change" && steps[0] ? { change: [changeOf(steps[0])] } : EXAMPLE;
   for (const name of FIELDS) {
     if (plan[name] !== undefined && !Array.isArray(plan[name])) problems.push({ step: "plan", field: name, message: `${name} has to be a list.`, example: planWith(name) });
@@ -164,7 +164,7 @@ export function evaluate(source: Model, steps: Step[]): Result {
     // The file may have been exported again since the step was made.
     if (!parts.length) { warn(`the file has ${s.part ? "no part " + s.part : "no parts"} any more, so this step changed nothing`); continue; }
     body.orient(s.up);
-    OPERATIONS[s.op].run({ body, target: s, parts, n: name => s.values[name] as number, s: name => String(s.values[name]), warn });
+    OPERATIONS[s.op].run({ body, target: s, parts, values: s.values, n: name => s.values[name] as number, warn });
   }
   return { model: body.finish(source), warnings };
 }

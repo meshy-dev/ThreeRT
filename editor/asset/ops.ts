@@ -1,23 +1,23 @@
 // The one catalogue of operations. The help, the check of plans and drafts, and what an agent is told are all made from
 // this list, so an operation or a range is written down once. Each works on the whole object or on one whole part.
-import { hexToLinear, type Body, type Bounds, type Part, type Vec3 } from "./model.ts";
+import { glows, hexToLinear, type Body, type Bounds, type Part, type Vec3 } from "./model.ts";
 
-interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; doc: string }
-interface ColorParam { kind: "color"; default: string; doc: string }
+/** A value that has no `default` can be missing. The part keeps what it has then. */
+interface NumberParam { kind: "number"; unit: string; min: number; max: number; default?: number; doc: string }
+interface ColorParam { kind: "color"; default?: string; doc: string }
 export type Param = NumberParam | ColorParam;
 export type Values = Record<string, number | string>;
 
 export interface Target { /** A part's name. Absent: the whole object. */ part?: string }
-/** What an operation gets to work with. `parts`: those of the target. `n` and `s` read a value that has been checked and
- *  filled in. */
+/** What an operation gets to work with. `parts`: those of the target. `values`: checked and filled in, and `n` reads a number. */
 interface Job {
-  body: Body; target: Target; parts: Part[];
-  n(name: string): number; s(name: string): string; warn(message: string): void;
+  body: Body; target: Target; parts: Part[]; values: Values;
+  n(name: string): number; warn(message: string): void;
 }
 /** `upright`: which way is up makes a difference to it. */
 interface Operation { doc: string; says: string; upright?: boolean; params: Record<string, Param>; run(job: Job): void }
 
-const number = (doc: string, min: number, max: number, def: number, unit: string): NumberParam => ({ kind: "number", unit, min, max, default: def, doc });
+const number = (doc: string, min: number, max: number, def: number | undefined, unit: string): NumberParam => ({ kind: "number", unit, min, max, default: def, doc });
 const times = (doc: string) => number(doc, 0.1, 5, 1, "times its present size");
 const mix = (a: number, b: number, t: number) => a * (1 - t) + b * t;
 const clamp = (v: number) => Math.min(1, Math.max(0, v));
@@ -45,8 +45,10 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "red, paint it blue, gold colour, change the colour",
     params: { color: { kind: "color", default: "#808080", doc: "the new colour" }, amount: number("how much of the old colour it replaces", 0, 1, 1, "0 none, 1 full") },
     run(job) {
-      const to = hexToLinear(job.s("color")), k = job.n("amount");
-      if (k) for (const part of job.parts) repaint(part, now => now.map((v, i) => mix(v, to[i], k)) as Vec3, k);
+      const to = hexToLinear(job.values.color as string), k = job.n("amount");
+      if (!k) return;
+      ownLight(job);
+      for (const part of job.parts) repaint(part, now => now.map((v, i) => mix(v, to[i], k)) as Vec3, k);
     },
   },
 
@@ -60,9 +62,9 @@ export const OPERATIONS: Record<string, Operation> = {
     run(job) {
       const l = job.n("lightness"), s = 1 + job.n("colorfulness");
       if (!l && s === 1) return;
+      ownLight(job);
       // The colour is multiplied onto the picture, and it is at most 1. A grey one leaves the picture its hue.
-      const which = l > 0 || s !== 1 ? have(job.parts.filter(bare)) : "";
-      if (which) job.warn(`${which} a picture texture, which can't get lighter, paler or more colourful this way. recolor covers its colours: a grey makes them paler, and the more so the higher its amount`);
+      if (l > 0 || s !== 1) having(job, bare, "a picture texture, which can't get lighter than the picture is, paler or more colourful this way. recolor covers its colours: a grey makes them paler, and the more so the higher its amount");
       for (const part of job.parts) repaint(part, now => {
         const grey = 0.2126 * now[0] + 0.7152 * now[1] + 0.0722 * now[2];
         return now.map(v => {
@@ -75,49 +77,55 @@ export const OPERATIONS: Record<string, Operation> = {
   },
 
   finish: {
-    doc: "Sets how shiny and how metallic a part or the whole object is.",
+    doc: "Sets how shiny and how metallic a part or the whole object is. What is not given stays as it is.",
     says: "shiny, wet, polished, matte, dull, metallic, like plastic",
     params: {
-      shine: number("0 is chalk, 0.5 is satin, 0.9 is wet or polished", 0, 1, 0.5, "0 matte, 1 mirror"),
-      metal: number("0 is stone, wood or plastic, 1 is bare metal", 0, 1, 0, "0 no, 1 yes"),
+      shine: number("0 is chalk, 0.5 is satin, 0.9 is wet or polished", 0, 1, undefined, "0 matte, 1 mirror"),
+      metal: number("0 is stone, wood or plastic, 1 is bare metal", 0, 1, undefined, "0 no, 1 yes"),
     },
-    run(job) {
-      const parts = lit(job), which = have(parts.filter(p => p.look.shineTextured));
-      if (which) job.warn(`${which} a texture for shine and metal, which can only be weakened, not replaced`);
+    run(all) {
+      const job = lit(all), { shine, metal } = job.values as { shine?: number; metal?: number };
+      having(job, p => p.look.shineTextured, "a texture for shine and metal, which can only be weakened, not replaced");
       // A roughness of exactly 0 would change the material's shader.
-      for (const part of parts) part.look = { ...part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
+      const roughness = shine === undefined ? {} : { roughness: Math.max(0.02, 1 - shine) };
+      for (const part of job.parts) part.look = { ...part.look, ...roughness, metalness: metal ?? part.look.metalness };
     },
   },
 
   glow: {
     doc: "Makes a part or the whole object give off light of its own. It is always on.",
     says: "glowing, lit up, brighter lamp, neon, turn the light off",
-    params: { color: { kind: "color", default: "#ffd890", doc: "the light's colour" }, strength: number("how bright", 0, 20, 2, "0 off, 1 soft, 5 bright, 20 blinding") },
-    run(job) {
-      const on = job.n("strength") > 0, parts = lit(job), which = have(parts.filter(p => p.look.glowTextured));
-      if (on && which) job.warn(`${which} a picture for the glow, and what is black in it stays dark`);
-      for (const part of parts) part.look = { ...part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
+    params: { color: { kind: "color", doc: "the light's colour, #ffd890 for a new one" }, strength: number("how bright", 0, 20, 2, "0 off, 1 soft, 5 bright, 20 blinding") },
+    run(all) {
+      const job = lit(all), { color } = job.values as { color?: string }, on = job.n("strength") > 0;
+      if (on) having(job, p => p.look.glowTextured, "a picture for the glow, and what is black in it stays dark");
+      for (const part of job.parts) part.look = { ...part.look, glow: on ? job.n("strength") : 1,
+        emissive: !on ? [0, 0, 0] : color || !glows(part.look) ? hexToLinear(color ?? "#ffd890") : part.look.emissive };
     },
   },
 };
 
 const namesOf = (parts: Part[]) => [...new Set(parts.map(p => p.name))];
-/** The first few names with their verb, or nothing at all. */
-const have = (parts: Part[]) => { const names = namesOf(parts); return names.length ? `${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"}` : ""; };
+const few = (parts: Part[]) => { const names = namesOf(parts); return names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : ""); };
+/** Warns that some of the target's parts have something, if any do. */
+function having({ parts, warn }: Job, is: (p: Part) => unknown, what: string) {
+  const some = parts.filter(is);
+  if (some.length) warn(`${few(some)} ${namesOf(some).length > 1 ? "have" : "has"} ${what}`);
+}
+/** A lamp that is painted red goes on giving yellow light. */
+const ownLight = (job: Job) => having(job, ({ look }) => glows(look) && !look.glowTextured && !look.unlit, "a light of its own, which stays as it is. glow changes it");
 
 /** Whether the own colours of a part's picture are still to be seen, beside the paint or without any. */
 const bare = ({ look, paint }: Part) => look.textured && (!paint || look.color.some((v, k) => v * (1 - paint[k]) > 1e-3));
 
-/** Those of the target that can shine and glow. An unlit material shows its colour and nothing else. */
-function lit({ parts, warn }: Job) {
-  const which = have(parts.filter(p => p.look.unlit));
-  if (which) warn(`${which} an unlit material, which shows neither shine nor glow, and stays as it is`);
-  return parts.filter(p => !p.look.unlit);
+/** The job for those parts that can shine and glow. An unlit material shows its colour and nothing else. */
+function lit(job: Job): Job {
+  having(job, p => p.look.unlit, "an unlit material, which shows neither shine nor glow, and stays as it is");
+  return { ...job, parts: job.parts.filter(p => !p.look.unlit) };
 }
 
 /** Says when an animation will not fit a part's new size: hinges and bones stay where the file has them. */
 function stiff({ body, parts, warn }: Job) {
-  const few = (some: Part[]) => namesOf(some).slice(0, 3).join(", ");
   // Nobody sees that a hinge is off by a hundredth of the part's own size.
   const off = (p: Part) => { const { min, max } = body.bounds([p]), far = 0.01 * Math.max(...max.map((v, k) => v - min[k])); return p.hinges!.some(([is, to]) => is.some((v, k) => Math.abs(v - to[k]) > far)); };
   const boned = few(parts.filter(p => p.bones)), hinged = few(parts.filter(p => p.hinges?.length && off(p)));

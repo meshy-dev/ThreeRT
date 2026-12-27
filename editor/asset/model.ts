@@ -14,6 +14,7 @@ export interface Look {
   color: Vec3; alpha: number; roughness: number; metalness: number; emissive: Vec3; glow: number;
   textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean; /** A picture says which places glow. */ glowTextured?: boolean; /** Light does nothing to it. */ unlit?: boolean;
 }
+export const glows = ({ glow, emissive }: Look) => glow > 0 && emissive.some(v => v > 0);
 export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
   /** From the vertex data's own space to the asset's. */

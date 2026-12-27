@@ -1,7 +1,7 @@
 // Every operation of the catalogue on every sample, and what each of them does.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadModel, type Model } from "../asset/model.ts";
+import { hexToLinear, loadModel, type Look, type Model } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { evaluate } from "../asset/plan.ts";
 import { boxOf, bytesOf, NAMES, partsOf, placesOf, raw, run } from "./samples.ts";
@@ -11,12 +11,12 @@ const same = (a: Model, b: Model) => a.parts.every((p, i) => { const q = b.parts
 /** Which vertices of a part stand in one place. */
 const together = (m: Model, i: number) => { const at = placesOf(m.parts[i]), first = new Map<string, number>(); return Array.from({ length: at.length / 3 }, (_, v) => { const key = at.slice(v * 3, v * 3 + 3).map(x => x.toFixed(4)).join(); return first.get(key) ?? (first.set(key, v), v); }); };
 
-const usual: Record<string, object> = { scale: { size: 1.3 }, recolor: { color: "#aa3311" }, shade: { lightness: -0.4 }, finish: {}, glow: {} };
+const usual: Record<string, object> = { scale: { size: 1.3 }, recolor: { color: "#aa3311" }, shade: { lightness: -0.4 }, finish: { shine: 0.9 }, glow: {} };
 for (const [op, { params }] of Object.entries(OPERATIONS)) test(`${op} works on every sample object and on each of its parts`, () => {
   const extreme = Object.fromEntries(Object.entries(params).filter(([, p]) => p.kind === "number").map(([k, p]) => [k, (p as { max: number }).max]));
   for (const name of NAMES) for (const part of [undefined, ...partsOf(loadModel(bytesOf(name)))]) for (const values of [usual[op], extreme]) {
     const { before, after, warnings, steps } = run(name, { add: [{ op, part, ...values }] }), what = `${op} on ${part ?? "all"} of ${name} ${JSON.stringify(values)}`;
-    assert.deepEqual(warnings.filter(w => !/the animation may bend/.test(w.message)), [], what);
+    assert.deepEqual(warnings.filter(w => !/the animation may bend|^Lamp has a light of its own, which stays as it is\. glow changes it$/.test(w.message)), [], what);
     assert.ok(!same(after, before), what + " changed nothing");
     for (const [i, p] of after.parts.entries()) {
       for (const list of [p.position, p.normal!, p.color ?? [], p.toAsset]) for (const v of list) if (!Number.isFinite(v)) assert.fail(what + " made a number that is none");
@@ -29,6 +29,14 @@ for (const [op, { params }] of Object.entries(OPERATIONS)) test(`${op} works on 
 test("a glow turned down to nothing switches the light off", () => {
   const lamp = (strength: number) => run("lantern", { add: [{ op: "glow", part: "Lamp", strength }] }).after.parts.find(p => p.name === "Lamp")!.look.emissive;
   assert.deepEqual([lamp(0), lamp(2).some(v => v > 0)], [[0, 0, 0], true]);
+});
+test("a finish and a glow change only what is given", () => {
+  const look = (part: string, ...add: { op: string }[]) => run("lantern", { add: add.map(step => ({ part, ...step })) }).after.parts.find(p => p.name === part)!.look, metal = { op: "finish", shine: 0.2, metal: 1 }, green = { op: "glow", color: "#00ff00" };
+  const { roughness, metalness } = look("Post"), of = ({ roughness, metalness }: Look) => [roughness, metalness];
+  assert.deepEqual([{ shine: 0.9 }, { metal: 1 }, {}].map(v => of(look("Post", { op: "finish", ...v }))), [[1 - 0.9, metalness], [roughness, 1], [roughness, metalness]]);
+  assert.deepEqual(of(look("Post", metal, { op: "finish", shine: 0.9 } as typeof metal)), [1 - 0.9, 1], "polished metal is metal");
+  const { emissive, glow } = look("Lamp", green, { op: "glow", strength: 5 } as { op: string });
+  assert.deepEqual([emissive, glow, look("Post", { op: "glow" }).emissive], [[0, 1, 0], 5, hexToLinear("#ffd890")], "a brighter lamp keeps its colour, and a new one has a warm one");
 });
 test("a scale takes each direction by its own amount, and the object keeps standing where it stands", () => {
   for (const name of NAMES) {
