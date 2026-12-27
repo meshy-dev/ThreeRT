@@ -25,7 +25,7 @@ test("the view gets the keyframes once, and hears of the end together with what 
   run("const a = $('a').animate({ opacity: [1, 0] }, { duration: 100, delay: 20, easing: 'EASE' }); a.onfinish = () => { say('over'); $('a').textContent = 'b'; }");
   assert.deepEqual(await plays(), { type: "overlay", patches: 0, plays: [{ key: 1, node: 1, at: 0, rate: 1, paused: true, composite: "replace",
     frames: [{ easing: "linear", composite: "auto", opacity: "1", offset: 0 }, { easing: "linear", composite: "auto", opacity: "0", offset: 1 }],
-    timing: { delay: 20, endDelay: 0, fill: "auto", iterationStart: 0, iterations: "1", duration: 100, direction: "normal", easing: "ease" } }] });
+    timing: { delay: 20, endDelay: 0, fill: "auto", iterationStart: 0, iterations: "1", duration: "100", direction: "normal", easing: "ease" } }] });
   await after(0);
   // It stood at its first frame, and now it has begun. The keyframes are there already.
   assert.deepEqual((await plays()).plays, [{ key: 1, node: 1, at: 0, rate: 1, paused: false }]);
@@ -49,9 +49,9 @@ test("an animation that is held, moved, turned or stopped is so in the view", as
   const told = async (script: string) => { run(script); await after(0); return (await plays()).plays.map(({ at, rate, paused, node, timing }: any) => timing ? [at, timing.duration] : node ? [at, rate, paused] : "over"); };
   assert.deepEqual(await told("a.pause(); a.currentTime = 300"), [[300, 1, true]]);
   assert.deepEqual(await told("a.playbackRate = -2; a.play()"), [[300, -2, false]]);
-  assert.deepEqual(await told("a.effect.updateTiming({ duration: 2000 })"), [[300, 2000]]);
+  assert.deepEqual(await told("a.effect.updateTiming({ duration: 2000 })"), [[300, "2000"]]);
   assert.deepEqual(await told("a.effect.target = null"), ["over"]);
-  assert.deepEqual(await told("a.effect.target = $('a')"), [[300, 2000]]);
+  assert.deepEqual(await told("a.effect.target = $('a')"), [[300, "2000"]]);
   assert.deepEqual(await told("a.cancel()"), ["over"]);
 });
 
@@ -122,10 +122,31 @@ test("one that fills is given up when another has ended over it", async () => {
   assert.equal(run("$('a').getAnimations().length"), 1);
 });
 
+test("one that plays another effect is nothing to the element it has left, and a time without an end arrives", async () => {
+  const { run, after, said, plays, sent } = timed("<p id=a>a</p><p id=b>b</p>");
+  await sent();
+  run("globalThis.to = (id, duration) => new KeyframeEffect($(id), { opacity: 0 }, { duration, fill: 'forwards' }); globalThis.a = new Animation(to('a', 50)); a.onremove = () => say('gone'); a.play()");
+  await after(0);
+  await after(60);
+  await after(0);
+  await plays();
+  run("a.effect = to('b', 10); $('a').animate({ opacity: 1 }, { duration: 50, fill: 'forwards' })");
+  assert.deepEqual((await plays()).plays.map(({ key, timing }: any) => [key, timing.duration]), [[1, "10"], [2, "50"]]);
+  await after(0);
+  await after(60);
+  await after(0);
+  await after(0);
+  assert.deepEqual([said(), run("[a.replaceState, a.playState].join()")], [[], "active,finished"]);
+  run("a.effect.updateTiming({ duration: Infinity })");
+  assert.deepEqual([(await plays()).plays[0].timing.duration, run("[a.playState, a.effect.getComputedTiming().progress].join()")], ["Infinity", "running,0"]);
+  // An effect is that of one animation.
+  assert.equal(run("{ const other = new Animation(a.effect); [a.effect, other.effect.target.id].join(); }"), ",b");
+});
+
 test("a phone plays them as well, and is not asked for events that it does not send", () => {
   const { run, flush } = phone(html("<p id=a>a</p>"));
   flush(100);
   run("document.getElementById('a').addEventListener('animationend', () => {}); document.getElementById('a').animate({ opacity: 0 }, 500)");
   const [message] = flush(1000) as any[];
-  assert.deepEqual([message.plays.length, message.plays[0].timing.duration, message.listen, message.heard], [1, 500, undefined, undefined]);
+  assert.deepEqual([message.plays.length, message.plays[0].timing.duration, message.listen, message.heard], [1, "500", undefined, undefined]);
 });

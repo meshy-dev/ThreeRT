@@ -1,5 +1,5 @@
 // The view's side of animations.ts: it draws what the page plays, and says what becomes of the animations of its styles.
-import { CSS_EVENTS, type Found, type Play, type Played } from "./animations.ts";
+import { CSS_EVENTS, written, type Found, type Play, type Played } from "./animations.ts";
 
 interface View {
   node(id: number): Element | undefined;
@@ -22,17 +22,19 @@ export function installPlays({ node, id, send, files }: View) {
     else if (/^(?:paused|idle)$/.test(play.playState)) play.play();
     play.currentTime = at;
   }
+  /** One that is there already gets other keyframes. (It keeps its place among those that say the same of an element.) */
   function make(said: Play) {
-    made.get(said.key)?.play.cancel();
+    const el = node(said.node!), { frames, timing, pseudo, composite } = said as any, before = made.get(said.key)?.play;
     made.delete(said.key);
-    const el = node(said.node!), { frames, timing, pseudo, composite } = said as any;
-    if (!el) return;
+    if (!el) return before?.cancel();
     try {
-      const play = el.animate(JSON.parse(files(JSON.stringify(frames))), { ...timing, iterations: Number(timing.iterations), fill: kept(said), pseudoElement: pseudo, composite });
+      const effect = new KeyframeEffect(el, JSON.parse(files(JSON.stringify(frames))), { ...timing, iterations: Number(timing.iterations), duration: timing.duration === "auto" ? "auto" : Number(timing.duration), fill: kept(said), pseudoElement: pseudo, composite });
+      const play = before ?? new Animation();
+      play.effect = effect;
       play.persist?.();
       stand(play, said);
       made.set(said.key, { el, play, said });
-    } catch { /* Keyframes that say nothing to this browser. */ }
+    } catch { before?.cancel(); /* Keyframes that say nothing to this browser. */ }
   }
 
   // --- those of the styles
@@ -122,7 +124,7 @@ export function installPlays({ node, id, send, files }: View) {
         const timing: any = effect.getTiming(), pseudo = effect.pseudoElement ?? undefined, own = css !== undefined && primed.get(effect.target)?.get(named(css, pseudo));
         return [{
           key, node: id(effect.target), pseudo, css, transition: play instanceof CSSTransition ? play.transitionProperty : undefined, frames: effect.getKeyframes() as any,
-          timing: { ...timing, iterations: String(timing.iterations), ...(own && own.effect === effect ? { fill: own.fill } : {}) },
+          timing: { ...written(timing), ...(own && own.effect === effect ? { fill: own.fill } : {}) },
           at: play.currentTime as number | null, rate: play.playbackRate, paused: play.playState === "paused",
         }];
       });

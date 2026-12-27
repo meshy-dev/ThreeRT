@@ -42,10 +42,14 @@ function timing(given: any, before: Timing = TIMING): Timing {
   for (const name of Object.keys(TIMING) as (keyof Timing)[]) if (given[name] !== undefined) (said as any)[name] = given[name];
   for (const name of ["delay", "endDelay"] as const) if (!Number.isFinite(said[name] = Number(said[name]))) wrong(`${name} must be a finite number.`);
   for (const name of ["iterationStart", "iterations"] as const) if (!((said[name] = Number(said[name])) >= 0)) wrong(`${name} must be non-negative.`);
+  if (said.iterationStart === Infinity) wrong("iterationStart must be a finite number.");
   if (said.duration !== "auto" && !((said.duration = Number(said.duration)) >= 0)) wrong("duration must be non-negative or auto.");
   said.easing = easing(said.easing).text;
   return said;
 }
+
+/** As it goes from one side to the other. (A message has no number without an end.) */
+export const written = (timing: any) => ({ ...timing, iterations: String(timing.iterations), duration: String(timing.duration) });
 
 /** Both ways to write keyframes, as a list in which each has its place. */
 function keyframes(given: any): Frame[] {
@@ -229,7 +233,7 @@ export function installAnimations(doc: Document, g: any, page: Page) {
     }
     get target() { return this.#target; }
     set target(el) {
-      if (this._of && this.#target) of.get(this.#target)?.delete(this._of);
+      leave(this._of, this.#target);
       this.#target = el;
       this._of?._retimed();
     }
@@ -253,7 +257,7 @@ export function installAnimations(doc: Document, g: any, page: Page) {
   }
   // (Those that play, or show where they have ended. One whose element is out of the page is only known by its element.)
   const alive = new Set<Animation>(), resting = new Set<WeakRef<Animation>>(), of = new WeakMap<Element, Set<Animation>>();
-  const news = new Set<Animation>();
+  const news = new Set<Animation>(), leave = (one: Animation | null, el: Element | null | undefined) => { if (one && el) of.get(el)?.delete(one); };
   let keys = 0, pending: { on: Animation; event: any; time: Time }[] = [];
 
   class Animation extends g.EventTarget {
@@ -278,18 +282,23 @@ export function installAnimations(doc: Document, g: any, page: Page) {
     constructor(effect: any = null, timeline: AnimationTimeline | null = main) {
       super();
       this.#ready.yes(this);
-      this.#effect = effect;
       this.#timeline = timeline;
-      if (effect) effect._of = this;
+      this.#take(effect);
     }
 
     get effect() { return this.#effect; }
     set effect(effect: any) {
+      if (effect === this.#effect) return;
+      leave(this, this.#effect?.target);
       if (this.#effect) this.#effect._of = null;
+      this.#take(effect);
+      this._retimed();
+    }
+    /** An effect is that of one animation. */
+    #take(effect: any) {
       if (effect?._of) effect._of.effect = null;
       this.#effect = effect;
       if (effect) effect._of = this;
-      this._retimed();
     }
     get timeline() { return this.#timeline; }
     set timeline(timeline) { this.#timeline = timeline; this._retimed(); }
@@ -622,7 +631,7 @@ export function installAnimations(doc: Document, g: any, page: Page) {
       const ending = one.playState === "finished" && !one._told && one.replaceState === "active";
       if (node && (one._relevant || ending && !asked && one._sent)) {
         const said = { frames: effect._frames.map(({ computedOffset, offset, ...frame }: Frame) => ({ ...frame, offset: computedOffset })), pseudo: effect.pseudoElement ?? undefined, composite: effect.composite,
-          timing: { ...effect._timing, iterations: String(effect._timing.iterations) } };
+          timing: written(effect._timing) };
         const text = JSON.stringify(said);
         if (one._sent?.effect !== text) plays.push({ key: one._key, node, ...said, ...one._state });
         else if (told) plays.push({ key: one._key, node, ...one._state });
@@ -636,7 +645,7 @@ export function installAnimations(doc: Document, g: any, page: Page) {
       if (one._relevant ? !there && !one.pending && one._left === Infinity : one._told || one.playState === "idle" || one.replaceState === "removed") {
         alive.delete(one);
         if (one._relevant) resting.add(new WeakRef(one));
-        else if (el) of.get(el)?.delete(one);
+        else leave(one, el);
       }
     }
     news.clear();
