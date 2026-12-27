@@ -170,6 +170,6 @@ export function measureChange(before: Model, after: Model) {
   const size = (m: Model) => { const { min, max } = new Body(m).bounds(); return max.map((v, i) => +(v - min[i]).toFixed(4)) as Vec3; };
   // The two were worked out one by one, so what is equal need not be the same object.
   const same = (a?: ArrayLike<number>, b?: ArrayLike<number>) => a === b || a?.length === b?.length && Array.prototype.every.call(a, (v, i) => v === b![i]);
-  const alike = (a: Part, b: Part) => a === b || isDeepStrictEqual([a.look, a.stretch], [b.look, b.stretch]) && (["position", "normal", "color", "paint"] as const).every(k => same(a[k], b[k]));
+  const alike = (a: Part, b: Part) => a === b || isDeepStrictEqual([a.look, a.stretch], [b.look, b.stretch]) && (["position", "color", "paint"] as const).every(k => same(a[k], b[k]));
   return { size: { before: size(before), after: size(after) }, partsChanged: [...new Set(after.parts.filter((p, i) => !alike(p, before.parts[i])).map(p => p.name))] };
 }

@@ -1,8 +1,9 @@
 # ThreeRT editor
 
-`threert edit` changes the 3D assets of a three.js game with a list of operations: flatten the top of a rock, cover it with
-moss, give the lid of a crate another colour. The asset files stay as they are. The list is a local draft that can be
-undone, redone and adjusted, and an export writes the result as a GLB that any program shows.
+`threert edit` changes the 3D assets of a three.js game with a list of operations: make a rock half as high, give the lid of
+a crate another colour, have a lamp glow. Each works on a whole object or on one of its named parts. A change of form beyond
+the size is work for a modelling program. The asset files stay as they are. The list is a local draft that can be undone,
+redone and adjusted, and an export writes the result as a GLB that any program shows.
 
 This is the first part of an editor that is to work inside the running game. [INTENTION.md](INTENTION.md) says what that is
 to be, and what every change has to keep. **A running game and a build don't show the edits yet**: export the GLB and have
@@ -13,8 +14,8 @@ cd my-game
 threert edit list                       # the project's GLB files and their edits
 threert edit show rock                  # parts, sizes, materials, edits
 threert edit ops                        # the operations, with their values and ranges
-threert edit apply rock --step '{"op":"flatten","where":"top","depth":0.4}'
-threert edit set rock flatten1.depth 0.2
+threert edit apply rock --step '{"op":"scale","height":0.5}'
+threert edit set rock scale1.height 0.7
 threert edit undo rock
 threert edit export rock --out edited   # the finished GLB: edited/assets-rock-v1.glb
 ```
@@ -24,18 +25,17 @@ GLB files are looked for in `assets`, or in the folder that `threert.json` names
 its path. To try it without a game of your own, use `--project editor/sample/rock-yard`.
 
 [asset/](asset/) has the GLB as parts, the operations and the drafts, [tool/](tool/) the command and the colours of an
-export, and [sample/](sample/) five small assets to try it on, made for this repository (CC0). The rest of ThreeRT uses
-this folder in one place: `cli/threert.ts` starts `threert edit`.
+export, and [sample/](sample/) five small assets to try it on, made for this repository (CC0).
 
 ## Operations and plans
 
-The operations are in one catalogue, [ops.ts](asset/ops.ts): flatten, scale, taper, roughen, smooth, round, push, lean,
-twist, recolor, shade, finish, cover and glow. The help and the check read it, so a new operation is one new entry there.
+The operations are in one catalogue, [ops.ts](asset/ops.ts): scale, recolor, shade, finish and glow. The help and the check
+read it, so a new operation is one new entry there.
 
 A plan is `{"add":[…],"change":[…],"remove":[…]}`, such as
-`{"change":[{"step":"flatten1","depth":0.2}],"remove":["scale1"]}`. It applies completely or not at all. `--dry-run`
-checks a change without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a version
-that you have not seen. A command refuses whatever it would have to ignore, such as an option that it does not take.
+`{"add":[{"op":"glow","part":"Lamp"}],"change":[{"step":"scale1","height":2}]}`. It applies completely or not at all.
+`--dry-run` checks a change without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a
+version that you have not seen. A command refuses whatever it would have to ignore, such as an option that it does not take.
 
 ## Drafts
 
@@ -56,12 +56,11 @@ An export is an ordinary GLB. What the edit does not mention comes out as it wen
 source, byte for byte. A file of that name with something else in it is not written over.
 
 New colours cover the hue of a picture and leave its light and dark, so the grain of the wood still shows. glTF can only
-multiply a colour with a picture. So the export paints the picture itself, once for all painted parts on it, or leaves it out
-and colours the corners where many places share one spot of a palette ([colours.ts](tool/colours.ts)). Where neither works,
-the colour stays a tint of the picture, and a warning names the part. That is so for paint on some of a wall whose bricks
-repeat, and for a picture that is compressed for graphics cards (KTX2). Painting a picture of 4096 x 4096 on a million
-triangles takes about 6 seconds and half a gigabyte of memory, one of 8192 x 8192 about 17 seconds. Without such a colour
-an export costs nothing extra.
+multiply a colour with a picture. So the export paints the picture itself ([colours.ts](tool/colours.ts)), once for each
+paint on it, or more where parts lie on lighter and darker places, and the file grows by that. A picture that can't be
+painted, such as one that is compressed for graphics cards (KTX2), is only tinted. A warning names the part then, and also
+one whose many vertex colours make the paint come out otherwise. A picture of 4096 x 4096 takes about 5 seconds and half a
+gigabyte of memory, one of 8192 x 8192 about 10 seconds and up to 2 gigabytes.
 
 ## Tests
 
@@ -73,9 +72,7 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 ## Limits
 
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
-- Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
-  answer warns of it.
+- Scaling a machine with moving parts leaves its hinges where they are, so moving parts can shift. The answer warns of it.
+- A part is scaled by itself. Where it shares an edge with another one, there can be a gap, or one can stick out.
 - Parts that are compressed with Draco or meshopt can't be edited. `list` and `show` name them.
-- Sizes are shares of the whole object. Where a whole landscape is one mesh, a thin layer of snow can come out metres deep.
-  The value `thickness` helps.
 - The surface and the picture that an edit replaced stay in the exported file, unused, so it is larger than it has to be.

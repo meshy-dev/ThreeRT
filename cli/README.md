@@ -20,9 +20,9 @@ For HTML controls on macOS and Windows, build [Knot studio](../webgpu/sample/dom
 
 ## Change 3D assets
 
-`node cli/threert.ts edit apply rock --project ../my-game --step '{"op":"flatten","where":"top"}'` changes an asset with a list
-of operations that can be undone and adjusted, and leaves its file as it is. `threert edit export rock` writes the result as
-a GLB. Builds don't take the edits along yet. See the [editor](../editor/README.md).
+`node cli/threert.ts edit apply rock --project ../my-game --step '{"op":"scale","height":0.5}'` changes an asset's size,
+colours or shine with a list of operations that can be undone and adjusted, and leaves its file as it is. `threert edit
+export rock` writes the result as a GLB. Builds don't take the edits along yet. See the [editor](../editor/README.md).
 
 ## Android and iOS
 

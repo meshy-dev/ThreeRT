@@ -73,9 +73,9 @@ Later it is the game itself, by **Save**. This is agreed and not built, so it ha
 The editor should be able to do more and more, and stay as simple to use. When something can't be done yet, ask in this
 order:
 
-1. Is an **operation** missing? Add it to [ops.ts](asset/ops.ts).
-2. Does the agent lack something that only the player can show? That will be a **kind of question**.
-3. Is it heavy modelling? **Another program** will do that. Its name stands in a local setting and nowhere here.
+1. Is it a change of form beyond the size? **Another program** will do that, named in a local setting and nowhere here.
+2. Is an **operation** missing? Add it to [ops.ts](asset/ops.ts).
+3. Does the agent lack something that only the player can show? That will be a **kind of question**.
 
 A change that breaks a contract is no detail of a feature. Stop, and ask the people who own the editor. If they want
 it, this page changes first.
