@@ -542,8 +542,9 @@ export const OPERATIONS: Record<string, Operation> = {
       strength: { kind: "number", unit: "0 off, 1 soft, 5 bright, 20 blinding", min: 0, max: 20, default: 2, doc: "how bright" },
     },
     run(job) {
-      const on = job.n("strength") > 0;
-      for (const { part } of lit(job)) part.look = { ...part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
+      const on = job.n("strength") > 0, limbs = lit(job), names = [...new Set(limbs.filter(l => l.part.look.glowTextured).map(l => l.part.name))];
+      if (on && names.length) job.warn(`${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"} a picture for the glow, and what is black in it stays dark`);
+      for (const { part } of limbs) part.look = { ...part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
     },
   },
 };

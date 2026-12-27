@@ -257,9 +257,11 @@ test("a floor is its own top, hills and all", () => {
 
 test("textures that hide a change are named", () => {
   const glb = readGLB(bytesOf("crate"));
-  for (const m of glb.json.materials!) Object.assign(m.pbrMetallicRoughness ??= {}, { baseColorTexture: { index: 0 }, metallicRoughnessTexture: { index: 0 } });
+  for (const m of glb.json.materials!) { Object.assign(m.pbrMetallicRoughness ??= {}, { baseColorTexture: { index: 0 }, metallicRoughnessTexture: { index: 0 } }); m.emissiveTexture = { index: 0 }; }
   const bytes = writeGLB(glb);
   assert.match(edit(bytes, { add: [{ op: "finish", shine: 0 }] }).warnings, /texture for shine/);
+  assert.match(edit(bytes, { add: [{ op: "glow", strength: 5 }] }).warnings, /have a picture for the glow, and what is black in it stays dark/);
+  assert.equal(edit(bytes, { add: [{ op: "glow", strength: 0 }] }).warnings, "");
   for (const more of [{ lightness: 0.5 }, { colorfulness: -1 }, { lightness: -0.2, colorfulness: -0.5 }]) assert.match(edit(bytes, { add: [{ op: "shade", ...more }] }).warnings, /can't get lighter, paler/);
   assert.equal(edit(bytes, { add: [{ op: "shade", lightness: -0.5 }] }).warnings, "");
 });
