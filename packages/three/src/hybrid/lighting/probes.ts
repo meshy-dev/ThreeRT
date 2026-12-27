@@ -728,6 +728,8 @@ fn probeLit(index: u32, probe: Probe) -> bool { return index < probeTable.views[
 
 @compute @workgroup_size(64)
 fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  // The last tile can be narrower than the others.
+  if (group.x >= rayTile.z) { return; }
   let index = rayTile.x + group.x;
   let probe = probeTable.slots[index].probes[probeNow()];
   let lit = probeLit(index, probe);
@@ -743,6 +745,7 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
 }
 @compute @workgroup_size(64)
 fn gatherProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if (group.x >= rayTile.z) { return; }
   let index = rayTile.x + group.x;
   let probe = probeTable.slots[index].probes[probeNow()];
   if (probeLit(index, probe)) {
