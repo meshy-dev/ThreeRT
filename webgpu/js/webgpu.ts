@@ -7,6 +7,7 @@
 //   (opcodes below mirror webgpu/src/cmd.rs); `finish()` is the only native call of an
 //   encoder. A finished render bundle owns native commands and replays by id.
 // * Creation dictionaries are passed as JSON with GPU objects replaced by their ids.
+import { looks } from "../../runtime/js/core/finalization.ts";
 import { RayUpdates } from "./ray-updates.ts";
 import { installThreeRTCapabilities } from "../../runtime/js/core/capabilities.ts";
 import { Event, EventTarget } from "../../runtime/js/core/events.ts";
@@ -367,7 +368,7 @@ function removeActiveStream(s: Stream) {
   if (idx >= 0) { activeStreams[idx] = activeStreams[last]; activeStreams.pop(); }
 }
 const deferTrack = typeof g.queueMicrotask === "function" && typeof FinalizationRegistry === "function"
-  && Function.prototype.toString.call(FinalizationRegistry).includes("[native code]");
+  && (looks || Function.prototype.toString.call(FinalizationRegistry).includes("[native code]"));
 const abandoned = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<Stream>((s) => {
   removeActiveStream(s);
   if (s.commandId) released.push(s.commandId);

@@ -3,6 +3,7 @@
 //
 // Dependencies point one way: runtime/js never imports webgpu/js or renderer/.
 // WebGPU builds boot through webgpu/js/index.ts, which calls installRuntime() then installWebGPU().
+import { finalize, looks } from "./core/finalization.ts"; // (first: the others make registries as they load)
 import * as events from "./core/events.ts";
 import * as timers from "./core/timers.ts";
 import { console } from "./core/console.ts";
@@ -178,6 +179,7 @@ export function installRuntime() {
     createElementNS(_namespace: string | null, tag: string) { return g.document.createElement(tag); },
   });
 
+  if (looks) timers.onFrameEnd(finalize);
   g.__rt = {
     boot() {},
     timers(now: number) { timers.runTimers(now); },
