@@ -1193,6 +1193,8 @@ if (!log.includes("hardware ray queries: true")) {
     equivalent(`sides-${name}-both`, `sides-${name}-shown`, probes ? 0.1 : 0.01, 2);
     compare(none, `sides-${name}-shown`);
   }
+  await runFixture("outlines", /outline checks passed/);
+  for (let i = 0; i < 2; i++) equivalent(`outlines-by-hand-${i}`, `outlines-found-${i}`, 0.01, 2);
   await runFixture("batched-mesh", /batched mesh checks passed/);
   // The pixels on an edge can go to the other side of it.
   for (let step = 0; step < 6; step++) equivalent(`batched-meshes-${step}`, `batched-batch-${step}`, 0.01, 255);

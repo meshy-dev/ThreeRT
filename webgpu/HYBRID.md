@@ -222,7 +222,7 @@ Three things meet both sides whatever the material says:
 - **Glass.** Light needs the way in and the way out.
 - **The radiance cache and the world probes.** The hidden side of a surface is black to them, as they can stand inside a wall.
 
-The visible side of an outline hull faces the figure, so rays that leave the figure still end there and bring it no light. Set `userData.threeRTTraced = false` on the hull to keep it out of all rays, reflections included.
+The visible side of the hull around a figure faces the figure, so rays that leave the figure would end there and bring it no light. Therefore only the camera sees an outline, and reflections are without it. The pass takes back faces for an outline if another mesh with as many triangles is in the same place and they lie around it, by a larger scale, by larger vertices or by a vertex program of their own. Copies are compared by their first one. `diagnostics` has the reason `outline`. With `castShadow` the hull still blocks the light of the lamps, as in Three.js. `userData.threeRTTraced` decides instead: `false` keeps any mesh out of all rays, for hulls that are not found, and `true` keeps an outline in them. The [check scene](sample/outlines-test.ts) has six kinds of outlines.
 
 ### Vertices from data on the GPU
 
