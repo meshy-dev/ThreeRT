@@ -280,7 +280,8 @@ function unstretched(part: Part, was: Part): Part {
     ...part, position: same ? was.position : out,
     normal: same && part.index === was.index ? was.normal : direct(part.normal, 3, true, normals),
     ...(part.tangent ? { tangent: same && part.index === was.index ? was.tangent : direct(part.tangent, 4) } : {}),
-    targets: part.targets.map((t, i) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, same ? was.targets[i][k] : direct(v, 3, false)]))),
+    // Of a morph target only the positions were scaled (Body.scaled).
+    targets: part.targets.map((t, i) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, k !== "POSITION" ? v : same ? was.targets[i][k] : direct(v, 3, false)]))),
   };
 }
 

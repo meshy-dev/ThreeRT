@@ -620,6 +620,11 @@ test("an animated object that was scaled has its new size in the file, and its s
   const shaded = ({ parts: [p] }: Model) => Array.from({ length: p.normal.length / 3 }, (_, v) => normalize(turn(p.toAsset, [p.normal[v * 3], p.normal[v * 3 + 1], p.normal[v * 3 + 2]]))).flat();
   const shown = shaded(loadModel(tall.saved));
   assert.ok(shaded(tall.after).every((v, i) => Math.abs(v - shown[i]) < 1e-5), "the shading after a twist");
+  // The normals of a morph target have no size, so they stay as they are.
+  const w = new GlbWriter(readGLB(bytes));
+  w.json.meshes![0].primitives[0].targets = [{ NORMAL: w.add(new Float32Array(was.parts[0].normal.length).fill(0.5), "VEC3", { target: 34962 }) }];
+  const face = w.finish(), big = edit(face, { add: [{ op: "scale", size: 2 }, { op: "twist" }] });
+  assert.ok(loadModel(saveModel(face, big.before, big.after)).parts[0].targets[0].NORMAL.every(v => v === 0.5), "the normals of a morph target");
 });
 
 test("a skeleton that stands askew gets taller without a sheared node, which no program shows", () => {
