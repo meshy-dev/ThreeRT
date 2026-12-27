@@ -49,7 +49,7 @@ function device(s:DevicePoint) {
   assert.ok(traces.length,"Missing ray passes at frame "+s.frame);
   assert.ok(s.ns!=null && s.ns>0,"Incomplete GPU interval at frame "+s.frame+" after "+s.batches+" batches");
   return {queue:s.ns/1e6,skin:sum("tslv_"),faces:sum("ThreeRT deformed faces"),blas:sum("blas"),
-    blasSamples:sum("blas-samples"),tlas:sum("tlas"),raster:sum("render"),trace:traces.reduce((t,p)=>t+p.ns,0)/1e6,
+    tlas:sum("tlas"),raster:sum("render"),trace:traces.reduce((t,p)=>t+p.ns,0)/1e6,
     resolve:sum("ThreeRT resolve"),temporal:sum("ThreeRT reproject")};
 }
 function summary(rows:Ms[]) {
@@ -113,7 +113,7 @@ for(const count of counts) {
           const sample=samples[i];
           assert.equal(sample.i,i);
           rows.push({i,ms:elapsed[start+i]/1000,...point,blasRebuilds:sample.full,blasRefits:sample.refits,
-            blasQualityRebuilds:sample.quality,blasSampled:sample.sampled});
+            blasQualityRebuilds:sample.quality});
         }
         const first=elapsed[start]/1000;
         const sizes=log.match(/\[rt-sizes\] (\{.*\})/);

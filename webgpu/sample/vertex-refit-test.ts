@@ -85,11 +85,10 @@ async function main() {
   phase.value = 2.5;
   await draw("partial", "update", true);
   // Leave topology unchanged but separate the middle copy from its
-  // neighbours. A delayed quality measurement may request one fresh tree.
+  // neighbours. A mesh alone gets a fresh tree in place of every 16th update.
   copies.count = 3;
   shape.setDrawRange(0, index.count);
   await draw("restored", "build");
-  let refreshes = 0, samples = 0;
   for (let k = 0; k < 96; k++) {
     if (k === 24) {
       copies.setMatrixAt(1, new T.Matrix4().makeTranslation(0, 24, 4));
@@ -101,14 +100,10 @@ async function main() {
     const s = pass.stats;
     if (!s.active || s.skippedMeshes || s.blasRefits + s.blasRebuilds !== 1)
       throw Error("missed pose " + k + " " + JSON.stringify(s));
-    samples += s.blasSampled;
-    refreshes += s.blasQualityRebuilds;
-    if (policy === "update" && s.blasRebuilds) {
-      if (k < 64 || s.blasQualityRebuilds !== 1) throw Error("unexpected full build at " + k);
-    }
+    const turn = policy === "update" && k % 16 === 15 ? 1 : 0;
+    if (s.blasQualityRebuilds !== turn || (policy === "update" && s.blasRebuilds !== turn))
+      throw Error("unexpected build at " + k + " " + JSON.stringify(s));
   }
-  if (policy === "update" ? !samples || refreshes !== 1 : samples || refreshes)
-    throw Error("unexpected quality counters " + JSON.stringify({ samples, refreshes }));
   __native.sys.shot(__THREERT_SHOT_DIR__ + "/vertex-" + policy + "-spread.png");
   // The denominator is nonzero here but arbitrary division is not bounded.
   material.positionNode = positionLocal.add(vec3(wave.sin().div(phase), 0, 0));

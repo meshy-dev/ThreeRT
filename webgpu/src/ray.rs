@@ -1,7 +1,6 @@
 //! Opt-in Vulkan ray queries for a WebGPU page. A scene owns the BLASes of its
 //! current geometries and one TLAS. Both are built on the same queue, from the
-//! same buffers, as the page's draws. Optional maintenance reads back only
-//! a bounded sample of positions from deforming meshes.
+//! same buffers, as the page's draws.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use threert_rt_scene::{BuildMode, Faces, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 
@@ -24,7 +23,7 @@ pub(crate) fn texture_tables(have: wgpu::Features, limits: &wgpu::Limits) -> boo
 
 pub(crate) mod chunks;
 pub(crate) mod pack;
-mod quality;
+mod refresh;
 pub(crate) mod vertex;
 
 // This text is linked only by the native ray-query feature. Its source is
@@ -70,13 +69,15 @@ struct GeometryEntry {
     blas: TriangleMesh,
     revisions: Option<[u32; 2]>,
     references: usize,
-    history: quality::History,
+    /// In place, since its last build.
+    updates: u32,
 }
 
 #[derive(Default)]
 pub struct Scene {
     policy: UpdatePolicy,
-    monitor: Option<quality::Monitor>,
+    /// Trees that are only updated are built again now and then.
+    refresh: bool,
     split_timings: bool,
     reported_sizes: bool,
     // The scene handle is the ownership boundary for both transforms and TLAS slots.
@@ -95,9 +96,7 @@ impl Scene {
         let policy = UpdatePolicy::from_env();
         Self {
             policy,
-            monitor: (policy != UpdatePolicy::Rebuild
-                && std::env::var("THREERT_RT_REFRESH").as_deref() != Ok("0"))
-                .then(quality::Monitor::default),
+            refresh: std::env::var("THREERT_RT_REFRESH").as_deref() != Ok("0"),
             split_timings: std::env::var("THREERT_RT_PROFILE_SPLIT").as_deref() == Ok("1")
                 && device.adapter_info().backend == wgpu::Backend::Vulkan,
             ..Self::default()
@@ -137,6 +136,12 @@ struct Mesh {
     parts: Vec<(u32, wgpu::BlasTriangleGeometrySizeDescriptor)>,
     positions: wgpu::Buffer,
     indices: Option<wgpu::Buffer>,
+}
+
+impl Mesh {
+    fn triangles(&self) -> u64 {
+        self.parts.iter().map(|(_, s)| u64::from(s.index_count.unwrap_or(s.vertex_count) / 3)).sum()
+    }
 }
 
 fn buffer(
@@ -427,7 +432,6 @@ pub(crate) struct BuildStats {
     pub commands: u32,
     pub refits: usize,
     pub quality_rebuilds: usize,
-    pub sampled: usize,
     pub live: usize,
     pub top_refit: bool,
 }
@@ -495,8 +499,7 @@ pub(crate) fn build(
         let added: u64 = inputs
             .iter()
             .filter(|(key, _)| !scene.geometries.contains_key(*key))
-            .flat_map(|(_, (m, _))| m.as_ref().into_iter().flat_map(|m| &m.parts))
-            .map(|(_, s)| u64::from(s.index_count.unwrap_or(s.vertex_count) / 3))
+            .filter_map(|(_, (m, _))| m.as_ref().map(Mesh::triangles))
             .sum();
         added > BATCH_TRIANGLES
     };
@@ -530,7 +533,7 @@ pub(crate) fn build(
                 blas: TriangleMesh::new(&g.device, input.parts.clone(), usage),
                 revisions: None,
                 references: 0,
-                history: quality::History::default(),
+                updates: 0,
             }
         });
         if let Some(mut mode) = entry.blas.plan(entry.revisions.replace(revisions), revisions) {
@@ -610,27 +613,26 @@ pub(crate) fn build(
             scene.geometries.remove(&key);
         }
     }
-    quality::collect(&mut scene.monitor, &mut scene.geometries);
     if scene.geometries.is_empty() {
         scene.tlas = None;
         scene.slots.clear();
         return Ok(BuildStats { commands: REBOUND, ..BuildStats::default() });
     }
-    let encoder = frame_encoder(&mut st.frame, g);
-    let (mut refreshed, mut sampled) = (false, 0);
-    if let Some(monitor) = &mut scene.monitor {
-        (refreshed, sampled) = monitor.plan(&mut scene.geometries, &mut pending);
-        if sampled != 0 {
-            let mut sample = |enc: &mut wgpu::CommandEncoder| {
-                monitor.encode(&g.device, enc, &mut scene.geometries, &pending);
-            };
-            if let Some(timer) = st.timer.as_mut() {
-                timer.encoder_interval(encoder, "blas-samples", sample);
-            } else {
-                sample(encoder);
-            }
-        }
+    let ages: Vec<_> = pending
+        .iter()
+        .map(|(key, m, mode)| {
+            let entry = scene.geometries.get_mut(key).unwrap();
+            entry.updates = if *mode == BuildMode::Update { entry.updates + 1 } else { 0 };
+            (entry.updates, m.triangles())
+        })
+        .collect();
+    let due = if scene.refresh { refresh::due(&ages) } else { Vec::new() };
+    for &i in &due {
+        let (key, _, mode) = &mut pending[i];
+        *mode = BuildMode::Build;
+        scene.geometries.get_mut(key).unwrap().updates = 0;
     }
+    let encoder = frame_encoder(&mut st.frame, g);
     let builds: Vec<_> = pending
         .iter()
         .map(|(key, m, mode)| {
@@ -691,8 +693,7 @@ pub(crate) fn build(
         retained_updates,
         commands: (prebuilt + builds.len()) as u32 | if rebound { REBOUND } else { 0 },
         refits,
-        quality_rebuilds: usize::from(refreshed),
-        sampled,
+        quality_rebuilds: due.len(),
         live: scene.geometries.len(),
         top_refit: top_mode == BuildMode::Update,
     })
@@ -712,7 +713,7 @@ type Build = (Geometry, Mesh, BuildMode);
 /// Build static meshes of `pending` in scratch-bounded batches, each in a submission of its own
 /// and waited for so its scratch is freed before the next is allocated. Those which allow it are then
 /// copied into structures of the size they turned out to need, about half of what a build must reserve.
-/// Deforming meshes (sampled by the quality monitor) and the TLAS stay in the frame's encoder. Returns
+/// Deforming meshes and the TLAS stay in the frame's encoder. Returns
 /// the number of BLASes built here and how many of them were refits.
 fn prebuild(g: &Gpu, geometries: &mut HashMap<Geometry, GeometryEntry>, pending: &mut Vec<Build>, budget: u64) -> (usize, usize) {
     let (mut built, mut refits, mut packed) = (0, 0, false);

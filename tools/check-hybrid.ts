@@ -950,7 +950,7 @@ if (!log.includes("hardware ray queries: true")) {
       format: "iife", target: "es2022", bundle: true, outfile: vertex,
     });
     for (const mode of ["build", "blas"]) {
-      const result = run(["--script", vertex], true, { THREERT_RT_UPDATE: mode, THREERT_RT_REFRESH: "1" });
+      const result = run(["--script", vertex], true, { THREERT_RT_UPDATE: mode });
       assert.ok(result.includes("vertex refit checks passed " + (mode === "blas" ? "update" : "build")));
     }
     for (const name of ["first", "moving", "short", "partial", "spread"])
