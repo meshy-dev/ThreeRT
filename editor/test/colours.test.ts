@@ -271,6 +271,9 @@ test("a file without paint on a picture comes out as it went in", async () => {
   const { tinted, bytes } = await painted(crate, [{ op: "recolor", color: "#d02020" }]);
   assert.equal(bytes, tinted);
   for (const file of [crate, dressed(crate, { Lid: GREEN })]) assert.equal((await painted(file, [])).bytes, file);
+  // Half black is no paint, only less light on the picture that is there.
+  const dim = await painted(pictured({ Lid: GREEN }), [{ op: "recolor", color: "#000000", amount: 0.5 }]);
+  assert.deepEqual([dim.bytes === dim.tinted, part(dim.bytes, "Lid").look.color], [true, [0.5, 0.5, 0.5]]);
 });
 
 test("a finished file has nothing of the editor in it, also where the paint could only be a tint", async () => {

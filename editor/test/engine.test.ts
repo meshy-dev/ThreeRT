@@ -196,6 +196,11 @@ test("textures that hide a change are named", () => {
   assert.equal(edit(bytes, { add: [{ op: "glow", strength: 0 }] }).warnings, "");
   for (const more of [{ lightness: 0.5 }, { colorfulness: -1 }, { lightness: -0.2, colorfulness: -0.5 }]) assert.match(edit(bytes, { add: [{ op: "shade", ...more }] }).warnings, /can't get lighter, paler/);
   assert.equal(edit(bytes, { add: [{ op: "shade", lightness: -0.5 }] }).warnings, "");
+  // Paint hides the picture's own colours only as far as it goes, also paint that was shaded or lies over colours of the corners.
+  const dyed = new GlbWriter(readGLB(bytes)), { attributes } = dyed.json.meshes![0].primitives[0];
+  attributes.COLOR_0 = dyed.add(Float32Array.from({ length: dyed.json.accessors![attributes.POSITION].count * 4 }, (_, i) => i % 4 === 3 ? 1 : 1 / (1 + (i >> 2) % 3)), "VEC4", { target: 34962 });
+  for (const source of [bytes, dyed.finish()]) for (const color of ["#808080", "#ff0000", "#010101", "#000000"]) for (const [amount, says] of [[1, /^$/], [0.5, /^Box, Lid have a picture texture/]] as const)
+    for (const more of [{ colorfulness: -1 }, { lightness: 0.5 }]) assert.match(edit(source, { add: [{ op: "recolor", color, amount }, { op: "shade", lightness: -0.2 }, { op: "shade", ...more }] }).warnings, says, `${color} ${amount}`);
 });
 
 test("a part with an unlit material is named and left alone where only light would show the change", () => {

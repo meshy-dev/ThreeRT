@@ -60,8 +60,8 @@ export const OPERATIONS: Record<string, Operation> = {
       const l = job.n("lightness"), s = 1 + job.n("colorfulness");
       if (!l && s === 1) return;
       // The colour is multiplied onto the picture, and it is at most 1. A grey one leaves the picture its hue.
-      const which = l > 0 || s !== 1 ? have(job.parts.filter(p => p.look.textured && !p.paint)) : "";
-      if (which) job.warn(`${which} a picture texture, which can't get lighter, paler or more colourful this way. recolor covers its colours: a grey with amount 0.5 makes them paler`);
+      const which = l > 0 || s !== 1 ? have(job.parts.filter(bare)) : "";
+      if (which) job.warn(`${which} a picture texture, which can't get lighter, paler or more colourful this way. recolor covers its colours: a grey makes them paler, and the more so the higher its amount`);
       for (const part of job.parts) repaint(part, now => {
         const grey = 0.2126 * now[0] + 0.7152 * now[1] + 0.0722 * now[2];
         return now.map(v => {
@@ -104,6 +104,9 @@ const namesOf = (parts: Part[]) => [...new Set(parts.map(p => p.name))];
 /** The first few names with their verb, or nothing at all. */
 const have = (parts: Part[]) => { const names = namesOf(parts); return names.length ? `${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"}` : ""; };
 
+/** Whether the own colours of a part's picture are still to be seen, beside the paint or without any. */
+const bare = ({ look, color, paint }: Part) => look.textured && (!paint || paint.some((v, i) => look.color[i % 3] * ((color ? color[(i / 3 | 0) * 4 + i % 3] : 1) - v) > 1e-3));
+
 /** Those of the target that can shine and glow. An unlit material shows its colour and nothing else. */
 function lit({ parts, warn }: Job) {
   const which = have(parts.filter(p => p.look.unlit));
@@ -140,7 +143,8 @@ function repaint(part: Part, colour: (now: Vec3) => Vec3, fresh = 0) {
   }
   const color = most.map(v => Math.round(v * 1e6) / 1e6) as Vec3;
   part.look = { ...look, color };
-  if (own) part.paint = Float32Array.from(own, (v, i) => color[i % 3] ? Math.min(1, v / color[i % 3]) : 0);
+  // Half black is no paint, only less light on the picture. All black is one.
+  part.paint = own && (own.some(v => v) || !color.some(v => v)) ? Float32Array.from(own, (v, i) => color[i % 3] ? Math.min(1, v / color[i % 3]) : 0) : undefined;
   if (c) part.color = c.map((alpha, i) => i % 4 === 3 ? alpha : color[i % 4] ? Math.min(1, want[(i >> 2) * 3 + i % 4] / color[i % 4]) : 1);
 }
 
