@@ -1,11 +1,12 @@
 // Drafts: several writers at one, the names of their files, what is broken, and git.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
-import { Drafts } from "../asset/draft.ts";
+import { Drafts, writeNew } from "../asset/draft.ts";
 import { loadModel, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
@@ -98,6 +99,26 @@ test("a write that fails leaves nothing behind", () => {
   during(s, "text", () => during(s, "text", () => mkdirSync(join(s.file(rock), "in the way"), { recursive: true })));
   assert.throws(() => s.apply(rock, WET));
   assert.deepEqual(readdirSync(s.folder), [".gitignore", "assets-rock.json"]);
+});
+
+test("of two exports to one new name at the same moment, one is refused", t => {
+  const path = join(folder(), "out/rock-v1.glb"), [ours, theirs] = [new Uint8Array([1, 2, 3]), Buffer.from("theirs")], { writeFileSync: write } = fs;
+  const refused = (code: string) => () => { throw Object.assign(new Error(code), { code }); };
+  // Somebody else is done just when our file has been written under the name that it has until it is complete.
+  const mock = t.mock.method(fs, "writeFileSync", (...a: Parameters<typeof write>) => { write(...a); write(path, theirs); });
+  syncBuiltinESMExports();
+  assert.throws(() => writeNew(path, ours), /rock-v1\.glb is there already, with something else in it\. Nothing was written/);
+  mock.mock.restore(); syncBuiltinESMExports();
+  assert.deepEqual([readFileSync(path), readdirSync(join(path, ".."))], [theirs, ["rock-v1.glb"]]);
+  // The same again is no harm, and a disk that knows no links takes a file as well.
+  writeNew(path, theirs);
+  const link = t.mock.method(fs, "linkSync", refused("ENOTSUP"));
+  syncBuiltinESMExports();
+  assert.throws(() => writeNew(path, ours), /is there already/);
+  rmSync(path);
+  writeNew(path, ours);
+  link.mock.restore(); syncBuiltinESMExports();
+  assert.deepEqual([new Uint8Array(readFileSync(path)), readdirSync(join(path, ".."))], [ours, ["rock-v1.glb"]]);
 });
 
 // ---------------------------------------------------------------------------------------------- names

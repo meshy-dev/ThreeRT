@@ -4,7 +4,7 @@
 //
 // The asset's own file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { whyNot } from "./describe.ts";
@@ -57,15 +57,15 @@ function expectVersion(draft: Draft, version?: number) {
 const beside = (path: string) => `${path}.${randomUUID().slice(0, 8)}.tmp`;
 
 /** Writes a file completely or not at all, so that nobody reads half of it. */
-function writeWhole(path: string, data: Uint8Array | string) {
+function writeWhole(path: string, data: Uint8Array | string, put = renameSync) {
   const part = beside(path);
   mkdirSync(dirname(path), { recursive: true });
-  try { writeFileSync(part, data); renameSync(part, path); } finally { rmSync(part, { force: true }); }
+  try { writeFileSync(part, data); put(part, path); } finally { rmSync(part, { force: true }); }
 }
 
-/** Writes a new file, and never over another one. */
+/** Writes a new file, and never over another one. A link is refused where a name was taken a moment ago. Some disks have none. */
 export function writeNew(path: string, bytes: Uint8Array) {
-  if (!existsSync(path)) return writeWhole(path, bytes);
+  try { return writeWhole(path, bytes, linkSync); } catch { if (!existsSync(path)) return writeWhole(path, bytes); }
   if (sha(new Uint8Array(readFileSync(path))) !== sha(bytes)) throw new Error(`${path} is there already, with something else in it. Nothing was written. Name another folder with --out, or move that file away.`);
 }
 
