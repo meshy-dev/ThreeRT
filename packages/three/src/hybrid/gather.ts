@@ -603,7 +603,7 @@ export class SceneDraws {
     if (diagnostic && program && (reason === "positionNode" || reason === "vertexNode")) {
       diagnostic.issues[0].slot = reason;
       diagnostic.issues[0].needs = program.result?.dropped.find(d => d.slot === reason)?.needs ?? [
-        program.failure ?? "unknown vertex input",
+        program.failure ?? (vertex ? "a mesh of its own (back faces are the outline of another one or a sky)" : "unknown vertex input"),
       ];
     }
     if (reason) return;

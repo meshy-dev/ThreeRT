@@ -234,12 +234,13 @@ A hit cannot read the buffers by the number of a vertex. Where the `normalNode` 
 
 ### Vertices from a vertexNode
 
-A `vertexNode` returns where a vertex is on the screen. The pass runs it once more in a compute shader and takes its result back through the projection of the camera, so rays meet the mesh where the camera shows it. The camera itself keeps drawing with the `vertexNode`. The program can read what a `positionNode` can. For both that includes the matrices, positions and normals of the view, such as `modelViewMatrix` and `positionView`. It runs after skinning, morphs, instance matrices, the displacement map and the `positionNode`. The distance comes from the fourth component of the result under a perspective, so a program may write the depth, as skies do.
+A `vertexNode` returns where a vertex is on the screen. The pass runs it once more in a compute shader and takes its result back through the projection of the camera, so rays meet the mesh where the camera shows it. The camera itself keeps drawing with the `vertexNode`. The program can read what a `positionNode` can. For both that includes the matrices, positions and normals of the view, such as `modelViewMatrix` and `positionView`. It runs after skinning, morphs, instance matrices, the displacement map and the `positionNode`. The distance comes from the fourth component of the result under a perspective, so a program may write the depth.
 
 - A program that does not use `cameraProjectionMatrix` or `modelViewProjection` draws straight to the screen, such as a triangle over the whole picture. It has no place in the world, and only the camera sees it. The reason in `diagnostics` is `vertexNode`.
 - A shape that depends on the camera, such as a quad that faces it or a line as wide as so many pixels, is the same one in reflections and shadows. The vertices are computed again when the camera or the object moves, and otherwise as for a `positionNode`.
 - `positionLocal`, `positionWorld` and the normals of the material are those from before the `vertexNode`, as in Three.js. With a skin, morph targets or instances, a hit has its own place for the two positions. A `varyingProperty` that the program writes is computed at the hit.
 - Shadows of rays have the shape that the camera shows. A `castShadowPositionNode` still gives them one of their own.
+- Back faces (`side: BackSide`) are taken for a sky or for the outline around another mesh, which would keep the light from it. Only the camera sees them.
 - Copies with blending are treated as particles. They need `userData.threeRTEffect` or `effects: "world"`.
 
 The [check scene](sample/vertex-node-test.ts) compares eight programs with the same vertices from the CPU.

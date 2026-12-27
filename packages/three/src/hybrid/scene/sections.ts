@@ -177,7 +177,8 @@ export function materialIssue(material: THREE.Material, bounce: boolean, decal?:
     layer?: BlendLayer) {
   const m = material as Surface;
   if (m.positionNode && !preparedPosition) return "positionNode";
-  if (m.vertexNode && !preparedPosition) return "vertexNode";
+  // Back faces that a vertexNode places are a sky or the outline around another mesh, whose rays would start inside it.
+  if (m.vertexNode && (!preparedPosition || m.side === THREE.BackSide)) return "vertexNode";
   if (m.geometryNode) return "geometryNode";
   if (m.depthNode) return "depthNode";
   if (m.displacementMap && !preparedPosition) return "displacementMap";

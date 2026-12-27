@@ -136,6 +136,14 @@ test("the camera draws with the program itself, in the prepass too", () => {
   normals.dispose();
 });
 
+test("back faces are the outline of another mesh or a sky, which only the camera sees", () => {
+  const m = material(projected(positionLocal));
+  assert.equal(materialIssue(m, true, undefined, true), undefined);
+  m.side = T.BackSide;
+  assert.equal(materialIssue(m, true, undefined, true), "vertexNode");
+  assert.equal(materialIssue(new SkyMesh().material as T.Material, true, undefined, true), "vertexNode");
+});
+
 test("blended copies are particles, which are in rays on request", () => {
   const m = material(projected(positionLocal), { transparent: true, depthWrite: false }), g = new T.PlaneGeometry();
   const cloud = new T.InstancedMesh(g, m, 1000);
@@ -144,6 +152,4 @@ test("blended copies are particles, which are in rays on request", () => {
   assert.equal(materialIssue(m, true, undefined, true, blendLayer(cloud, m)), "transparent");
   cloud.userData.threeRTEffect = true;
   assert.equal(blendLayer(cloud, m), "normal");
-  // A sky is behind everything and writes no depth.
-  assert.equal(materialIssue(new SkyMesh().material as T.Material, true, undefined, true), "depthWrite");
 });
