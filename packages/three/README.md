@@ -76,7 +76,7 @@ A unique current color `PassNode` presented by a `RenderPipeline` can be traced 
 
 Shadows, ambient occlusion and indirect light have shaders and passes of their own. They run on the same scene and sampling state. Only the shaders that light a hit contain the material graphs, and a change of one effect keeps the pipelines of the others.
 
-With hardware reflections and a diverse, texture-heavy mix of node programs, the indirect phase can batch secondary hits by material before shading. Compare `materialBinning: true` and `false` on the target GPU. The scratch budget `materialBinBudgetMiB` defaults to 64 per pass. The pass reuses one tile of storage and keeps sample counts unchanged. Check `hybrid.stats.materialBinning`, `materialBinningReason`, `materialBinBytes` and `materialBinTiles` for the selected path and its cost.
+With hardware reflections, the indirect phase traces its rays first and then shades only the hits that need it, sorted by material. Compare `materialBinning: true` and `false` on the target GPU. The scratch budget `materialBinBudgetMiB` defaults to 64 per pass. The pass reuses one tile of storage and keeps sample counts unchanged. Check `hybrid.stats.materialBinning`, `materialBinningReason`, `materialBinBytes` and `materialBinTiles` for the selected path and its cost.
 
 With traced shadow lights, the depth and color draws use the same effective shadow state. Changing `renderer.shadowMap.enabled` still controls raster shadows on receivers without traced ones, such as transparent surfaces. A lighting context that used this setting rebuilds on a change. The pass restores the application's settings even if a draw throws.
 

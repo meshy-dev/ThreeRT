@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { verifyRefit, type Frame } from "./refit-checks.ts";
+import { rayPasses } from "./ray-passes.ts";
 
 function option(name:string, fallback:string) {
   const i=process.argv.indexOf("--"+name);
@@ -44,8 +45,7 @@ function host(s:HostPoint) {
 }
 function device(s:DevicePoint) {
   const sum=(name:string)=>s.passes.reduce((t,p)=>t+(p.kind===name || p.labels.some(l=>l.startsWith(name))?p.ns:0),0)/1e6;
-  const rays=["ThreeRT shadows","ThreeRT occlusion","ThreeRT indirect light"];
-  const traces=s.passes.filter(p=>rays.some(l=>p.labels.includes(l)));
+  const traces=s.passes.filter(p=>rayPasses.some(l=>p.labels.includes("ThreeRT "+l)));
   assert.ok(traces.length,"Missing ray passes at frame "+s.frame);
   assert.ok(s.ns!=null && s.ns>0,"Incomplete GPU interval at frame "+s.frame+" after "+s.batches+" batches");
   return {queue:s.ns/1e6,skin:sum("tslv_"),faces:sum("ThreeRT deformed faces"),blas:sum("blas"),

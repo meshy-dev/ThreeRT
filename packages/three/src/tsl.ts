@@ -260,8 +260,6 @@ export function hasNodeSlots(material: THREE.Material): boolean {
 export interface TSLMaterial extends CompiledNodeMaterial {
   /** The emitted surface can be evaluated by the hybrid secondary pass. */
   readonly hybridSurface: boolean;
-  /** Static count of emitted 2D sample sites, independent of texture bindings. */
-  readonly textureSamples?: number;
   readonly inputs: {
     readonly uv: boolean;
     readonly tangentFrame: boolean;
@@ -796,7 +794,6 @@ function compileSurface(
   return {
     name,
     hybridSurface,
-    ...(on.hybrid && hit.samples && { textureSamples: hit.samples }),
     inputs: { uv, tangentFrame, normal, instanceIndex, time, particleDepth },
     ...(builder.bindingsUsed && { bindings: builder.bindingsUsed }),
     code,

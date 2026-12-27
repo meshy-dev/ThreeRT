@@ -116,7 +116,7 @@ async function main() {
 
   for (const [name, options] of Object.entries<HybridOptions>({
     sorted: { materialBinning: true },
-    half: { rayScale: 0.5, coverageRepair: true },
+    half: { rayScale: 0.5 },
     adaptive: { raySampling: "adaptive" },
   })) {
     const variant = setup(scene, options);

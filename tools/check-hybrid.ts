@@ -1370,6 +1370,8 @@ if (!log.includes("hardware ray queries: true")) {
       assert.ok(oneRay > 0.5 * single && oneRay < 1.5 * single,
         grid + " reflection energy " + oneRay + " vs " + single);
     }
+    const queued = reflectedEnergy("one-ray-queue") / reflectedEnergy("one-ray");
+    assert.ok(Math.abs(queued - 1) < 0.02, "a queue changes the light of the lamps by " + queued);
     for (const frame of [11, 25, 35]) {
       const merged = reflectedEnergy("merged-" + frame);
       const copies = reflectedEnergy("instanced-" + frame);
