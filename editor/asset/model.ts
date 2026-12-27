@@ -29,9 +29,9 @@ export interface Part {
   position: Float32Array; normal?: Float32Array; tangent?: Float32Array;
   /** RGBA for each vertex, linear. Absent: white. */
   color?: Float32Array;
-  /** Of a part with a picture, the share of its colour that is paint: RGB for each vertex, or once where `color` is absent,
-   *  from 0 to the colour itself. It covers the hue of the picture and leaves its light and dark, so that the grain of the
-   *  wood still shows. The rest of the colour tints the picture. Absent: all of it does. */
+  /** Of a part with a picture, the share of its colour that is paint, from 0 to 1 for each channel. It covers the hue of the
+   *  picture and leaves its light and dark, so that the grain of the wood still shows. The rest of the colour tints the
+   *  picture. Absent: all of it does. */
   paint?: Float32Array;
   /** How far each morph target moves the vertices, and how much of each the file shows where no animation says otherwise. */
   targets: { POSITION?: Float32Array }[]; weights?: number[];

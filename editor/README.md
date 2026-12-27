@@ -59,9 +59,9 @@ source, byte for byte. A file of that name with something else in it is not writ
 New colours cover the hue of a picture and leave its light and dark, so the grain of the wood still shows. glTF can only
 multiply a colour with a picture. So the export paints the picture itself ([colours.ts](tool/colours.ts)), once for each
 paint on it, or more where parts lie on lighter and darker places, and the file grows by that. A picture that can't be
-painted, such as one that is compressed for graphics cards (KTX2), is only tinted. A warning names the part then, and also
-one whose many vertex colours make the paint come out otherwise. Each painted picture of 4096 x 4096 takes about 5
-seconds and half a gigabyte of memory, one of 8192 x 8192 about 10 seconds and up to 2 gigabytes.
+painted, such as one that is compressed for graphics cards (KTX2), is only tinted. A warning names the part then. Each
+painted picture of 4096 x 4096 takes about 5 seconds and half a gigabyte of memory, one of 8192 x 8192 about 10 seconds
+and up to 2 gigabytes.
 
 ## Tests
 
@@ -77,6 +77,8 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 - Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and what
   hangs from it goes along. The boxes around the parts decide this. Where a part shares an edge with another one, there can
   be a gap, or one can stick out.
+- Where a part has a picture and also vertex colours that differ, a recolor with an amount below 1 leaves more of their
+  light, dark and hue than the amount says, most of all on a dark picture.
 - Parts that are compressed with Draco can't be edited, nor those with meshopt unless the file has a plain copy beside them.
   `list` and `show` name them.
 - The surface and the picture that an edit replaced stay in the exported file, unused, so it is larger than it has to be.

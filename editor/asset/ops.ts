@@ -106,7 +106,7 @@ const namesOf = (parts: Part[]) => [...new Set(parts.map(p => p.name))];
 const have = (parts: Part[]) => { const names = namesOf(parts); return names.length ? `${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"}` : ""; };
 
 /** Whether the own colours of a part's picture are still to be seen, beside the paint or without any. */
-const bare = ({ look, color, paint }: Part) => look.textured && (!paint || paint.some((v, i) => look.color[i % 3] * ((color ? color[(i / 3 | 0) * 4 + i % 3] : 1) - v) > 1e-3));
+const bare = ({ look, paint }: Part) => look.textured && (!paint || look.color.some((v, k) => v * (1 - paint[k]) > 1e-3));
 
 /** Those of the target that can shine and glow. An unlit material shows its colour and nothing else. */
 function lit({ parts, warn }: Job) {
@@ -130,25 +130,25 @@ function stiff({ body, target, parts, warn }: Job) {
  *  colours stay within 0..1 as glTF wants them. `fresh`: how much of the old colour the new one replaces, also where a
  *  picture has it. */
 function repaint(part: Part, colour: (now: Vec3) => Vec3, fresh = 0) {
-  const { color: c, paint: was, look } = part, base = look.color, count = c ? c.length / 4 : 1, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0];
-  // The paint's own share of what is wanted. The rest is the old colour, as far as it is still there.
-  const own = look.textured && (fresh || was) ? new Float64Array(count * 3) : undefined;
+  const { color: c, paint: was, look } = part, base = look.color, want = new Float64Array(c ? c.length / 4 * 3 : 3), old: Vec3 = [0, 0, 0], most: Vec3 = [0, 0, 0];
   // A list can have vertices of other parts as well.
   for (const v of c ? new Set(part.index) : [0]) {
-    const now = base.map((b, k) => c ? b * c[v * 4 + k] : b) as Vec3, share = now.map((n, k) => was && n ? base[k] * was[v * 3 + k] : 0), next = colour(now);
-    // Red paint has no green, and black nothing at all. What a lighter one gains there is paint as well.
-    const cover = !was ? 0 : now.some(n => n > 0) ? Math.min(1, Math.max(...share.map((s, k) => s && s / now[k]))) : 1;
-    for (let k = 0; k < 3; k++) {
-      const to = want[v * 3 + k] = clamp(next[k]), more = to - now[k];
-      most[k] = Math.max(most[k], to);
-      if (own) own[v * 3 + k] = fresh ? clamp(next[k] - (now[k] - share[k]) * (1 - fresh)) : share[k] + more * (more > 0 ? cover : share[k] && share[k] / now[k]);
-    }
+    const now = base.map((b, k) => c ? b * c[v * 4 + k] : b) as Vec3, next = colour(now);
+    for (let k = 0; k < 3; k++) { old[k] = Math.max(old[k], now[k]); most[k] = Math.max(most[k], want[v * 3 + k] = clamp(next[k])); }
   }
   const color = most.map(v => Math.round(v * 1e6) / 1e6) as Vec3;
   part.look = { ...look, color };
-  // Half black is no paint, only less light on the picture. All black is one.
-  part.paint = own && (own.some(v => v) || !color.some(v => v)) ? Float32Array.from(own, (v, i) => color[i % 3] ? Math.min(1, v / color[i % 3]) : 0) : undefined;
   if (c) part.color = c.map((alpha, i) => i % 4 === 3 ? alpha : color[i % 4] ? Math.min(1, want[(i >> 2) * 3 + i % 4] / color[i % 4]) : 1);
+  if (!look.textured || !fresh && !was) return;
+  // The paint is one share for the whole part, the one where its old colours are the lightest. Red paint has no green, and
+  // black nothing at all. What a lighter one gains there is paint as well.
+  const share = old.map((n, k) => was && n ? base[k] * was[k] : 0), cover = !was ? 0 : old.some(n => n > 0) ? Math.min(1, Math.max(...share.map((s, k) => s && s / old[k]))) : 1;
+  const paint = Float32Array.from(colour(old), (next, k) => {
+    const more = clamp(next) - old[k], own = fresh ? clamp(next - (old[k] - share[k]) * (1 - fresh)) : share[k] + more * (more > 0 ? cover : share[k] && share[k] / old[k]);
+    return color[k] ? Math.min(1, own / color[k]) : 0;
+  });
+  // Half black is no paint, only less light on the picture. All black is one.
+  part.paint = paint.some(v => v) || !color.some(v => v) ? paint : undefined;
 }
 
 /** What a scaled part takes along when its upper end goes up by `gain`, and how far. What stands on it goes as far as the

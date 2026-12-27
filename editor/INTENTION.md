@@ -55,7 +55,7 @@ What the editor hands out needs no editor. Today that is a file:
 
 | | What always holds | Held by |
 |---|---|---|
-| 8 | An exported file is an ordinary GLB with nothing of the editor in it. Other programs show it the same, and where a colour can't be, the export says so by name. | colours.test.ts “red paint on a green picture is red in every program, and the grain is still there”, “over colours of the corners the paint and the grain stay, and a part that comes out otherwise is named”, “a picture keeps its kind of file, and one that can't be read is named”, “a finished file has nothing of the editor in it, also where the paint could only be a tint”; cli.test.ts “an export shows its paint in every program, says what it could not do, and writes over nothing” |
+| 8 | An exported file is an ordinary GLB with nothing of the editor in it. Other programs show it the same, and where a colour can't be, the export says so by name. | colours.test.ts “red paint on a green picture is red in every program, and the grain is still there”, “over colours of the corners the paint and the grain stay”, “a picture keeps its kind of file, and one that can't be read is named”, “a finished file has nothing of the editor in it, also where the paint could only be a tint”; cli.test.ts “an export shows its paint in every program, says what it could not do, and writes over nothing” |
 
 Later it is the game itself, by **Save**. This is agreed and not built, so it has no contracts yet:
 

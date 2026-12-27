@@ -82,19 +82,16 @@ test("parts of one paint and one light share a new picture, and others get one e
   }
 });
 
-test("over colours of the corners the paint and the grain stay, and a part that comes out otherwise is named", async () => {
-  const coloured = (picture: Uint8Array) => { const w = new GlbWriter(readGLB(pictured({ Lid: picture }))); w.json.meshes![part(crate, "Lid").mesh].primitives[0].attributes.COLOR_0 = w.add(Float32Array.from({ length: 96 }, (_, i) => i % 4 === 3 ? 1 : 1 - (i >> 2) % 4 / 4), "VEC4", { target: 34962 }); return w.finish(); };
-  // All of the paint hides them. A part of it leaves as much of them as of the picture.
-  const full = await painted(coloured(GREEN), [{ op: "recolor", color: "#d02020", part: "Lid" }]), half = await painted(coloured(GREEN), [{ op: "recolor", color: "#d02020", amount: 0.5, part: "Lid" }, { op: "shade", lightness: 0.1, part: "Lid" }]);
-  assert.deepEqual([full.left, part(full.bytes, "Lid").color, share(await seen(full.bytes, "Lid"), isRed)], [[], undefined, 1]);
-  assert.deepEqual([half.left, part(half.bytes, "Lid").look.textured], [[], true]);
-  const mean = async (picture: Uint8Array) => { const data = await sharp(picture).removeAlpha().raw().toBuffer(); return [0, 1, 2].map(k => data.reduce((sum, v, i) => i % 3 === k ? sum + hexToLinear("#" + v.toString(16).padStart(2, "0").repeat(3))[0] : sum, 0) / 4096); };
-  const p = named(half.model, "Lid"), { look, color } = part(half.bytes, "Lid"), before = await mean(GREEN), now = await mean(pictureOf(half.bytes, "Lid").bytes);
-  for (const v of p.index) for (let k = 0; k < 3; k++) {
-    const all = p.look.color[k] * p.color![v * 4 + k], paint = p.look.color[k] * p.paint![v * 3 + k], want = (all - paint) * before[k] + paint, is = now[k] * look.color[k] * color![v * 4 + k];
-    assert.ok(Math.abs(want - is) < 0.02, `corner ${v}: ${want} and ${is}`);
-  }
-  assert.match((await painted(coloured(checks([255, 255, 255], [0, 0, 0])), [{ op: "recolor", color: "#ffffff", amount: 0.3, part: "Lid" }])).left.join(), /^Lid: its corners have many colours under the paint\. In other programs about \d+ % of it has another colour than here$/);
+test("over colours of the corners the paint and the grain stay", async () => {
+  // From white to a dark grey.
+  const coloured = (alpha: number) => { const w = new GlbWriter(readGLB(pictured({ Lid: GREEN }))); w.json.meshes![part(crate, "Lid").mesh].primitives[0].attributes.COLOR_0 = w.add(Float32Array.from({ length: 96 }, (_, i) => i % 4 === 3 ? alpha : 1 - (i >> 2) % 4 / 4), "VEC4", { target: 34962 }); return w.finish(); };
+  const red = { op: "recolor", color: "#d02020", part: "Lid" }, to = hexToLinear(red.color), corners = async (alpha: number, amount: number) => { const { bytes, left } = await painted(coloured(alpha), [{ ...red, amount }]); assert.deepEqual(left, []); return { bytes, color: part(bytes, "Lid").color }; };
+  // All of the paint hides them, but for what is clear.
+  const full = await corners(1, 1), clear = await corners(0.5, 1), half = await corners(1, 0.5), plain = await painted(pictured({ Lid: GREEN }), [{ ...red, amount: 0.5 }]);
+  assert.deepEqual([full.color, share(await seen(full.bytes, "Lid"), isRed), [...clear.color!].map(v => +v.toFixed(3))], [undefined, 1, Array.from({ length: 96 }, (_, i) => i % 4 === 3 ? 0.5 : 1)]);
+  // With half of it the white corner looks as on a part without such colours, and the others differ from it as on one without a picture.
+  assert.deepEqual(pictureOf(half.bytes, "Lid").bytes, pictureOf(plain.bytes, "Lid").bytes);
+  for (const [i, v] of half.color!.entries()) if (i % 4 < 3) assert.ok(Math.abs(v - (1 - (i >> 2) % 4 / 4 + to[i % 4]) / (1 + to[i % 4])) < 1e-5, `number ${i}: ${v}`);
 });
 
 test("objects of one form with one paint share a new picture", async () => {
