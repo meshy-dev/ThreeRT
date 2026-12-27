@@ -1,5 +1,6 @@
 //! `navigator.clipboard` text (main thread). `write` says whether the system has taken the text. `read` gives nothing where
-//! the clipboard could not be read; one that holds no text is an empty one, as in browsers.
+//! the clipboard could not be read; one that holds no text is an empty one, as in browsers. (Not on Linux: wl-paste and
+//! xclip end in the same way with no text and with no clipboard.)
 
 #[cfg(target_os = "macos")]
 pub fn write(text: &str) -> bool {
@@ -67,17 +68,14 @@ pub fn read() -> Option<String> {
     } else {
         &[("xclip", &["-o", "-selection", "clipboard"]), ("xsel", &["--clipboard", "--output"]), ("wl-paste", &["--no-newline"])]
     };
-    let mut found = None;
     for (bin, args) in candidates {
         if let Ok(out) = Command::new(bin).args(*args).output() {
             if out.status.success() {
                 return Some(String::from_utf8_lossy(&out.stdout).into_owned());
             }
-            // They fail where there is no text.
-            found = Some(String::new());
         }
     }
-    found
+    None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
