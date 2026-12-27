@@ -58,8 +58,9 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
     const uses = wear.map(p => useOf(json.materials![p.material!], picture, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
     keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
     if (!some.length) continue;
-    // Planks that differ only in their size are measured together, or each would get a picture of its own.
-    for (const u of some) if (!u.gain) lighten(some.filter(o => isDeepStrictEqual([o.uv, o.index], [u.uv, u.index])), picture, seen);
+    // Planks that differ only in their size are measured and painted together, or each would get a picture of its own.
+    const alike = (u: Use) => some.filter(o => isDeepStrictEqual([o.uv, o.index, o.coat], [u.uv, u.index, u.coat])), own: Dress[] = [];
+    for (const u of some) if (!u.gain) lighten(alike(u), picture, seen);
     const dressed = new Map<Use, Dress>(), near = inPicture(some, picture, seen), rest = bad(some, near);
     for (const u of some) if (!rest.includes(u)) dressed.set(u, near!);
     if (rest.length) {
@@ -68,8 +69,10 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
       for (const u of rest) {
         // Without the picture nothing would be clear that is clear in it.
         const solid = seen.opaque || (u.own.alphaMode ?? "OPAQUE") === "OPAQUE";
+        let mine = own.find(d => d.off.has(u));
+        if (!mine && some.length > 1 && (mine = inPicture(alike(u), picture, seen))) own.push(mine);
         // A picture of its own comes before the corners, which lose a fine grain.
-        const ways = [near, some.length > 1 ? inPicture([u], picture, seen) : undefined, solid ? flat : undefined].filter(d => d !== undefined);
+        const ways = [near, mine, solid ? flat : undefined].filter(d => d !== undefined);
         const best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
         if (way) dressed.set(u, way);
         // As a tint all of the paint can be lost, however little it is, such as the snow on a tall tower.

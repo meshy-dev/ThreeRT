@@ -79,6 +79,16 @@ test("parts that share a picture get one new picture together", async () => {
   for (let i = 0; i < 64 * 64; i++) assert.equal(data[i * 4] > 2 * data[i * 4 + 2], i % 64 < 32, `${i % 64}, ${i >> 6}`);
 });
 
+test("objects of one form with one paint share a new picture, and paint on another side of one of them changes no other", async () => {
+  // Two boxes and two lids. The boxes have a dark top, and the lids are all on a light place of the same picture.
+  const w = new GlbWriter(readGLB(placed(pictured({ Box: checks([200, 200, 200], [190, 190, 190], 64, ({ data }) => { for (let i = 0; i < 2048; i++) if (i % 64 > 42) data.set([40, 40, 40], i * 4); }) }), (v, i, name) => side(v, name === "Box" ? i : i % 8)))), { nodes, meshes, scenes } = w.json, [lid, box] = ["Lid", "Box"].map(n => part(crate, n)), red = { op: "recolor", color: "#d02020" };
+  meshes![lid.mesh].primitives[0].material = meshes![box.mesh].primitives[0].material;
+  for (const { node, mesh, name } of [lid, box]) scenes![0].nodes!.push(nodes!.push({ ...nodes![node], name: name + " 2", mesh }) - 1);
+  const source = w.finish(), { bytes, model } = await painted(source, [{ ...red, part: "Box", where: "top" }, { op: "recolor", color: "#2040d0", part: "Box 2", where: "sides" }]), p = named(model, "Box"), full = covering(p.paint!, p.color);
+  assert.equal((await seen(bytes, "Box")).filter((_, t) => [0, 1, 2].every(k => full[p.index[t * 3 + k]] > 0.99)).filter(({ hex }) => channels(hex)[0] < 200).length, 0);
+  assert.equal(pictures((await painted(source, [red])).bytes) - pictures(source), 2);
+});
+
 test("two paints on one place of a picture get a picture each, so that a fine grain stays", async () => {
   const fine = { bytes: checks([200, 196, 188], [194, 190, 182]) }, w = new GlbWriter(readGLB(pictured({ Lid: fine, Box: fine }))), [one, other] = w.json.materials!.slice(-2).map(m => m.pbrMetallicRoughness!.baseColorTexture!);
   other.index = one.index;
