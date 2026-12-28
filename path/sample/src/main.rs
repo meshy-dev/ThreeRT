@@ -718,6 +718,7 @@ impl ApplicationHandler for WindowApp {
 }
 
 fn main() {
+    jsc::limit_heap();
     let o = parse_opts();
     if !o.windowed {
         std::process::exit(run_headless(o));

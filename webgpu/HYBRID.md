@@ -24,6 +24,8 @@ The default window opens the circuit at 1280 × 800. To open the orrery, run `./
 
 To test a specific desktop device, set `WGPU_ADAPTER_NAME` to part of its name and optionally set `WGPU_BACKEND` to `vulkan` or `dx12` on Windows. On DirectX 12, rays also need `dxcompiler.dll` next to the executable. [The build of the Windows client](../windows/build.ts) names the release that it takes this file from. An explicit device stays selected even if it lacks ray queries. Check the startup line for the actual adapter and feature status. Clear both variables to restore automatic selection. The hybrid desktop application asks wgpu to use smaller memory blocks for its persistent HDR and history textures.
 
+On Windows the script heap may grow to about twice what the page keeps before JavaScriptCore collects all of it. The engine's own rule for computers with 16 GB of memory or more is close to four times. A value of `JSC_aggressiveHeapThresholdInMB` in the environment takes the place of ours.
+
 | Keys | Action |
 | --- | --- |
 | 1, 2, 3, 4, 5 | Neon circuit, porcelain gallery, Kaleido, original TSL studio, solar orrery |

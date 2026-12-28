@@ -314,6 +314,7 @@ fn write_shot(off: &webgpu::Offscreen, path: &str, opaque: bool, w: u32, h: u32)
 }
 
 fn main() {
+    jsc::limit_heap();
     let o = opts();
     let script = std::fs::read_to_string(&o.script).unwrap_or_else(|e| panic!("read {}: {e}", o.script));
     let gpu_options = webgpu::GpuOptions {
