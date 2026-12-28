@@ -23,18 +23,27 @@ const image = (texel: (x: number, y: number) => number[]) => {
 const normals = image((x, y) => new T.Vector3(0.5 * Math.cos(3 * wave * x), 0.35 * Math.cos(2 * wave * y), 1).normalize().toArray().map(v => v / 2 + 0.5));
 const heights = image((x, y) => Array(3).fill(0.5 + 0.25 * Math.sin(3 * wave * x) + 0.25 * Math.sin(2 * wave * y)));
 const second = normals.clone();
-second.channel = 1;
+const secondHeights = heights.clone();
+second.channel = secondHeights.channel = 1;
+secondHeights.repeat.set(1, 1.5);
 
 const plain = { color: 0xffffff, roughness: 0.9 };
 const reliefs: Record<string, (side: T.Side) => T.MeshStandardMaterial | T.MeshStandardNodeMaterial> = {
   normals: side => new T.MeshStandardMaterial({ ...plain, side, normalMap: normals, normalScale: new T.Vector2(1, -0.7) }),
   bumps: side => new T.MeshStandardMaterial({ ...plain, side, bumpMap: heights, bumpScale: 25 }),
+  "second normals": side => new T.MeshStandardMaterial({ ...plain, side, normalMap: second }),
+  "second bumps": side => new T.MeshStandardMaterial({ ...plain, side, bumpMap: secondHeights, bumpScale: 25 }),
   "flat normals": side => new T.MeshStandardMaterial({ ...plain, side, flatShading: true, normalMap: normals }),
   "flat bumps": side => new T.MeshStandardMaterial({ ...plain, side, flatShading: true, bumpMap: heights, bumpScale: 25 }),
   coat: side => new T.MeshPhysicalMaterial({ color: 0x101010, roughness: 1, side, clearcoat: 1, clearcoatRoughness: 0.6, clearcoatNormalMap: normals }),
   "node normals": side => {
     const m = new T.MeshStandardNodeMaterial({ ...plain, side });
     m.normalNode = normalMap(texture(normals, uv()));
+    return m;
+  },
+  "node second bumps": side => {
+    const m = new T.MeshStandardNodeMaterial({ ...plain, side });
+    m.normalNode = bumpMap(texture(secondHeights), float(25));
     return m;
   },
   "node bumps": side => {
@@ -56,6 +65,10 @@ const shapes: Record<string, () => T.Mesh> = {
   "stretched along v": () => new T.Mesh(plate(1.1, 0.25)),
   mirrored: () => new T.Mesh(plate(-1, 1)),
   "turned uv": () => new T.Mesh(map(plate(1, 1), "uv", (u, v) => [0.8 * u - 0.6 * v, 0.6 * u + 0.8 * v])),
+  "only uv1": () => {
+    const g = plate(1, 1);
+    return new T.Mesh(g.setAttribute("uv1", g.getAttribute("uv")).deleteAttribute("uv"));
+  },
   "scaled mesh": () => {
     const mesh = new T.Mesh(plate(1, 1));
     mesh.scale.set(1.1, 0.4, 1);
@@ -112,8 +125,8 @@ const test = async () => {
     const scene = new T.Scene(), sun = new T.DirectionalLight(0xffffff, 2), mesh = shapes[shape]!();
     sun.position.set(1, 0.8, -1.2);
     // (Two channels: only tangents of the mesh follow that of the map.)
-    if (relief === "second normals") map(mesh.geometry, "uv1", (u, v) => [0.5 * v, u]);
-    mesh.material = relief === "second normals" ? new T.MeshStandardMaterial({ ...plain, side: value, normalMap: second }) : reliefs[relief]!(value);
+    if (relief.includes("second") && !mesh.geometry.hasAttribute("uv1")) map(mesh.geometry, "uv1", (u, v) => [0.5 * v, u]);
+    mesh.material = reliefs[relief]!(value);
     // It faces the mirror, a little from the side.
     mesh.rotation.set(0.25, Math.PI + 0.3 + turn, 0);
     mesh.position.z = 6;
@@ -137,7 +150,7 @@ const test = async () => {
   // Every shape with both kinds of maps, every material on two of them, from every side.
   for (const shape of Object.keys(shapes)) for (const relief of ["normals", "bumps"]) for (const side of shape === "plate" || shape === "ball" ? sides : [sides[0]!, sides[2]!]) await compare(shape, relief, side);
   for (const relief of Object.keys(reliefs).slice(2)) for (const side of sides) await compare("stretched along v", relief, side);
-  await compare("plate", "second normals", sides[0]!);
+  for (const relief of ["second normals", "second bumps"]) for (const side of [sides[0]!, sides[2]!]) await compare("only uv1", relief, side);
   pass.dispose();
   if (failures.length) throw new Error(failures.length + " wrong: " + failures.join("; "));
   console.log("reflected relief checks passed");

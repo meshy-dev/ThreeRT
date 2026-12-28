@@ -145,7 +145,7 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
   }` : ""}
   var base = MatOut(row.albedo.xyz * color.rgb, rough, metal, m.detail.w, false,
     row.emission.xyz * select(emissive.rgb, color.rgb, row.geometry.w > 0.5), normal, color.a);
-  ${physicalSurface(physicalFlags, fades, channels)}
+  ${physicalSurface(physicalFlags, fades)}
   var coat = m.coat.xy;
   ${maps & coatMap ? "if (m.coat.z > 0.0) { coat.x *= mapAt(m.coat.z,coords,true).r; }" : ""}
   ${maps & coatRoughMap ? "if (m.coat.w > 0.0) { coat.y *= mapAt(m.coat.w,coords,true).g; }" : ""}
@@ -233,9 +233,9 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
     // The pixel lies on the surface where the ray takes it, longer at a flat angle. (An edge-on one has an end.)
     let slide = d / min(dot(d,ng),-0.02);
     uvPixel = mat2x2f((rayPixel[0] - slide*dot(ng,rayPixel[0]))*slopes, (rayPixel[1] - slide*dot(ng,rayPixel[1]))*slopes);
-    // The frame of Three.js: where a texture is stretched along one axis, its normals lean less that way. The tangents of a
-    // mesh have the same length.
-    let even = (attr.w >> 31u) != 0u || density.x + density.y == 0.0;
+    // The frame of Three.js: where a texture is stretched along one axis, its normals lean less that way. Without "uv" both
+    // are zero, and normal maps do nothing. The tangents of a mesh have the same length.
+    let even = (attr.w >> 31u) != 0u;
     let u = select(slopes[0], normalize(rayModel*vec4f(along,0)), even);
     let v = select(slopes[1], normalize(rayModel*vec4f(across,0)), even);
     let x = u*dot(n,ng) - ng*dot(n,u);

@@ -21,10 +21,11 @@ function octaves(q: number) {
   return (bits[0] >>> 23) - 63;
 }
 /** How much of the texture a unit of length has, from the squares of that along u and v. The larger one is in quarters of an
- * octave from 2^-16 on: 1..127, zero is unknown. Above it v for u is in twelfths of an octave, 64 where they are equal. */
+ * octave from 2^-16 on: 1..127, or zero if both are. Above it v for u is in twelfths of an octave, 64 where they are equal. */
 function densityCode(u: number, v: number) {
-  const k = octaves(Math.max(u, v) ** 2);
-  if (!(k > 0 && k < 128)) return 0;
+  const peak = Math.max(u, v);
+  if (!(peak > 0 && peak < Infinity)) return 0;
+  const k = Math.min(Math.max(octaves(peak * peak), 1), 127);
   const ratio = Math.min(Math.max(v / u, Math.SQRT1_2 / 1024), Math.SQRT2 * 1024), cube = ratio * ratio * ratio;
   return k | octaves(cube * cube) << 7;
 }
@@ -190,8 +191,8 @@ export class HitCorners extends TriangleTable<CornerSlot> {
     const p = g.getAttribute("position"), index = g.index;
     const st = texture ? g.getAttribute("uv") : undefined;
     const rgb = tint && !morphed ? g.getAttribute("color") : undefined;
-    // Three.js derives tangents from UV0, whatever channel the map reads. Those of the mesh fit the normal map. UV0 can
-    // also be missing, with UV1..3 as the only source.
+    // Three.js derives tangents from UV0, whatever channel the map reads. Those of the mesh fit the normal map. A
+    // record without UV0 has no density, so nothing leans there.
     const base = st && st.itemSize >= 2 && st.count >= p.count ? st : undefined;
     const map = texture && tangentChannel >= 1 && tangentChannel <= 3 ? g.getAttribute("uv"+tangentChannel) : undefined;
     const uv = map && map.itemSize === 2 && map.count >= p.count && (!base || g.hasAttribute("tangent")) ? map : base;

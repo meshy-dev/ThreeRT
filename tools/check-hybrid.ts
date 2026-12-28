@@ -1154,7 +1154,7 @@ if (!log.includes("hardware ray queries: true")) {
   equivalent("physical-constant","physical-mapped",0.01,2,edges);
   equivalent("physical-detail","physical-detail-node",0.01,2,edges);
   // What a pixel covers of the second coordinates comes from the corners of the triangle, and is rounded in another way.
-  equivalent("physical-relief","physical-relief-uv1",0.01,2,edges);
+  equivalent("physical-relief-flat","physical-relief-uv1",0.01,2,edges);
   equivalent("physical-relief","physical-relief-both",0.01,2,edges);
   equivalent("physical-baked-tint","physical-instance-tint",0.01,2,edges);
   const plainFinish = PNG.sync.read(readFileSync(file("physical-flat")));

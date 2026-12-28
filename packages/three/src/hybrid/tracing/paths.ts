@@ -39,6 +39,7 @@ function mapsWGSL(count: number | "table", packed: boolean, channels: boolean, b
   if (!count && !packed) return `
 fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f { return vec4f(1.0); }
 fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f) -> vec4f { return vec4f(1.0); }
+fn mapRise(slot: f32, uv: vec2f) -> vec2f { return vec2f(0); }
 fn mapSize(slot: f32, level: u32) -> vec2u { return ${size}; }
 fn modelTexture(model: vec4f, uv: vec2f, meshUV: bool) -> vec4f { return vec4f(1); }
 fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f { return ${texel}; }
@@ -133,7 +134,14 @@ fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f)
   axes = axes * exp2(params.textureBias);
   ${read((image, filter) => `textureSampleGrad(${image}, ${filter}, xy, axes[0], axes[1])`, packed ? "packedMap(slot, xy)" : "vec4f(1)")}
 }
-${channels ? `fn mapPixel(slot: f32) -> mat2x2f { return channelPixel((u32(transforms[u32(slot)-1u].x.w) >> 4u)&3u, uvPixel); }` : ""}
+// How much higher a bump map is at the next two pixels. Three.js reads it at "uv", whatever channel the texture names.
+fn mapRise(slot: f32, uv: vec2f) -> vec2f {
+  let t = transforms[u32(slot)-1u];
+  let m = mat2x2f(t.x.x, t.y.x, t.x.y, t.y.y);
+  let xy = m * uv + vec2f(t.x.z, t.y.z);
+  let next = m * uvPixel;
+  return vec2f(mapGrad(slot,xy,false,next,next[0]).r, mapGrad(slot,xy,false,next,next[1]).r) - mapGrad(slot,xy,false,next,vec2f(0)).r;
+}
 `;
 }
 

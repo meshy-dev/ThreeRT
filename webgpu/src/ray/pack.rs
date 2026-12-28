@@ -234,16 +234,16 @@ fn octaves(q: f64) -> i32 {
     (f32_bits(q * SQRT_2) >> 23) as i32 - 63
 }
 
-/// surface.ts `densityCode`: the root of the larger one in quarters of an octave from 2^-16 on (1..127), or zero, and
-/// above it the root of `v / u` in twelfths of an octave, 64 for one.
+/// surface.ts `densityCode`: the root of the larger one in quarters of an octave from 2^-16 on (1..127), or zero for none,
+/// and above it the root of `v / u` in twelfths of an octave, 64 for one.
 #[inline]
 fn density(u: f64, v: f64) -> i32 {
     // (Math.max keeps a NaN, which has no code.)
     let peak = if u.is_nan() || v.is_nan() { f64::NAN } else { u.max(v) };
-    let k = octaves(peak * peak);
-    if k <= 0 || k > 127 {
+    if !(peak > 0. && peak < f64::INFINITY) {
         return 0;
     }
+    let k = octaves(peak * peak).clamp(1, 127);
     let ratio = (v / u).clamp(FRAC_1_SQRT_2 / 1024., SQRT_2 * 1024.);
     let cube = ratio * ratio * ratio;
     k | octaves(cube * cube) << 7
@@ -366,6 +366,12 @@ mod tests {
             0x38003400, 0x30004000, 0x3b003a00, 0x1444ef29, 0x38003800, 0x38003800, 0x38003800, 0x00007f7f,
             0x00000000, 0x00003c00, 0x3c000000, 0x00007ffe,
         ]);
+        // The largest and the smallest density stand for those beyond them.
+        for (scale, code) in [(1e-9, 127), (1e-5, 127), (1., 64), (1e5, 1), (1e9, 1)] {
+            let p = [0., 0., 0., scale, 0., 0., 0., scale, 0.];
+            assert!(uv(Floats { data: &p, stride: 3, offset: 0 }, st, Some(st), Index::None, 3, &mut out, 0, 4).is_some());
+            assert_eq!(out[3], 0x20007ffe | code << 16, "{scale}");
+        }
         // Without uv0 there is only the tangent.
         assert!(uv(p, st, None, Index::None, 15, &mut out, 0, 4).is_some());
         assert_eq!(out[..8], [0, 0, 0, 0x00007ffe, 0, 0, 0, 0x4000fe7f]);

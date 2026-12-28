@@ -89,7 +89,8 @@ const surfaceMaps = [
 function mapChannels(m: Surface) {
   let mask = 0;
   for (const slot of surfaceMaps) {
-    const channel = m[slot]?.channel;
+    // (A bump map reads the first one, whatever it says.)
+    const channel = slot === "bumpMap" ? 0 : m[slot]?.channel;
     if (channel && channel < 4) mask |= 1 << channel;
   }
   const specular = (m as unknown as THREE.MeshPhongMaterial).specularMap;
@@ -771,7 +772,7 @@ export class BounceMaterials {
     const mat = material as Surface;
     const decal = section?.decal, layer = section?.layer;
     const info = this.material(mat, geometry, object, particles, section?.program);
-    const tangentChannel = (mat.normalMap ?? mat.bumpMap ?? mat.clearcoatNormalMap ?? mat.anisotropyMap)?.channel;
+    const tangentChannel = (mat.normalMap ?? mat.clearcoatNormalMap ?? mat.anisotropyMap)?.channel;
     const { values, uv, uvMask, fn } = info, record = this.allocRecord(info);
     record.shadowReceiver = object.receiveShadow;
     if (particles) {

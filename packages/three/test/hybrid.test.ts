@@ -462,6 +462,19 @@ test("a triangle's record has its corners' uv, the tangent, how dense the uv is,
   table.layout(4096);
   table.upload(device);
   assert.deepEqual([...data], [...words].map((w, i) => i % 4 === 3 ? (w | 1 << 31) >>> 0 : w));
+  // The largest and the smallest density stand for those beyond them. Without uv there is none, and so no tangent.
+  const place = geometry.getAttribute("position"), code = (scale: number) => {
+    for (const [i, v] of [0,0,0, scale,0,0, 0,scale,0].entries()) place.array[i] = v;
+    place.needsUpdate = true;
+    table.begin();
+    table.add(geometry, true, false, 1);
+    table.layout(4096);
+    table.upload(device);
+    return data[3] >>> 16 & 0x3fff;
+  };
+  assert.deepEqual([1e-9, 1e-5, 1, 1e5, 1e9].map(code), [127, 127, 64, 1, 1].map(k => 64 << 7 | k));
+  geometry.setAttribute("uv1", geometry.getAttribute("uv")).deleteAttribute("uv");
+  assert.equal(code(1), 0);
   table.dispose();
 });
 

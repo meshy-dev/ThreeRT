@@ -372,9 +372,9 @@ These read level 0: maps on `uv1` to `uv3` of a mesh whose positions are only on
 
 A mirror shows the relief of a surface as the camera sees it, by the rules of three.js:
 
-- **Tangents** follow `uv`, also for a map that reads another channel. Where a texture is stretched along one axis, its normals lean less that way. A mesh with a `tangent` attribute has tangents of equal length, along the channel of its normal map. A mesh with neither `uv` nor tangents takes the channel of the map.
+- **Tangents** follow `uv`, also for a map that reads another channel. Where a texture is stretched along one axis, its normals lean less that way. A mesh with a `tangent` attribute has tangents of equal length, along the channel of its normal map. A mesh with neither `uv` nor tangents shows no normal map, whatever channel the map reads.
 - **From behind** a smooth surface turns the whole frame, a flat-shaded one turns the scale of the map, and a normal map in object space turns its result.
-- **Bump maps** take how much higher the next pixel is. So they are stronger from afar and weaker in a picture with more pixels, as in the camera's view.
+- **Bump maps** read `uv`, whatever the `channel` of the texture says. They take how much higher the next pixel is. So they are stronger from afar and weaker in a picture with more pixels, as in the camera's view.
 
 The word next to the tangent keeps how fast `u` changes against `v` in steps of 6%, and how much a unit of length has in steps of 19%. A normal map only needs the first number. The strength of a bump map can be off by up to 9%. The frame takes the two axes as perpendicular, so a sheared texture leans its normals slightly differently.
 

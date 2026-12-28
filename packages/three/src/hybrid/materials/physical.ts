@@ -116,7 +116,7 @@ fn unitOr(v: vec3f, fallback: vec3f) -> vec3f {
 }
 `;
 
-export const physicalSurface = (flags: number, fades = false, channels = false) => /* wgsl */ `
+export const physicalSurface = (flags: number, fades = false) => /* wgsl */ `
   var fx = PhysicalHit(m.model, vec4f(0,0,0,0.1), vec4f(0,0.1,2,10),
     m.spec.rgb, m.spec.w, m.specMaps.w,
     m.sheen.rgb, m.sheen.a, m.grain.xy, m.film.xyw, i.n, 1.0, vec3f(0), vec4f(0), true, m.coverage.y, false, true, false, vec4f(0),
@@ -143,9 +143,7 @@ export const physicalSurface = (flags: number, fades = false, channels = false) 
   }
   if (m.relief.w > 0.0) {
     // Three.js takes how much higher the next pixel is, not the slope of the map.
-    let side = ${channels ? "mapPixel(m.relief.w)" : "uvPixel"};
-    let h = mapAt(m.relief.w,coords,true).r;
-    let rise = (vec2f(mapGrad(m.relief.w,coords,true,uvPixel,side[0]).r, mapGrad(m.relief.w,coords,true,uvPixel,side[1]).r) - h) * m.bump.z;
+    let rise = mapRise(m.relief.w,coords) * m.bump.z;
     let x = unitOr(rtPixelDelta(i,0u),vec3f(0));
     let y = unitOr(rtPixelDelta(i,1u),vec3f(0));
     let area = dot(x,cross(y,i.n));

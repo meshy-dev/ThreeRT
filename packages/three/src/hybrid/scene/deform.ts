@@ -272,8 +272,8 @@ ${uv ? `
 fn octaves(q: f32) -> i32 { return i32(bitcast<u32>(q * 1.41421356) >> 23u) - 63; }
 fn densityCode(q: vec2f) -> u32 {
   let peak = max(q.x,q.y);
-  let k = octaves(peak*peak);
-  if (k <= 0 || k > 127) { return 0u; }
+  if (!(peak > 0.0 && peak < 3e38)) { return 0u; }
+  let k = clamp(octaves(min(peak,1e19)*min(peak,1e19)),1,127);
   // (Along u it can be zero.)
   let ratio = clamp(q.y / max(q.x,1e-4*q.y), 0.000690533966, 1448.15469);
   let cube = ratio*ratio*ratio;
