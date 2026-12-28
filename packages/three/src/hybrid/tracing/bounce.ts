@@ -1107,7 +1107,7 @@ export class BounceMaterials {
       surfaces: functions.cases(false), decalSurfaces: functions.cases(true), volumes: functions.cases(false,this.volumeSlots),
       lights: functions.cases(false,this.lightSlots), directs: physicalFlags & directLighting ? functions.directCases() : "", outputs: functions.outputCases(),
       reflection: this.reflection, candidates: this.candidates, solidCandidates: this.solidCandidates,
-      decals: this.decals, layers: this.layers, soft: this.soft, fades: this.fades, physicalFlags, sceneFog: this.media.fog, localMedia: mediumLayout,
+      decals: this.decals, layers: this.layers, particles: this.particles, soft: this.soft, fades: this.fades, physicalFlags, sceneFog: this.media.fog, localMedia: mediumLayout,
       finiteLightSpecular: this.lightWriter.finiteLightSpecular, sharesRadiance: this.sharesRadiance, bounces: diffuseBounces, reflected,
     };
     const surfaces = tables + inputs(Array.from(functions.programs)) + test;

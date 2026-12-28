@@ -353,7 +353,7 @@ export class SceneDraws {
     const clock = rendererTime(renderer);
     const size = target ?? renderer.getDrawingBufferSize(this.size);
     effects.begin(camera, size.height);
-    particles.begin(scene, camera, clock, size.width, size.height);
+    particles.begin(scene, camera, clock, size.width, size.height, params.normalBias);
     if (!preview) this.input.deformations.begin(scene, camera, clock);
     hits.begin(scene, camera, params, clock);
     if (view.projection?.canSimplify) view.origins = !this.input.reflections?.reuse || hits.textures.reserveOrigin();

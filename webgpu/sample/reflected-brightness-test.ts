@@ -9,7 +9,6 @@ type Options = NonNullable<Parameters<typeof createHybridPass>[1]>;
 const next = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
 const failures: string[] = [];
 
-const roughness = [0.25, 0.4, 0.55, 0.7, 0.85, 1];
 const white = { color: 0xffffff, metalness: 1 };
 const materials: Record<string, T.MeshPhysicalMaterialParameters> = {
   "white metal": white,
@@ -24,6 +23,17 @@ const materials: Record<string, T.MeshPhysicalMaterialParameters> = {
   coated: { ...white, clearcoat: 1, clearcoatRoughness: 0.4 },
   "sent back": { ...white, retroreflectivity: 1 },
 };
+interface Sheets {
+  names: string[];
+  /** Of the columns. */
+  roughness: number[];
+  /** Of the lower rows down and of the upper ones up, so that a ray goes on past the others and the mirror. */
+  tilt: number;
+}
+const rough: Sheets = { names: Object.keys(materials), roughness: [0.25, 0.4, 0.55, 0.7, 0.85, 1], tilt: 0 };
+// Rays go on from these as from a mirror.
+materials.lacquer = { color: 0x000000, clearcoat: 1 };
+const polished: Sheets = { names: ["white metal", "lacquer"], roughness: [0.02, 0.05, 0.1, 0.15, 0.2, 0.22], tilt: 0.7 };
 
 const test = async () => {
   const renderer = new T.WebGPURenderer({ canvas: __threertGpuCanvas, antialias: false });
@@ -38,13 +48,13 @@ const test = async () => {
   sky.colorSpace = T.SRGBColorSpace;
   sky.needsUpdate = true;
 
-  const names = Object.keys(materials), sheet = new T.PlaneGeometry(0.8, 0.4);
-  const place = (column: number, row: number) => [(column - 2.5) * 0.95, (row - (names.length - 1) / 2) * 0.52] as const;
+  const sheet = new T.PlaneGeometry(0.8, 0.4);
+  const place = ({ names }: Sheets, column: number, row: number) => [(column - 2.5) * 0.95, (row - (names.length - 1) / 2) * 0.52] as const;
   /** The brightness of each sheet: the median over its middle, for each color channel. */
-  const read = async () => {
+  const read = async (sheets: Sheets) => {
     const pixels = await renderer.readRenderTargetPixelsAsync(target, 0, 0, n, n) as Uint16Array, stride = pixels.length / n / 4;
-    return names.map((_, row) => roughness.map((_, column) => {
-      const [x, y] = place(column, row).map(v => Math.round((v / size + 0.5) * n));
+    return sheets.names.map((_, row) => sheets.roughness.map((_, column) => {
+      const [x, y] = place(sheets, column, row).map(v => Math.round((v / size + 0.5) * n));
       return [0, 1, 2].map(c => {
         const values: number[] = [];
         // (The rows of the picture start at the top.)
@@ -54,13 +64,15 @@ const test = async () => {
       });
     }));
   };
-  const show = async (light: (mirrored: boolean) => T.Object3D | T.Texture, options?: Options, frames = 3) => {
+  const show = async (light: (mirrored: boolean) => T.Object3D | T.Texture, options?: Options, frames = 3, sheets = rough) => {
     const scene = new T.Scene(), group = new T.Group(), mirrored = !!options, source = light(mirrored);
-    names.forEach((name, row) => roughness.forEach((value, column) => {
-      const mesh = new T.Mesh(sheet, new T.MeshPhysicalMaterial({ ...materials[name], roughness: value }));
-      mesh.position.set(...place(column, row), 0);
+    sheets.names.forEach((name, row) => sheets.roughness.forEach((value, column) => {
+      const material = new T.MeshPhysicalMaterial({ ...materials[name], roughness: value }), mesh = new T.Mesh(sheet, material);
+      if (sheets === polished) material.clearcoatRoughness = value;
+      mesh.position.set(...place(sheets, column, row), 0);
       // In front of the mirror they turn to it, behind the camera.
       if (mirrored) mesh.rotation.y = Math.PI;
+      mesh.rotation.x = row < sheets.names.length / 2 === mirrored ? -sheets.tilt : sheets.tilt;
       group.add(mesh);
     }));
     if (source instanceof T.Texture) scene.environment = source;
@@ -77,13 +89,13 @@ const test = async () => {
       if (pass) pass.render(scene, camera);
       else renderer.render(scene, camera);
     }
-    const values = await read();
+    const values = await read(sheets);
     renderer.setRenderTarget(null);
     if (pass && !pass.stats.active) failures.push("no rays: " + pass.stats.rasterReason);
     pass?.dispose();
     return values;
   };
-  const compare = (light: string, limit: number, drawn: number[][][], mirrored: number[][][]) => names.forEach((name, row) => {
+  const compare = (light: string, limit: number, drawn: number[][][], mirrored: number[][][], { names, roughness } = rough) => names.forEach((name, row) => {
     const off = roughness.map((_, column) => {
       let a = drawn[row]![column]!, b = mirrored[row]![column]!;
       // The colors of a thin film are an approximation at the hits of rays.
@@ -105,6 +117,8 @@ const test = async () => {
   }
   // The light of the sky reaches the sheets by way of the radiance cache, which rays fill over some frames.
   compare("sky", 0.09, await show(() => sky), await show(() => sky, { diffuseSamples: 1, denoiser: "temporal" }, 90));
+  compare("sky, on", 0.03, await show(() => sky, undefined, 3, polished),
+    await show(() => sky, { diffuseSamples: 1, denoiser: "temporal", reflectionBounces: 2 }, 90, polished), polished);
 
   if (failures.length) throw new Error(failures.length + " wrong: " + failures.join("; "));
   console.log("reflected brightness checks passed");
