@@ -13,7 +13,7 @@ test("the API, packaged games and native quality flags share one profile", () =>
   for (const [quality, counts, renderScale, rayScale] of [
     ["low", [1, 1, 0, 0, 1], 0.5, 0.5],
     ["medium", [1, 0, 2, 2, 1], 2/3, 0.5],
-    ["high", [1, 0, 4, 4, 1], 0.87, 0.5],
+    ["high", [1, 0, 4, 2, 1], 0.87, 0.5],
     ["ultra", [4, 0, 8, 4, 2], 1, 1],
   ] as const) {
     const settings = rayTracingOptions({ quality });

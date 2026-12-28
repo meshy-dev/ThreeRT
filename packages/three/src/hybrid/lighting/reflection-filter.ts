@@ -197,12 +197,15 @@ fn reflectionRisk(s: ReflectionState, confidence: f32) -> f32 {
 }` : ""}
 // The light of a group of pixels and of the two around it, compressed, with whether it is a reflection at all. All of its
 // pixels look at their neighbours, and most of those are the same ones: reading each once is a tenth of the reads.
-const AROUND = 12;
+// Pixels of the same ray cell have the same rays, so next to each other they would agree on their noise. A cell apart they
+// show how much of it there is.
+const APART = ${view.grid.reflection}i;
+const AROUND = 8+4*APART;
 var<workgroup> around: array<vec4f, AROUND*AROUND>;
 var<workgroup> looksAround: atomic<u32>;
 fn readAround(first: vec2i, index: i32, size: vec2i, strength: f32) {
   for (var i = index; i < AROUND*AROUND; i += 64) {
-    let q = first+vec2i(i%AROUND,i/AROUND)-2;
+    let q = first+vec2i(i%AROUND,i/AROUND)-2*APART;
     var seen = vec4f(0);
     if (all(q >= vec2i(0)) && all(q < size)) {
       let rough = textureLoad(diffuseIn,q,0).a;
@@ -219,7 +222,7 @@ fn surroundings(at: vec2i) -> Surroundings {
   var squares = vec3f(0);
   for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
     if (abs(x*y) == 4) { continue; }
-    let c = around[(at.y+y+2)*AROUND+at.x+x+2];
+    let c = around[(at.y+(y+2)*APART)*AROUND+at.x+(x+2)*APART];
     sum += c;
     squares += c.xyz*c.xyz;
   } }

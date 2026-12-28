@@ -1438,7 +1438,7 @@ if (!log.includes("hardware ray queries: true")) {
     assert.ok(reflectedEnergy("grid-blocked") < 0.01 * single, "stale reflection behind a blocker");
     for (const grid of ["one-ray", "one-ray-full"]) {
       const oneRay = reflectedEnergy(grid) / 32;
-      assert.ok(oneRay > 0.5 * single && oneRay < 1.5 * single,
+      assert.ok(oneRay > 0.8 * single && oneRay < 1.2 * single,
         grid + " reflection energy " + oneRay + " vs " + single);
     }
     const queued = reflectedEnergy("one-ray-queue") / reflectedEnergy("one-ray");
