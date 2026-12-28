@@ -1270,7 +1270,7 @@ impl Preview<'_> {
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));
-            call_rt(self.ctx, "timers", now);
+            rt::run_timers(self.ctx, now).unwrap_or_else(|e| eprintln!("[js] {e}"));
         }
         // DOM work must also run on an idle menu or after a one-shot draw.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
