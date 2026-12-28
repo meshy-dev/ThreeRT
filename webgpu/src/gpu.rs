@@ -157,6 +157,18 @@ pub fn is_lost() -> bool {
     INVALID.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Lets Metal compile in as many processes as threads ask for it.
+#[cfg(target_os = "macos")]
+pub(crate) fn compile_at_once(device: &wgpu::Device) {
+    use objc2_metal::MTLDevice as _;
+    // SAFETY: this only changes a setting of the device.
+    if let Some(device) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+        if objc2::available!(macos = 13.3) {
+            device.raw_device().setShouldMaximizeConcurrentCompilation(true);
+        }
+    }
+}
+
 /// Called only at the boundary between Android pages, once the previous
 /// scene and its surface, UI, command buffers and cache have been released.
 #[cfg(target_os = "android")]

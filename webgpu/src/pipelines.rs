@@ -1,9 +1,15 @@
-//! Page-owned worker for asynchronous pipelines and ray-scene shaders.
+//! Page-owned workers for asynchronous pipelines and ray-scene shaders.
 //! Only owned specifications and wgpu handles cross the thread boundary.
 //! The page resolves input IDs before enqueueing and inserts completed
 //! pipelines into its own slab on the next poll.
+//!
+//! On macOS several workers compile at once ([`workers`]). Jobs then finish in
+//! any order: a job never needs the result of another one in the queue, because
+//! its inputs are resolved before it goes in. Elsewhere a single worker runs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -105,37 +111,91 @@ impl Task {
 pub(crate) struct Compiler {
     sender: Option<Sender<Task>>,
     results: Option<Receiver<Finished>>,
-    worker: Option<JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn worker_count(cores: usize) -> usize {
+    (cores / 3).clamp(1, 6)
+}
+
+/// How many jobs are compiled at once.
+///
+/// On macOS, Metal compiles in separate processes: a third of the cores
+/// (clamped to 1..=6) compiles several shaders and pipelines at once while
+/// leaving the remaining cores to the page, the system and the driver.
+///
+/// Elsewhere a single worker runs: on DX12 `wgpu-hal` shares one unlocked
+/// `IDxcCompiler3` across the device (which DXC does not guarantee thread-safe),
+/// Linux has not been tested, and mobile hosts bound memory use.
+fn workers() -> usize {
+    if cfg!(target_os = "macos") {
+        thread::available_parallelism().map_or(1, |cores| worker_count(cores.get()))
+    } else {
+        1
+    }
 }
 
 impl Compiler {
     pub fn new(device: wgpu::Device) -> std::io::Result<Self> {
+        let count = workers();
+        #[cfg(target_os = "macos")]
+        if count > 1 {
+            crate::gpu::compile_at_once(&device);
+        }
+        Self::with(device, count)
+    }
+
+    fn with(device: wgpu::Device, count: usize) -> std::io::Result<Self> {
+        let count = count.max(1);
         let (sender, jobs) = mpsc::channel::<Task>();
         let (finished, results) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("WebGPU pipeline compiler".into())
-            .spawn(move || {
-                for task in jobs {
-                    let token = task.token;
-                    let shader = matches!(task.work, Work::Shader(_));
-                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        task.compile(&device)
-                    }))
-                    .unwrap_or_else(|_| Finished {
-                        token,
-                        shader,
-                        elapsed_ns: 0,
-                        result: Err(("GPU compilation failed".into(), "internal")),
-                    });
-                    if finished.send(done).is_err() {
-                        break; // The owning page was released. Discard queued tasks.
-                    }
+        let jobs = Arc::new(Mutex::new(jobs));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (jobs, finished, device, cancelled) =
+                (jobs.clone(), finished.clone(), device.clone(), cancelled.clone());
+            // Whoever holds the lock waits for the next job. The others wait for the lock.
+            let next = move || {
+                let guard = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                if cancelled.load(Ordering::Acquire) {
+                    return None;
                 }
-            })?;
+                guard.recv().ok().filter(|_| !cancelled.load(Ordering::Acquire))
+            };
+            let worker = thread::Builder::new()
+                .name("WebGPU pipeline compiler".into())
+                .spawn(move || {
+                    while let Some(task) = next() {
+                        let token = task.token;
+                        let shader = matches!(task.work, Work::Shader(_));
+                        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            task.compile(&device)
+                        }))
+                        .unwrap_or_else(|_| Finished {
+                            token,
+                            shader,
+                            elapsed_ns: 0,
+                            result: Err(("GPU compilation failed".into(), "internal")),
+                        });
+                        if finished.send(done).is_err() {
+                            break; // The owning page was released. Discard queued tasks.
+                        }
+                    }
+                });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(error) if workers.is_empty() => return Err(error),
+                Err(_) => break,
+            }
+        }
         Ok(Self {
             sender: Some(sender),
             results: Some(results),
-            worker: Some(worker),
+            cancelled,
+            workers,
         })
     }
 
@@ -175,11 +235,12 @@ impl Compiler {
 
 impl Drop for Compiler {
     fn drop(&mut self) {
-        // Disconnect the results first. No job may settle in another page,
-        // even if its resource IDs happen to match.
+        // Stop queued work and disconnect results first. No job may settle in
+        // another page, even if its resource IDs happen to match.
+        self.cancelled.store(true, Ordering::Release);
         self.results.take();
         self.sender.take();
-        if let Some(worker) = self.worker.take() {
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
@@ -209,7 +270,8 @@ mod tests {
     #[test]
     fn async_pipelines_retain_inputs_and_isolate_error_scopes() {
         let (device, slab, id) = fixture();
-        let compiler = Compiler::new(device.clone()).unwrap();
+        // One worker so results arrive in submission order.
+        let compiler = Compiler::with(device.clone(), 1).unwrap();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         compiler.enqueue(1., spec(id, "bad"), &slab, None).unwrap();
         compiler.enqueue(2., spec(id, "main"), &slab, None).unwrap();
@@ -239,7 +301,8 @@ mod tests {
     #[test]
     fn shader_jobs_report_validation_and_return_reusable_modules() {
         let (device, mut slab, _) = fixture();
-        let compiler = Compiler::new(device.clone()).unwrap();
+        // One worker so results arrive in submission order.
+        let compiler = Compiler::with(device.clone(), 1).unwrap();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = |code: &str| {
             Spec::Shader(ShaderSpec {
@@ -302,5 +365,71 @@ mod tests {
             .unwrap();
         assert_eq!(done.token, 100.);
         assert!(done.result.is_ok());
+    }
+
+    #[test]
+    fn several_workers_keep_the_errors_of_their_own_jobs() {
+        let (device, slab, id) = fixture();
+        let compiler = Compiler::with(device.clone(), 4).unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for token in 0..64 {
+            let entry = if token % 3 == 0 { "bad" } else { "main" };
+            compiler
+                .enqueue(f64::from(token), spec(id, entry), &slab, None)
+                .unwrap();
+        }
+        drop(slab);
+        let results = compiler.results.as_ref().unwrap();
+        let mut seen = [false; 64];
+        for _ in 0..64 {
+            let done = results.recv_timeout(Duration::from_secs(10)).unwrap();
+            let token = done.token as usize;
+            assert!(!std::mem::replace(&mut seen[token], true));
+            assert_eq!(done.result.is_err(), token % 3 == 0, "{token}");
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    #[test]
+    fn several_workers_compile_shaders_and_pipelines_concurrently() {
+        let (device, slab, id) = fixture();
+        let compiler = Compiler::with(device.clone(), 4).unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for token in 0..24 {
+            let job = match token % 4 {
+                0 => Spec::Shader(ShaderSpec {
+                    label: Some("ok".into()),
+                    code: "@compute @workgroup_size(1) fn main() {}".into(),
+                }),
+                1 => Spec::Shader(ShaderSpec {
+                    label: Some("bad".into()),
+                    code: "invalid wgsl".into(),
+                }),
+                2 => spec(id, "main"),
+                _ => spec(id, "missing"),
+            };
+            compiler.enqueue(f64::from(token), job, &slab, None).unwrap();
+        }
+        drop(slab);
+        let results = compiler.results.as_ref().unwrap();
+        let mut seen = [false; 24];
+        for _ in 0..24 {
+            let done = results.recv_timeout(Duration::from_secs(10)).unwrap();
+            let token = done.token as usize;
+            assert!(!std::mem::replace(&mut seen[token], true));
+            assert_eq!(done.shader, token % 4 < 2, "{token}");
+            assert_eq!(done.result.is_ok(), token % 2 == 0, "{token}");
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    #[test]
+    fn worker_count_scales_with_cores_and_stays_bounded() {
+        assert_eq!(worker_count(1), 1);
+        assert_eq!(worker_count(3), 1);
+        assert_eq!(worker_count(6), 2);
+        assert_eq!(worker_count(12), 4);
+        assert_eq!(worker_count(18), 6);
+        assert_eq!(worker_count(64), 6);
     }
 }
