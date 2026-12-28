@@ -169,7 +169,7 @@ test("reflection history uses the current parity across display filtering, regri
   const motion = new TemporalFilter(device, 12), unfiltered = signalsOf({ denoiser: "spatial" });
   const params = ViewParams.create();
   const input = texture(64,32,"rgba16float");
-  motion.prepare(params,scene,camera,null,unfiltered,[],undefined,false,undefined,[0.25, -0.25]);
+  motion.prepare(params,scene,camera,null,unfiltered,[],undefined,false,[0.25, -0.25]);
   graph.beginRecording(++frame);
   motion.reproject(graph, reproject, {}, [graph.import("input", input)]);
   graph.endRecordingAndExecute(encoder);
