@@ -25,7 +25,7 @@ import type { RenderGraph, Resources } from "../graph/graph.ts";
 import { compileVolume, volumeShape } from "../materials/volumes.ts";
 import { inputsWGSL, storageWGSL, surfaceMapMask } from "../materials/inputs.ts";
 import type { ObjectColors } from "../scene/batched.ts";
-import type { ParticleBatch } from "../scene/particles.ts";
+import { type ParticleBatch, usesObject } from "../scene/particles.ts";
 import { ownsEnvironment, skyRatio, tracedSky } from "../view/receiver.ts";
 import { HitNormals } from "../scene/normals.ts";
 import type { EmissionHistory } from "../lights/light-history.ts";
@@ -799,7 +799,10 @@ export class BounceMaterials {
         record.normal = this.normals.add(g);
         record.copies = normal;
         if (g.hasAttribute("uv")) record.attr = this.corners.add(g,true,false,tangentChannel);
-      } else record.normal = normal;
+      } else {
+        record.normal = normal;
+        if (usesObject(fn)) values[21] += 8;
+      }
       return record;
     }
     // The input attributes and indices are shared even when the pose is not.

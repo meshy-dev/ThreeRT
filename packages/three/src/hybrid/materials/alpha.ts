@@ -7,7 +7,8 @@ export const mirrorMask = 64;
 // frames visit only the BLAS geometries marked non-opaque at build time.
 // `pixel` is that at the candidate c, for the level of its maps. Without it a cutout keeps its full detail.
 // `sides` is DRAWN_SIDES (view/pixels.ts) for a ray that sees of a surface what the camera would.
-export function traceQuery(query: string, mask: string, distance: string, direction: string, candidates: boolean, any = false, skipLayers = false, coverageMask = mask, minimum = "0.0", pixel = "mat2x3f()", sides = "") {
+// `passes` runs for each candidate `c` in the way of the ray. After a `continue` it does not stop there.
+export function traceQuery(query: string, mask: string, distance: string, direction: string, candidates: boolean, any = false, skipLayers = false, coverageMask = mask, minimum = "0.0", pixel = "mat2x3f()", sides = "", passes = "") {
   const flags = (any ? 4 : 0) | Number(!candidates);
   const init = `rayQueryInitialize(&${query}, scene, RayDesc(${flags}u${sides && ` | ${sides}`}, ${mask}, ${minimum}, ${distance}, origin, ${direction}));`;
   if (!candidates) return init + `\n    rayQueryProceed(&${query});`;
@@ -17,6 +18,7 @@ export function traceQuery(query: string, mask: string, distance: string, direct
       let resolved = resolveHit(c.instance_custom_data, c.geometry_index, c.primitive_index);
       ${skipLayers ? "if (sheets >= layerBudget && resolved.row.optics.z >= 2.0) { continue; }" : ""}
       if (covered(resolved, c.barycentrics, c.front_face, ${coverageMask}, origin+${direction}*c.t, ${direction}, c.object_to_world, c.world_to_object, ${pixel})) {
+        ${passes}
         rayQueryConfirmIntersection(&${query});
       }
     }`;

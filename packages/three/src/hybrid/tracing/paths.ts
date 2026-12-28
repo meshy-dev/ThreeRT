@@ -1,7 +1,9 @@
 // What a ray finds: the tables of the materials at its hits, their shading, and the paths that go on from there. The
 // types, tangent normals and BSDF math come from the native GPU library.
 import { mirrorMask, traceQuery, softParticleGap } from "../materials/alpha.ts";
+import { surfaceIntersection } from "./hit-queue-wgsl.ts";
 import { LAYERS } from "../scene/particles.ts";
+import { layerCapacity } from "../view/view.ts";
 import { attributesWGSL, channelsWGSL, columnPixelWGSL } from "../scene/attributes.ts";
 import { decalsWGSL } from "../scene/decals.ts";
 import { gradientWGSL } from "../lights/environment.ts";
@@ -234,6 +236,23 @@ export interface PathLayout {
   /** Reflections go as far as diffuse light. */
   reflected: boolean;
 }
+
+// Without room for all of them the farthest ones wait for the next query. On the diagonal of a quad a ray meets both of
+// its triangles, equally far or almost.
+const holdSheet = /* wgsl */ `if (resolved.row.optics.z >= 2.0 && inWorldSpace(resolved.row)) {
+          let triangle = c.primitive_index | select(0u,0x80000000u,c.front_face);
+          let room = layerBudget - sheets;
+          var at = holds;
+          while (at > 0u && held[at-1u].t > c.t) { at--; }
+          let sheet = HeldSheet(c.t,c.instance_custom_data,c.geometry_index,triangle,c.barycentrics);
+          if ((at > 0u && sameQuad(held[at-1u],sheet)) || (at < holds && sameQuad(held[at],sheet))) { continue; }
+          more = more || holds == room;
+          if (at == room) { continue; }
+          holds = min(holds+1u,room);
+          for (var k = holds-1u; k > at; k--) { held[k] = held[k-1u]; }
+          held[at] = sheet;
+          continue;
+        }`;
 
 /** Follows a ray through the scene and brings back its light, for every effect that traces for light. */
 export function pathsWGSL(layout: PathLayout, use: PathUse, queued = false) {
@@ -482,6 +501,13 @@ fn sharedAtHit(resolved: ResolvedHit, bary: vec2f, t: f32, origin: vec3f, d: vec
   let air = mediumSegment(origin + d * rayStart, p, 0.0, (u32(props.bump.w) & 1u) == 0u);
   return vec4f(air.rgb + air.w * light.rgb, light.w);` : "return light;"}
 }` : ""}
+${stacks ? `${queued ? "" : surfaceIntersection}
+const WORLD = mat4x3f(1,0,0, 0,1,0, 0,0,1, 0,0,0);
+// A billboard on the way of a ray. The highest bit of the triangle is its side.
+struct HeldSheet { t: f32, slot: u32, geometry: u32, triangle: u32, bary: vec2f }
+fn sameQuad(a: HeldSheet, b: HeldSheet) -> bool {
+  return a.triangle/2u == b.triangle/2u && a.geometry == b.geometry && a.slot == b.slot;
+}` : ""}
 fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, sharp: bool, band: f32) -> vec4f {${reflection.before}
   var result = vec3f(0);
   var throughput = vec3f(1);
@@ -502,13 +528,24 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
   ${stacks ? `// Billboards in one plane that the ray meets from behind: where they end, and what the path had in front of them.
   var stackEnd = -1.0;
   var stackLight = vec3f(0);
-  var stackThroughput = vec3f(0);` : ""}
+  var stackThroughput = vec3f(0);
+  // One query finds all of them up to the next surface, nearest first. The path meets them in turn, and then the surface.
+  var held: array<HeldSheet,${layerCapacity}>;
+  var holds = 0u;
+  var more = false;
+  ${queued ? `var taken = select(1u,0u,resumes);
+  var solid = firstIntersection;` : `var taken = 1u;
+  var solid: SurfaceIntersection;`}` : ""}
   let crossingBudget = params.transmissionCrossings;
   var crossings = 0u;
   ${sceneFog || localMedia ? "var travelled = 0.0;" : ""}
-  for (var ix = 0u; ix < segments + crossingBudget${layers ? " + layerBudget" : ""}; ix++) {
+  for (var ix = 0u; ix < segments + crossingBudget${layers ? " + layerBudget" : ""}${stacks ? " + 1u" : ""}; ix++) {
     ${layers ? "let passed = max(begin, lastSheet);" : ""}
-    ${queued ? "var hit = firstIntersection; if (ix > 0u || !resumes) {" : ""}
+    ${stacks ? `// One that turns out to be clear does not use up a layer, so that there can be room for more.
+    if (taken > holds || (taken == holds && more && sheets < layerBudget)) {
+    holds = 0u;
+    taken = 0u;
+    more = false;` : queued ? "var hit = firstIntersection; if (ix > 0u || !resumes) {" : ""}
     var q: ray_query;
     ${reflection.event("pathQueries")}
     ${layers ? `let pathMask = select(select(4u,16u,crossings>=crossingBudget),
@@ -521,13 +558,22 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     let advance = max(max(1e-5,params.normalBias*0.05),passed*2.3841858e-7);
     let lower = select(begin,min(passed + advance,reach),lastSheet>=0.0);
     lastSheet = -1.0;` : ""}
-    ${stacks ? "let farthest = select(reach,min(reach,stackEnd),all(abs(throughput) < vec3f(0.001)));" : ""}
-    ${traceQuery("q", layers ? "pathMask | mirrored" : "pathMask", stacks ? "farthest" : "reach", "d", candidates, false, layers, "pathMask", layers ? "lower" : "begin", "pixelFrom(start,d) * pixelGrowth(walked + c.t)",
-      receivers ? "DRAWN_SIDES" : use === "probes" ? "pathSides" : "")}
-    ${queued ? `let next = rayQueryGetCommittedIntersection(&q);
-    hit = SurfaceIntersection(next.kind,next.t,next.instance_custom_data,next.geometry_index,next.primitive_index,
+    ${traceQuery("q", layers ? "pathMask | mirrored" : "pathMask", "reach", "d", candidates, false, layers, "pathMask", layers ? "lower" : "begin", "pixelFrom(start,d) * pixelGrowth(walked + c.t)",
+      receivers ? "DRAWN_SIDES" : use === "probes" ? "pathSides" : "", stacks ? holdSheet : "")}
+    ${stacks || queued ? `let next = rayQueryGetCommittedIntersection(&q);
+    ${stacks ? "solid" : "hit"} = SurfaceIntersection(next.kind,next.t,next.instance_custom_data,next.geometry_index,next.primitive_index,
       next.barycentrics,next.front_face,next.object_to_world,next.world_to_object);
     }` : "let hit = rayQueryGetCommittedIntersection(&q);"}
+    ${stacks ? `var hit = solid;
+    if (taken < holds && (solid.kind == 0u || held[taken].t < solid.t)) {
+      let s = held[taken];
+      hit = SurfaceIntersection(1u,s.t,s.slot,s.geometry,s.triangle & 0x7fffffffu,s.bary,s.triangle >= 0x80000000u,WORLD,WORLD);
+    } else {
+      taken = holds;
+      lastSheet = -1.0;
+    }
+    taken++;
+    if (hit.t > stackEnd && all(abs(throughput) < vec3f(0.001))) { break; }` : ""}
     ${localMedia ? `// Evaluate the bounded field once, including on a sky ray.
     // Keep the march outside both branches, before loading the surface.
     ${sceneFog ? `var inFog = false;
@@ -595,6 +641,8 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
       coverage = saturate(vertexAlpha * m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r);
       ${layers ? `if (sheet) {
         lastSheet = hit.t;
+        ${stacks ? `// Found while there was a layer left. The next query leaves such surfaces out.
+        if (sheets >= layerBudget) { continue; }` : ""}
         if (coverage <= 0.0 && row.optics.z < 17.0) { continue; }
       }` : ""}
     }

@@ -29,7 +29,14 @@ const apart = (order: number) => {
   o.renderOrder = order;
   return o;
 };
-const stacks: Record<string, () => T.Sprite[]> = {
+/** A mesh that is seen from both sides, between two of the same kind. */
+const between = (parameters: T.SpriteMaterialParameters) => {
+  const pane = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial({ ...glass, color: 0x4060ff, transparent: true, side: T.DoubleSide, depthWrite: false }));
+  const all = [sprite(parameters), pane, sprite(parameters)];
+  all.forEach((o, i) => o.position.z = 0.05 * (i - 1));
+  return all;
+};
+const stacks: Record<string, () => T.Object3D[]> = {
   "a glow": () => [sprite({ ...glow, color: 0x804020 })],
   "a core and its halo": () => [sprite({ ...glow, color: 0x804020 }), sprite({ ...glow, color: 0x204080 }, 0.8)],
   "eight alike": () => {
@@ -51,6 +58,7 @@ const stacks: Record<string, () => T.Sprite[]> = {
   "a glow under glass": () => [sprite({ ...glass, color: 0x4060ff }, 1, 1), sprite({ ...glow, color: 0x804020 })],
   "one of its own over another": () => [sprite({ ...glass, color: 0xff0000 }), apart(0)],
   "one of its own under another": () => [sprite({ ...glass, color: 0xff0000 }), apart(-1)],
+  "a pane between two glows": () => between({ ...glow, color: 0x804020 }),
 };
 
 async function main() {
@@ -108,6 +116,21 @@ async function main() {
       console.log("same place", side, names[i]!.padEnd(28), text(drawn[i]!), "|", text(seen), wrong ? "WRONG" : "");
       if (wrong) failures.push(`${names[i]}, ${side}: off by ${off.toFixed(3)}`);
     });
+  }
+  // With parallel rays some meet a quad exactly where its two triangles meet. It must not count twice there.
+  const one = sprite({ ...glass, color: 0xffffff }, 3), flat = new T.OrthographicCamera(-2, 2, 2, -2, 0.1, 40);
+  scene.remove(group);
+  scene.add(one);
+  flat.position.z = 2;
+  for (const [x, y, z] of [[0, 0.5, 5], [0.25, -0.25, 10], [0, 0, 9]] as const) {
+    one.position.set(x, y, z);
+    await next();
+    pass.render(scene, flat);
+    const pixels = await renderer.readRenderTargetPixelsAsync(target, 0, 0, n, n) as Uint16Array;
+    const red = Array.from(pixels).filter((_, i) => i % 4 === 0).map(T.DataUtils.fromHalfFloat);
+    const once = red.filter(v => Math.abs(v - 0.5) < 0.01).length, twice = red.filter(v => v > 0.51).length;
+    console.log("same place, one quad", once, twice, twice || once < 50000 ? "WRONG" : "");
+    if (twice || once < 50000) failures.push(`one quad: ${once} pixels, ${twice} of them twice`);
   }
   if (failures.length) throw new Error(failures.length + " wrong: " + failures.join("; "));
   console.log("same place checks passed");
