@@ -191,6 +191,8 @@ test("the noise of a reflection is measured between pixels with rays of their ow
     const grid = planRayGrid({ reflectionSamples: 1, reflectionRayScale });
     const shaders = shadersOf({ paths: () => "// test", motion: true, reflectionDenoising: true, grid });
     assert.ok(shaders["reflection history"]!.includes(`const APART = ${apart}i;`));
+    // A mirror has hardly any noise, and its detail is as fine as the pixels.
+    assert.ok(shaders["reflection history"]!.includes("let apart = select(APART,1,rough < MIRROR_WIDTH);"));
   }
 });
 
