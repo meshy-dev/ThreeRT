@@ -293,9 +293,6 @@ fn call_rt(c: Ctx, name: &str, now: f64) {
             eprintln!("[js] __rt.{name}: {e}");
         }
     }
-    if name == "frame" {
-        jsc::chores(c);
-    }
 }
 
 fn dispatch_input(c: Ctx, kind: &str, payload: &serde_json::Value) {
@@ -436,6 +433,7 @@ fn run_headless(o: Opts) -> i32 {
             break 3;
         }
         rt::drain();
+        jsc::chores(c);
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));
@@ -692,6 +690,7 @@ impl ApplicationHandler for WindowApp {
         let (Some(win), Some(cx)) = (&self.window, &self.cx) else { return };
         rt::drain();
         let c = cx.ctx();
+        jsc::chores(c);
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));

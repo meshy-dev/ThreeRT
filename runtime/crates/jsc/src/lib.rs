@@ -70,9 +70,9 @@ pub fn limit_heap() {
 }
 
 /// Lets the engine do what it has put off: tell the page which objects are gone (`FinalizationRegistry`, which is how GPU
-/// resources, canvases, images and sounds are given back) and free what a collection found dead. Call it after every frame,
-/// outside of any script. It does not wait. JavaScriptCore does this work from the WebKit run loop of its thread. On Apple's
-/// systems the loop of the app turns that one, and on Windows nobody else does.
+/// resources, canvases, images and sounds are given back) and free what a collection found dead. Call it in every turn of
+/// the host's loop, outside of any script. It does not wait. JavaScriptCore does this work from the WebKit run loop of its
+/// thread. On Apple's systems the loop of the app turns that one, and on Windows nobody else does.
 pub fn chores(c: Ctx) {
     #[cfg(feature = "v8")]
     c.pump_platform();
@@ -93,13 +93,15 @@ pub fn chores(c: Ctx) {
         }
         // Keys, mouse, raw input, touch and pen: `QS_INPUT`.
         const INPUT: c_uint = 0x1c07;
-        // The loop also hands out what waits for the windows of this thread. A press on a title bar would then keep the page
-        // inside this call for as long as somebody moves the window, so input stays for the loop of the app. That one also
-        // needs the request to quit.
+        // The engine posts itself what is due and then hands out messages until there are none, those for the windows of this
+        // thread too. A window that is in the middle of an event puts a repaint back, so that would never end. The request to
+        // quit comes after what was posted and before repaints and timers, and it ends the call. Input stays for the loop of
+        // the app: a press on a title bar would keep the page in here for as long as somebody moves the window.
         // SAFETY: runs what is due on this thread's own loop, and the other two take no pointers.
         unsafe {
-            if GetQueueStatus(INPUT) >> 16 == 0 && cycle(0) != 0 {
+            if GetQueueStatus(INPUT) >> 16 == 0 {
                 PostQuitMessage(0);
+                cycle(0);
             }
         }
     }
