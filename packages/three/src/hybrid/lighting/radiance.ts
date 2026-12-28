@@ -241,7 +241,8 @@ fn findCell(p: vec3f, n: vec3f, d: vec3f, claim: bool, arriving: bool) -> u32 {
   if (claim) { return radianceSlot(p, n, level, true); }
   let frame = basis(n);
   var offset = frame * vec3f((u.xy - 0.5) * exp2(f32(level)), 0.0);
-  offset *= -sign(dot(offset, d));
+  if (dot(offset, d) > 0.0) { offset = -offset; }
+  if (all(d == vec3f(0.0))) { offset = vec3f(0.0); }
   let slot = radianceSlot(p + offset, n, level, false);
   if (cellLight(slot, arriving).w > 0.0) { return slot; }
   return radianceSlot(p, n, level, false);
