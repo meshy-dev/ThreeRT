@@ -14,7 +14,7 @@ test("the API, packaged games and native quality flags share one profile", () =>
     ["low", [2, 4, 0, 0, 1], 0.5, 0.5],
     ["medium", [4, 0, 2, 2, 1], 2/3, 0.5],
     ["high", [4, 0, 4, 4, 1], 0.87, 0.5],
-    ["ultra", [4, 0, 8, 8, 2], 1, 1],
+    ["ultra", [4, 0, 8, 4, 2], 1, 1],
   ] as const) {
     const settings = rayTracingOptions({ quality });
     assert.equal("quality" in settings, false);
@@ -27,6 +27,14 @@ test("the API, packaged games and native quality flags share one profile", () =>
     assert.deepEqual(resolveLighting(host, { quality }), settings);
     assert.deepEqual(resolveLighting({ ...host, quality }, { quality: "ultra" }), settings);
   }
+});
+
+test("the built-in still images keep eight reflection rays", () => {
+  const still = (build: RayTracingOptions, live = 0) => resolveLighting({ ...host, live }, build, {}).reflectionSamples;
+  assert.equal(still({}), 8);
+  assert.equal(still({ reflectionSamples: 2 }), 2);
+  assert.equal(still({ quality: "ultra" }), 4);
+  assert.equal(still({}, 1), rayTracingOptions().reflectionSamples);
 });
 
 test("screen fractions and GPU feedback never select a different lighting profile", () => {

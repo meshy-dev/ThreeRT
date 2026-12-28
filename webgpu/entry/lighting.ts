@@ -36,6 +36,7 @@ export function resolveLighting(sys: NativeFlags, build: RayTracingOptions, scen
     // Only the built-in still-image harness asks for a native spatial reference.
     if (!sys.live && request.quality === undefined) {
       request.quality = "ultra";
+      request.reflectionSamples ??= 8;
       request.reflectionBounces ??= scene.reflectionBounces ?? 1;
       request.upscaler ??= request.targetFps || request.maxRenderPixels ? "temporal" : "off";
       if (!request.targetFps && request.raySampling !== "adaptive")

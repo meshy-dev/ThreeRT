@@ -658,7 +658,7 @@ Call `await hybrid.readReflectionDebug(view)` after an active draw. The native e
 | low | 2 | 4 | 0 | 0 | 1 | ½ | ½ |
 | medium | 4 | 8 | 2 | 2 | 1 | ½ | ⅔ |
 | high | 4 | 12 | 4 | 4 | 1 | ½ | 0.87 |
-| ultra | 4 | 24 | 8 | 8 | 2 | 1 | 1 |
+| ultra | 4 | 24 | 8 | 4 | 2 | 1 | 1 |
 
 The four sample counts are rays per ray cell. At ray dimensions of ½ a cell covers four pixels of the primary view, so four shadow rays per light are one per pixel. An explicit `shadowSamples` replaces the count of the preset.
 
@@ -674,7 +674,7 @@ This example keeps the high lighting budgets. At 1920 × 1080 the primary view s
 
 Profiles request `auto` upscaling and temporal denoising. Set `upscaler: "off"` to keep the primary view at native size. A GPU budget can lower the primary scale beneath the requested ceiling. Explicit `false` and zero sample counts disable the corresponding effects. An omitted or `undefined` field inherits its default. On `low`, enabling indirect diffuse or reflections without a sample count requests one or two samples respectively.
 
-The built-in headless still-image demo defaults to a native spatial reference with the ultra sample budgets and scene-specific reflection depth. Pass `--quality` to choose a profile or `--live` to match the interactive defaults.
+The built-in headless still-image demo defaults to a native spatial reference with the ultra sample budgets, eight reflection samples and scene-specific reflection depth. Pass `--quality` to choose a profile or `--live` to match the interactive defaults.
 
 Calling `createHybridPass(renderer)` directly enables shadows and AO with eight samples each and spatial filtering. It leaves diffuse and specular bounce samples at zero. The following controls apply to the pass.
 
