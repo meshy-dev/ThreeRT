@@ -363,7 +363,8 @@ test("whatever comes, goes and is given up, the scene has what the last frame ha
   const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
   for (let frame = 0; frame < 400; frame++) {
     wanted = new Set([...wanted].filter(() => random(6)));
-    for (let n = random(9); n > 0; n--) wanted.add(1 + random(60));
+    // The groups of a mesh that move on their own have negative numbers.
+    for (let n = random(9); n > 0; n--) wanted.add(random(60) - 30);
     u.begin();
     for (const key of wanted) u.add(key, 3, 3, 0, 0, 0, 0, 0, 1, matrix);
     // Some frames end before they are built, and some builds are refused.

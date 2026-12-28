@@ -36,8 +36,8 @@ export class RayUpdates {
   private readonly moving: BoundBatch[] = [];
   private batchIds = new Uint32Array(16);
   private readonly slots = new Map<number, number>();
-  /** The key of each slot, -1 where there is none. A frame that lost something looks through it. */
-  private readonly keys: number[] = [];
+  /** The key of each slot that has one. (A key can be negative.) A frame that lost something looks through it. */
+  private readonly keys: (number | undefined)[] = [];
   private readonly free: number[] = [];
   // New keys are provisional until the native scene accepts this build.
   private readonly added: number[] = [];
@@ -68,7 +68,7 @@ export class RayUpdates {
       const key = this.added[i];
       const slot = this.slots.get(key)!;
       this.slots.delete(key);
-      this.keys[slot] = -1;
+      this.keys[slot] = undefined;
       if (slot < this.committedHigh) this.free.push(slot);
     }
     this.high = this.committedHigh;
@@ -265,7 +265,7 @@ export class RayUpdates {
     const removed: number[] = [];
     if (this.visited < this.slots.size) for (let slot = 0; slot < this.high; slot++) {
       const key = this.keys[slot];
-      if (key < 0) continue;
+      if (key === undefined) continue;
       if (this.seen[slot] === this.frame || this.owners[slot]?.frame === this.frame) continue;
       removed.push(key);
       if (!this.previous[slot * RAY_STRIDE + 1]) continue;
@@ -310,7 +310,7 @@ export class RayUpdates {
     for (const key of removed) {
       const slot = this.slots.get(key)!;
       this.free.push(slot);
-      this.keys[slot] = -1;
+      this.keys[slot] = undefined;
       this.slots.delete(key);
     }
     if (result & RAY_REBOUND) this.version++;
