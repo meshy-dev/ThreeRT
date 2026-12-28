@@ -1756,7 +1756,7 @@ if (!log.includes("hardware ray queries: true")) {
 
   // Both probes can be enabled with the largest binding layout. Reading
   // them must not change the image or the requested cap.
-  const traced = ["--scene","orrery","--live","--ray-scale","0.5","--upscaler","off","--frames","6","--ray-sampling","adaptive",
+  const traced = ["--scene","orrery","--live","--ray-scale","0.5","--shadow-ray-scale","0.5","--upscaler","off","--frames","6","--ray-sampling","adaptive",
     "--reflection-samples","3","--reflection-mode","screen-first","--at","0","--duration","0.1"];
   run([...traced,"--script",uncached,"--shot",file("uncounted")],true);
   const diagnostic = run([...traced,"--script",uncached,"--sampling-counters","--reflection-counters","--shot",file("counted")],true);

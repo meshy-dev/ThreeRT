@@ -24,7 +24,8 @@ for (const scene of ["circuit", "gallery", "kaleido", "orrery"]) {
       mkdirSync(dir(n), { recursive: true });
       const r = spawnSync(exe, ["--scene", scene, "--sequence", dir(n), "--frames", String(frames),
         "--duration", String(frames / 60), "--fps", "1000", "--at", scene === "kaleido" ? "4.2" : "0",
-        "--size", size, "--timeout", "180", "--bounces", String(n), "--live", "--upscaler", "off", "--ray-scale", mode === "half-rays" ? "0.5" : "1"],
+        "--size", size, "--timeout", "180", "--bounces", String(n), "--live", "--upscaler", "off",
+        ...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, mode === "half-rays" ? "0.5" : "1"])],
       { cwd: root, encoding: "utf8", timeout: 200000, windowsHide: true });
       if (r.error) throw r.error;
       const log = r.stderr + r.stdout;

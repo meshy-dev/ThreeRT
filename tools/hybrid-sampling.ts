@@ -30,7 +30,7 @@ export function run(scene: string, mode: string, probe: Run) {
     frame: ["--bench"], capture: ["--sequence",frameDir(scene,mode)],
   };
   const args = ["--scene", scene, "--reflection-mode", "hardware", "--size", settings.size,
-    "--live", "--ray-scale", spatial ? "1" : "0.5", "--upscaler", "off",
+    "--live", "--upscaler", "off", ...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, spatial ? "1" : "0.5"]),
     "--quality", references.includes(mode) ? "ultra" : "medium",
     "--denoiser", spatial ? "spatial" : "temporal",
     "--bounces", String(settings.bounces), "--ray-sampling", sampling, "--reflection-samples", count,

@@ -60,10 +60,11 @@ function preset(mode: string) {
   if (vendor) return ["--quality", "medium", "--ray-scale", full ? "1" : "0.5", ...reconstruction[mode]];
   if (mode.startsWith("temporal-")) return ["--quality", "low", "--upscaler", "temporal",
     "--render-scale", String(mode === "temporal-half" ? 0.5 : 1/3)];
-  const flags = ["--upscaler", "off", "--ray-scale", mode === "half-rays" || mode === "low" ? "0.5" : "1"];
+  const flags = ["--upscaler", "off"];
   if (mode === "double") flags.push("--bounces", "2");
   if (mode === "merged") flags.push("--merged");
   if (mode === "low") flags.push("--quality", "low");
+  else flags.push(...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, mode === "half-rays" ? "0.5" : "1"]));
   return flags;
 }
 
@@ -107,8 +108,7 @@ for (let trial = 0; trial < trials; trial++) {
           assert.equal(stats.reconstructionFallback, null);
           assert.equal(stats.upscaler, scale === 1 ? "off" : "temporal");
           assert.ok(Math.abs(stats.renderWidth - width * scale) <= 1);
-          const half = ["half-rays", "low", "temporal-half", "temporal-third"].includes(mode);
-          assert.equal(stats.reflectionRayWidth, Math.ceil(stats.renderWidth / (half ? 2 : 1)));
+          assert.equal(stats.rayWidth, Math.ceil(stats.renderWidth / (mode === "half-rays" ? 2 : 1)));
         }
         assert.equal(stats.skippedMeshes, scene === "orrery" && mode === "visibility" ? 2 : 0);
         if ((scene === "circuit" || scene === "entry") && stats.active) {

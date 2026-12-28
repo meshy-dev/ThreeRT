@@ -125,7 +125,8 @@ for (const trial of [0, 1]) {
     const args = [profile ? "--cpu-profile" : "--bench", "--size", size, "--timeout", "180",
       "--fps", "1000", "--frames", String(frames), "--duration", String(frames / 60),
       "--mode", mode === "raster" ? "raster" : "hybrid"];
-    if (!app) args.push("--live", "--upscaler", "off", "--ray-scale", mode === "half-rays" || sampling || reflections ? "0.5" : "1");
+    if (!app) args.push("--live", "--upscaler", "off",
+      ...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, mode === "half-rays" || sampling || reflections ? "0.5" : "1"]));
     if (grid || skin) args.push("--script", join(out, scene + ".js"));
     else if (!app) args.push("--scene", scene, "--at", scene === "kaleido" ? "4.2" : "0");
     if (sampling && mode !== "raster") {
