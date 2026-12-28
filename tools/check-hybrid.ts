@@ -1237,6 +1237,8 @@ if (!log.includes("hardware ray queries: true")) {
     assert.ok(detail / count > 5, name + " panel is black");
     assert.ok(difference / count < 6, `${name} looks different in a mirror: ${(difference / count).toFixed(2)}`);
   }
+  await runFixture("hit-tables", /hit table checks passed/);
+  for (let step = 0; step < 5; step++) equivalent(`tables-kept-${step}`, `tables-fresh-${step}`);
   await runFixture("visible-triangles", /visible triangles checks passed/);
   // A ray and the raster can disagree about a pixel on an edge.
   for (const name of ["seen", "chunks"]) equivalent("visible-all", "visible-" + name, 0.02, 255);

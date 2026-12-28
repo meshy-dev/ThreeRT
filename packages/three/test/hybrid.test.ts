@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import * as THREE from "three/webgpu";
 import { createHybridPass, enableHybridRayTracing, rayTracingOptions, renderRasterView } from "@threert/three/hybrid";
 import { RayGeometry } from "../src/hybrid/scene/geometry.ts";
@@ -382,6 +382,50 @@ test("failed pass initialization releases the native scene and preserves the ori
   assert.throws(() => createHybridPass(renderer), cause => cause === error);
   assert.equal(destroyed, 1);
 });
+
+/** A device with buffers that hold what is written and copied. */
+function memory(t: TestContext) {
+  const contents = new WeakMap<GPUBuffer, Uint32Array>();
+  const words = (b: GPUBuffer) => {
+    const held = contents.get(b);
+    if (!held) throw new Error("a destroyed buffer");
+    return held;
+  };
+  const writes: [at: number, bytes: number][] = [], copies: [from: number, to: number, bytes: number][] = [];
+  const device = {
+    limits: { maxStorageBufferBindingSize: 1 << 30 },
+    createBuffer({ size }: GPUBufferDescriptor) {
+      const buffer = { size, destroy() { contents.delete(buffer); } } as unknown as GPUBuffer;
+      contents.set(buffer, new Uint32Array(size / 4));
+      return buffer;
+    },
+    createCommandEncoder() {
+      const work: (() => void)[] = [];
+      return {
+        copyBufferToBuffer(from: GPUBuffer, start: number, to: GPUBuffer, at: number, size: number) {
+          assert.notEqual(from, to);
+          assert.ok(start + size <= from.size && at + size <= to.size);
+          copies.push([start, at, size]);
+          work.push(() => words(to).set(words(from).subarray(start / 4, (start + size) / 4), at / 4));
+        },
+        finish: () => work,
+      };
+    },
+    queue: {
+      writeBuffer(buffer: GPUBuffer, at: number, data: Uint32Array, start: number, count: number) {
+        writes.push([at, count * 4]);
+        words(buffer).set(data.subarray(start, start + count), at / 4);
+      },
+      submit(commands: (() => void)[][]) { for (const work of commands.flat()) work(); },
+    },
+  } as unknown as GPUDevice & { limits: { maxStorageBufferBindingSize: number } };
+  const global = globalThis as { GPUBufferUsage?: unknown };
+  if (!global.GPUBufferUsage) {
+    global.GPUBufferUsage = { COPY_SRC: 4, COPY_DST: 8, STORAGE: 128 };
+    t.after(() => { delete global.GPUBufferUsage; });
+  }
+  return { device, writes, copies, words };
+}
 
 test("hit tables use a host's native records and encode in JS when it declines", () => {
   const geometry = new THREE.BufferGeometry();
@@ -779,7 +823,8 @@ test("hit corner layouts keep UV and tint flags independent and reuse static row
   assert.deepEqual(data.slice(12,16),data.slice(44,48));
   tint.setXYZ(0,0,1,1);
   tint.needsUpdate = true;
-  assert.equal(gather(),192);
+  // Not the coordinates that lie between the two.
+  assert.equal(gather(),128);
   assert.equal(data[0],0xffff00);
   assert.equal(data[40],0xffff00);
   assert.equal(gather(),0);
@@ -803,34 +848,26 @@ test("hit corner layouts keep UV and tint flags independent and reuse static row
   assert.equal(corners.upload(device),32);
 });
 
-test("triangle records survive traversal changes, binding pressure and skipped frames", () => {
-  const table = new HitCorners();
-  const gpu = new Uint32Array(5 * 4);
-  const writes: number[] = [];
-  let fail = false;
-  table.buffer = { size: gpu.byteLength } as GPUBuffer;
-  const device = { queue: {
-    writeBuffer(_: GPUBuffer, offset: number, src: Uint32Array, start: number, count: number) {
-      if (fail) throw new Error("submission canceled");
-      writes.push(count * 4);
-      gpu.set(src.subarray(start, start + count), offset / 4);
-    },
-  } } as unknown as GPUDevice;
+test("triangle records survive traversal changes, binding pressure and skipped frames", t => {
+  const table = new HitCorners(), { device, writes, copies, words } = memory(t);
   const model = (red: number) => new THREE.BufferGeometry()
     .setAttribute("position", new THREE.Float32BufferAttribute([0,0,0, 1,0,0, 0,1,0], 3))
     .setAttribute("color", new THREE.Uint8BufferAttribute([red,0,0, red,0,0, red,0,0],3,true));
   const [a,b,c,d,e,f] = [11,22,33,44,55,66].map(model);
-  function gather(geometry: THREE.BufferGeometry[], limit = gpu.byteLength) {
+  function gather(geometry: THREE.BufferGeometry[], limit = 1 << 20) {
     table.begin();
     const records = geometry.map(g => table.add(g, false, true)!);
     table.layout(limit);
     return records.map(r => r.offset);
   }
   function submit(expected: number) {
-    writes.length = 0;
+    writes.length = copies.length = 0;
     assert.equal(table.upload(device), expected);
-    assert.equal(writes.reduce((n,v) => n + v, 0), expected);
+    assert.equal(writes.reduce((n,[,size]) => n + size, 0), expected);
   }
+  const reds = (n: number) => Array.from({ length: n }, (_, i) => words(table.buffer!)[4*i]);
+  table.reserve = 80;
+  device.limits.maxStorageBufferBindingSize = 80;
   assert.deepEqual(gather([a,b,c,d]), [0,1,2,3]);
   submit(64);
   assert.deepEqual(gather([d,b,c,a,b]), [3,1,2,0,1]);
@@ -839,35 +876,68 @@ test("triangle records survive traversal changes, binding pressure and skipped f
   submit(0);
   assert.deepEqual(gather([a,e,c,d]), [0,1,2,3]);
   submit(16);
-  assert.deepEqual([gpu[0],gpu[4],gpu[8],gpu[12]], [11,55,33,44]);
-  // Fit a smaller binding without counting the hole left by e.
+  assert.deepEqual(reds(4), [11,55,33,44]);
+  // Fit a smaller binding without counting the hole left by e. What stays is copied on the GPU.
   assert.deepEqual(gather([c,a,d], 48), [1,0,2]);
-  submit(32);
-  assert.deepEqual([gpu[0],gpu[4],gpu[8]], [11,33,44]);
+  const before = table.buffer;
+  submit(0);
+  assert.notEqual(table.buffer, before);
+  assert.deepEqual(copies, [[0,0,16],[32,16,32]]);
+  assert.deepEqual(reds(3), [11,33,44]);
   assert.deepEqual(gather([e,c,a,d]), [3,1,0,2]);
   submit(16);
   // The stale b must not read c's current record. The next gather can
   // still submit updates even when the oversized frame was never uploaded.
   gather([a,b,c,d,e,f]);
-  assert.ok(table.bytes > gpu.byteLength);
+  assert.ok(table.bytes > table.buffer!.size);
   assert.deepEqual(gather([a,b,c,d,e]), [0,4,1,2,3]);
   submit(16);
-  assert.equal(gpu[16],22);
+  assert.deepEqual(reds(5), [11,33,44,55,22]);
   b.getAttribute("color").setX(0,1);
   b.getAttribute("color").needsUpdate = true;
   gather([a,b,c,d,e]);
-  fail = true;
+  const { queue } = device, write = queue.writeBuffer;
+  queue.writeBuffer = () => { throw new Error("submission canceled"); };
   assert.throws(() => table.upload(device), /canceled/);
-  fail = false;
+  queue.writeBuffer = write;
   gather([e,d,c,b,a]);
-  submit(80);
-  assert.equal(gpu[16],255);
+  submit(16);
+  assert.equal(reds(5)[4], 255);
   gather([]);
   assert.equal(table.bytes,0);
   submit(0);
   assert.deepEqual(gather([d]), [0]);
   submit(16);
-  assert.equal(gpu[0],44);
+  assert.equal(reds(1)[0], 44);
+});
+
+test("a table that grows keeps what the GPU has and encodes only the newcomers", t => {
+  const table = new HitNormals(), { device, writes, copies, words } = memory(t);
+  const models = Array.from({ length: 6 }, () => new THREE.PlaneGeometry(1, 1, 16, 16)), [posed] = models;
+  const frame = (count: number) => {
+    writes.length = copies.length = 0;
+    table.begin();
+    const blocks = models.slice(0, count).map(g => table.add(g));
+    table.layout(1 << 30);
+    const bytes = table.upload(device);
+    return { bytes, offsets: blocks.map(b => b.offset) };
+  };
+  assert.equal(frame(4).bytes, 4 * 512 * 16);
+  const old = table.buffer!, size = old.size;
+  // Something that only the GPU has written.
+  words(old)[3] = 7;
+  const grown = frame(6);
+  assert.equal(grown.bytes, 2 * 512 * 16);
+  assert.deepEqual(copies, [[0, 0, 4 * 512 * 16]]);
+  assert.ok(table.buffer !== old && table.buffer!.size >= 1.5 * size);
+  assert.throws(() => words(old), /destroyed/);
+  assert.equal(words(table.buffer!)[3], 7);
+  assert.deepEqual(words(table.buffer!).slice(5 * 2048, 6 * 2048), words(table.buffer!).slice(2048, 2 * 2048));
+  assert.equal(frame(6).bytes, 0);
+  posed!.getAttribute("position").needsUpdate = true;
+  assert.equal(frame(6).bytes, 512 * 16);
+  assert.notEqual(words(table.buffer!)[3], 7);
+  table.dispose();
 });
 
 test("edited normals do not re-upload distant clean geometry after a reorder", () => {

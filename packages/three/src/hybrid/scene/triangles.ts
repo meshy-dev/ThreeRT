@@ -3,29 +3,35 @@ import { hitRecords, type HitRecords } from "./records.ts";
 
 // Hit shaders address 16-byte records. A geometry can appear many times and
 // in a different order each frame. Keep the live blocks in address order.
+// Only the GPU has the records. They are made from the geometry again when it
+// changes, and copied from buffer to buffer when they have to go elsewhere.
 export type TriangleBlock = {
   geometry: BufferGeometry;
   offset: number;
   length: number;
   frame: number;
   dirty: boolean;
-  moved?: boolean;
+  /** Where the buffer has its records, unless they are dirty. */
+  from?: number;
   /** Compute owns this range. Never cover it with a merged host upload. */
   deviceOnly?: boolean;
 };
 
+/** At most so many records are encoded for one write, unless a single geometry has more. */
+const together = 1 << 16;
+
 export abstract class TriangleTable<T extends TriangleBlock> {
-  private data = new Uint32Array(0);
+  /** Records on their way to the buffer. */
+  private staged = new Uint32Array(0);
   private readonly blocks: T[] = [];
   private end = 0;
   private active = 0;
   private used = 0;
   private added = 0;
-  private retry = false;
+  /** Whether records in the buffer have another address by now. */
+  private moved = false;
   protected frame = 0;
   buffer?: GPUBuffer;
-  // GPU-updated ranges must be written again after a merged host edit.
-  uploaded = false;
   /** Bytes that the buffer has from the start. */
   reserve = 0;
 
@@ -91,67 +97,85 @@ export abstract class TriangleTable<T extends TriangleBlock> {
     if (!compact) return;
     this.end = 0;
     for (const b of this.blocks) {
-      if (b.offset !== this.end) {
-        if (!b.dirty && !b.deviceOnly) this.data.copyWithin(this.end * 4, b.offset * 4, (b.offset + b.length) * 4);
-        b.offset = this.end;
-        b.moved = true;
-      }
+      if (!b.dirty && !b.deviceOnly && b.from !== this.end) this.moved = true;
+      b.offset = this.end;
       this.end += b.length;
     }
   }
 
-  protected abstract encode(block: T, data: Uint32Array, records?: HitRecords): void;
+  /** Its records, from word `at` of `data` on. */
+  protected abstract encode(block: T, data: Uint32Array, at: number, records?: HitRecords): void;
 
-  upload(device: GPUDevice) {
-    this.uploaded = false;
-    if (!this.bytes) return 0;
-    const full = this.retry || !this.buffer || this.buffer.size < this.bytes;
-    this.retry = true;
-    if (!this.buffer || this.buffer.size < this.bytes) {
+  /** Another buffer, with the records that stay. (Nothing can be copied within a buffer.) */
+  private renew(device: GPUDevice) {
+    const old = this.buffer;
+    let size = old?.size ?? 0;
+    if (size < this.bytes) {
       // Leave room for new geometry without doubling a large city on
       // the first visibility change. The binding limit is still exact.
-      const target = Math.max(this.bytes * 1.125, this.data.byteLength * 1.5, this.reserve);
-      const capacity = Math.min(Math.ceil(target / 4096) * 4096,
+      size = Math.min(Math.ceil(Math.max(this.bytes * 1.125, size * 1.5, this.reserve) / 4096) * 4096,
         device.limits.maxStorageBufferBindingSize);
-      this.buffer?.destroy();
-      this.buffer = device.createBuffer({
-        size: capacity, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
     }
-    const buffer = this.buffer;
-    if (this.data.byteLength < buffer.size) {
-      const larger = new Uint32Array(buffer.size / 4);
-      larger.set(this.data);
-      this.data = larger;
-    }
-    // A canceled draw never consumes dirty data. Combine adjacent changes,
-    // leaving clean ranges of at least 4 KiB out of the upload.
-    let start = -1, end = 0, bytes = 0;
+    const buffer = this.buffer = device.createBuffer({
+      size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.moved = false;
+    if (!old) return buffer;
+    const encoder = device.createCommandEncoder();
+    let first: T | undefined, last: T | undefined;
     const flush = () => {
-      if (start < 0) return;
-      device.queue.writeBuffer(buffer, start * 16, this.data, start * 4, (end - start) * 4);
-      bytes += (end - start) * 16;
-      start = -1;
+      if (!first || !last) return;
+      encoder.copyBufferToBuffer(old, first.from! * 16, buffer, first.offset * 16, (last.offset + last.length - first.offset) * 16);
     };
-    const records = hitRecords(device);
+    // Those that go equally far are copied together. What lies between them is written later.
     for (const b of this.blocks) {
-      if (b.deviceOnly) {
+      if (b.dirty || b.deviceOnly) continue;
+      if (first && b.offset - b.from! !== last!.offset - last!.from!) {
         flush();
-        b.dirty = b.moved = false;
-        continue;
+        first = undefined;
       }
-      if (b.dirty) {
-        this.encode(b, this.data, records);
-        b.dirty = false;
-      } else if (!full && !b.moved) continue;
-      b.moved = false;
-      if (b.offset - end >= 256) flush();
-      if (start < 0) start = b.offset;
-      end = b.offset + b.length;
+      first ??= b;
+      last = b;
     }
     flush();
-    this.retry = false;
-    this.uploaded = bytes > 0;
+    for (const b of this.blocks) if (!b.dirty) b.from = b.offset;
+    device.queue.submit([encoder.finish()]);
+    old.destroy();
+    return buffer;
+  }
+
+  upload(device: GPUDevice) {
+    if (!this.bytes) return 0;
+    const buffer = !this.buffer || this.buffer.size < this.bytes || this.moved ? this.renew(device) : this.buffer;
+    const { blocks } = this, records = hitRecords(device);
+    let bytes = 0, most = 0;
+    for (let i = 0; i < blocks.length;) {
+      const first = blocks[i];
+      if (first.deviceOnly) first.dirty = false;
+      if (!first.dirty) {
+        i++;
+        continue;
+      }
+      // Neighbours that have changed go in one write, with a short hole between them.
+      let next = i + 1, end = first.offset + first.length;
+      for (; next < blocks.length; next++) {
+        const b = blocks[next];
+        if (!b.dirty || b.deviceOnly || b.offset - end >= 256 || b.offset + b.length - first.offset > together) break;
+        end = b.offset + b.length;
+      }
+      const words = (end - first.offset) * 4;
+      most = Math.max(most, words);
+      if (this.staged.length < words) this.staged = new Uint32Array(words);
+      for (let k = i; k < next; k++) this.encode(blocks[k], this.staged, (blocks[k].offset - first.offset) * 4, records);
+      device.queue.writeBuffer(buffer, first.offset * 16, this.staged, 0, words);
+      bytes += words * 4;
+      // A canceled draw leaves the rest for the next one.
+      for (; i < next; i++) {
+        blocks[i].dirty = false;
+        blocks[i].from = blocks[i].offset;
+      }
+    }
+    if (this.staged.length > 4 * most) this.staged = new Uint32Array(most);
     return bytes;
   }
 
@@ -159,7 +183,8 @@ export abstract class TriangleTable<T extends TriangleBlock> {
     this.blocks.length = 0;
     this.buffer?.destroy();
     this.buffer = undefined;
-    this.data = new Uint32Array(0);
+    this.staged = new Uint32Array(0);
+    this.moved = false;
     this.end = 0;
     this.frame++;
   }

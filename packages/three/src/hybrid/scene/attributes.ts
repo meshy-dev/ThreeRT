@@ -236,9 +236,8 @@ export class HitAttributes extends TriangleTable<Slot> {
     return b;
   }
 
-  protected encode(b: Slot, data: Uint32Array) {
+  protected encode(b: Slot, data: Uint32Array, at: number) {
     const out = new Float32Array(data.buffer,data.byteOffset,data.length);
-    const at = b.offset*4;
     data.set(b.channels,at);
     let cursor = 1+b.inputs.length;
     data[at+3] = 0;

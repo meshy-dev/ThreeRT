@@ -223,15 +223,15 @@ export class HitCorners extends TriangleTable<CornerSlot> {
     return b;
   }
 
-  protected encode(b: CornerSlot, data: Uint32Array, records?: HitRecords) {
+  protected encode(b: CornerSlot, data: Uint32Array, at: number, records?: HitRecords) {
     const step = b.stride * 4;
-    if (b.wire) encodeEdges(b.geometry,data,b.offset*4+step-4,step);
-    if (b.color) encodeColors(b.geometry, b.color, data, b.offset * 4, step, records);
-    if (b.uv) encodeUV(b.geometry, b.uv, b.base, data, (b.offset + Number(b.colored)) * 4, step, records);
+    if (b.wire) encodeEdges(b.geometry,data,at+step-4,step);
+    if (b.color) encodeColors(b.geometry, b.color, data, at, step, records);
+    if (b.uv) encodeUV(b.geometry, b.uv, b.base, data, at + 4*Number(b.colored), step, records);
     // UV and tint are static prototype data. The face dispatch rewrites
     // the tangent and wire metrics independently for each deformed copy.
-    const base = b.offset*4, words = b.length*4/b.copies;
-    for (let i=1;i<b.copies;i++) data.copyWithin(base+i*words,base,base+words);
+    const words = b.length*4/b.copies;
+    for (let i=1;i<b.copies;i++) data.copyWithin(at+i*words,at,at+words);
   }
 }
 

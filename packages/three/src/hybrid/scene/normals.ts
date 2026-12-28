@@ -79,7 +79,7 @@ export class HitNormals extends TriangleTable<Slot> {
     return b;
   }
 
-  protected encode(b: Slot, data: Uint32Array, records?: HitRecords) {
-    write(b.geometry, data, b.offset * 4, records);
+  protected encode(b: Slot, data: Uint32Array, at: number, records?: HitRecords) {
+    write(b.geometry, data, at, records);
   }
 }

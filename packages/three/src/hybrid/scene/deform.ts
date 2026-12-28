@@ -474,11 +474,12 @@ class Deformed extends DrawnVertices {
   register(hit: Hit) {
     // A visibility-only group can follow a shaded group on the same mesh.
     this.normal ??= hit.normal;
+    // Records that are written again have the shape without its pose.
+    if (hit.normal?.dirty || hit.attr?.dirty) this.facesDirty = true;
     // The face shader fills all four words for posed normals and for flat
     // faces. Only local vertex programs with CPU normals need the old xyz.
     if (hit.normal && hit.normal.geometry === this.geometry &&
         (this.resultWidth > 3 || !this.geometry.hasAttribute("normal"))) {
-      this.facesDirty ||= hit.normal.dirty;
       hit.normal.deviceOnly = true;
     }
     const a=hit.attr;
@@ -1011,8 +1012,7 @@ export class DeformationPass {
     }
   }
 
-  // Run after table growth / writes, before visibility. A global upload
-  // may include a gap containing a live GPU-written triangle range.
+  // Run after table growth / writes, before visibility.
   updateFaces(encoder: GPUCommandEncoder, hits: { normals: HitNormals; corners: HitCorners }) {
     const {device} = this;
     const original = this.bytes, before = this.inputs.bytes;
@@ -1059,8 +1059,7 @@ export class DeformationPass {
       }
       const cached = d.faceGroup;
       if (!d.facesDirty && cached?.buffers[2] === hits.normals.buffer &&
-          (d.normal.deviceOnly || !hits.normals.uploaded) &&
-          (!corners || (cached.buffers[4] === hits.corners.buffer && !hits.corners.uploaded))) continue;
+          (!corners || cached.buffers[4] === hits.corners.buffer)) continue;
       const key = faceKey(textured,wire,!!colors);
       const kernel = this.kernels.get(key) ?? this.kernels.add(key,faceShader(textured,wire,!!colors));
       const buffers = kernel.resources({ positions: d.buffer, indices: d.indices, normals: hits.normals.buffer, info: d.faceInfo,
