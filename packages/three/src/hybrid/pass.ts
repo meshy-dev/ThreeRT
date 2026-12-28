@@ -10,7 +10,7 @@ import { viewShaders } from "./view-shaders.ts";
 import { Light as SceneLight } from "./view/light.ts";
 import { ViewParams, writeCamera, writeSettings, writeStillLamps } from "./view/view.ts";
 import { HitQueue, type QueueFrame, type RayCells } from "./tracing/hit-queue.ts";
-import { probeCells } from "./lighting/probes.ts";
+import { probeCells, probeSpacing } from "./lighting/probes.ts";
 import { CutoutCells } from "./tracing/cutouts.ts";
 import { directPlan, type FramePlan } from "./view/frame-plan.ts";
 import { Reconstruction, type DisplayPlan } from "./upscaling/reconstruction.ts";
@@ -438,6 +438,7 @@ export class VisibilityPass {
       oneSided: !!this.rays.supportsSides,
       radianceLibrary: this.rays.radianceLibrary,
       grid: plan.rays.grid,
+      probeSpacing: probeSpacing(this.samplingPlan),
       signals,
       bounces: Math.max(1, this.samplingPlan.bounces),
       motion: !!this.temporal,
@@ -478,7 +479,7 @@ export class VisibilityPass {
   private queuedCells({ rays: { spread, grid } }: FramePlan, width: number, height: number, probes: boolean): RayCells[] {
     const samples = (probes ? 0 : raysOf(this.diffuseRays, spread.diffuse)) + raysOf(this.most.reflectionRays, spread.reflection);
     const receivers = { width: Math.ceil(width / grid.receivers), height: Math.ceil(height / grid.receivers), samples: Math.max(samples, 1) };
-    return probes ? [receivers, probeCells(width, height)] : [receivers];
+    return probes ? [receivers, probeCells(width, height, probeSpacing(this.samplingPlan))] : [receivers];
   }
 
   /** The features that the view gets, or nothing if it has no room for the rays. */

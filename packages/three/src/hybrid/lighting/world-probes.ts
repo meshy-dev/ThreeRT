@@ -18,6 +18,7 @@ export interface WorldPlan {
   /** Directions along each side of the square that holds them. */
   resolution: number;
   capacity: number;
+  /** One that sends a quarter of its rays counts for a quarter. */
   probesPerFrame: number;
   /** Probes in a frame at the most, when many are new. */
   maxTraces: number;
@@ -25,16 +26,19 @@ export interface WorldPlan {
   sphere: number;
   /** Whoever asks for a probe also tells which directions matter, and the others get fewer rays. */
   guided: boolean;
+  /** A guided probe sends all of its rays within this many metres, and a quarter of them farther away. */
+  near: number;
 }
 
 /** For the probes on the visible surfaces. */
 export const surfaceWorld: WorldPlan = {
   name: "World", levels: 4, grid: 48, extent: 25, resolution: 32, capacity: 1 << 14, probesPerFrame: 150, maxTraces: 2752,
-  sphere: 1.5, guided: true,
+  sphere: 1.5, guided: true, near: 40,
 };
+/** As many of them in a frame, so that their light comes no later, and each with a quarter of the rays. */
+export const coarseWorld: WorldPlan = { ...surfaceWorld, probesPerFrame: surfaceWorld.probesPerFrame / 4, near: 0 };
 
 const idleFrames = 8;
-const nearby = 40; // full resolution within this many metres
 const buckets = 16;
 /** In this order. Their labels have the name of the plan. */
 const passes = {
@@ -113,7 +117,7 @@ export class WorldProbes {
 }
 
 export function worldWGSL(plan: WorldPlan) {
-  const { name, levels, grid, extent, resolution, capacity, probesPerFrame, maxTraces, sphere, guided } = plan;
+  const { name, levels, grid, extent, resolution, capacity, probesPerFrame, maxTraces, sphere, guided, near } = plan;
   const { cells, texels } = sizesOf(plan);
   return /* wgsl */ `
 struct WorldProbe {
@@ -251,7 +255,7 @@ fn seat${name}(@builtin(global_invocation_id) id: vec3u) {
     worldTable.probes[i] = WorldProbe(place, level + 1u, params.clock, 0u, 0u, 0u);
     atomicStore(&worldTable.grid[slot], i + 2u);
   }
-  let cost = ${guided ? `select(1u, 4u, distance(worldPosition(place, level), worldEye()) < ${nearby}.0)` : "1u"};
+  let cost = ${guided ? `select(1u, 4u, distance(worldPosition(place, level), worldEye()) < ${near}.0)` : "1u"};
   var bucket = 0u;
   let traced = worldTable.probes[i].traced;
   if (traced == 0u) { atomicAdd(&worldTable.fresh, 1u); }
@@ -409,7 +413,7 @@ fn worldLight(p: vec3f, d: vec3f, level: u32) -> vec4f {
 `;
 }
 
-export function worldTraceWGSL({ name, resolution, guided }: WorldPlan) {
+export function worldTraceWGSL({ name, resolution, guided, near }: WorldPlan) {
   return /* wgsl */ `
 // What a short ray finds beyond its end.
 var<private> pathStart: vec3f;
@@ -437,8 +441,9 @@ ${guided ? `  let tile = worldTable.tiles[group.x];
 `}  let place = worldTable.probes[i].place;
   let level = worldTable.probes[i].level - 1u;
   let texel = ${guided ? "vec2u(tile & 3u, (tile >> 2u) & 3u)" : `vec2u(tile % ${resolution / 8}u, tile / ${resolution / 8}u)`} * 8u + vec2u(lane & 7u, lane >> 3u);
-  // At half resolution a ray still aims at the centre of a full texel, so a later turn finds the same light.
-  let uv = select((vec2f(texel) + 0.25) / ${resolution / 2}.0, (vec2f(texel) + 0.5) / ${resolution}.0, whole);
+  // Each stands for four texels, and aims at the middle of them. If a later turn can send all four, it aims at the
+  // centre of one, so that this turn finds the same light.
+  let uv = select((vec2f(texel) + ${near ? 0.25 : 0.5}) / ${resolution / 2}.0, (vec2f(texel) + 0.5) / ${resolution}.0, whole);
   beginPath(vec2u(i, texel.y * ${resolution}u + texel.x), 0u, false, 1.0, true);
   pathFrom = worldStart(level);
   pathStops = true;

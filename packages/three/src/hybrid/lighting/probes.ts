@@ -14,15 +14,19 @@ import type { ViewRecording } from "../view/recording.ts";
 import type { QueueFrame, RayCells } from "../tracing/hit-queue.ts";
 import { hitQueueWGSL } from "../tracing/hit-queue-wgsl.ts";
 import { leavesProxy, rayOriginWGSL } from "./shadows.ts";
-import { surfaceWorld, worldBytes, worldPasses, WorldProbes, worldTraceWGSL, worldWGSL } from "./world-probes.ts";
+import { coarseWorld, surfaceWorld, worldBytes, worldPasses, WorldProbes, worldTraceWGSL, worldWGSL } from "./world-probes.ts";
 
 // Diffuse light from probes on the visible surfaces. A probe stands on one
-// pixel of every 16×16 and sends 64 rays over the sphere, more of them where
-// light came from in the last frame. Probes share their light with those
-// beside them direction by direction, and a pixel takes the light that falls on
-// its own normal from the four around it.
-export const probeSpacing = 16;
-const spacing = probeSpacing;
+// pixel of every 16×16, or of every 32×32 with diffuse rays at half resolution.
+// It sends 64 rays over the sphere, more of them where light came from in the
+// last frame. Probes share their light with those beside them direction by
+// direction, and a pixel takes the light that falls on its own normal from the
+// four around it.
+const closest = 16;
+/** Pixels from one probe to the next, the same in every frame of a renderer. */
+export const probeSpacing = ({ rays }: FeatureSetup["plan"]) => closest * rays.own.grid.diffuse;
+/** Where the probes of the view stand farther apart, those in the world send fewer rays. */
+const worldOf = (spacing: number) => spacing > closest ? coarseWorld : surfaceWorld;
 const resolution = 8;
 const texels = resolution * resolution;
 const extraSamples = 8;
@@ -40,49 +44,51 @@ const queuedPasses = { shadeProbes: "shade probe hits", gatherProbes: "probe lig
 const headBytes = 48;
 const slotBytes = 2 * 32 + 7 * 16 + 4 * texels * 8 + 4 * (2 + extraSamples + 9 + 2 + 3);
 // A pixel lies between the probes of four tiles, so there are two each way at least.
-const tilesOf = (width: number, height: number) => Math.max(Math.ceil(width / spacing), 2) * Math.max(Math.ceil(height / spacing), 2);
+const tilesOf = (width: number, height: number, spacing: number) => Math.max(Math.ceil(width / spacing), 2) * Math.max(Math.ceil(height / spacing), 2);
 
 // Half as many again can be added where the even ones miss a surface.
-const mostOf = (width: number, height: number) => Math.ceil(tilesOf(width, height) * 1.5);
-const bytesOf = (width: number, height: number) => headBytes + mostOf(width, height) * slotBytes;
+const mostOf = (width: number, height: number, spacing: number) => Math.ceil(tilesOf(width, height, spacing) * 1.5);
+const bytesOf = (width: number, height: number, spacing: number) => headBytes + mostOf(width, height, spacing) * slotBytes;
 /** The probes as cells of the queue. */
-export const probeCells = (width: number, height: number): RayCells => ({ width: mostOf(width, height), height: 1, samples: texels });
+export const probeCells = (width: number, height: number, spacing: number): RayCells => ({ width: mostOf(width, height, spacing), height: 1, samples: texels });
 
 export class ScreenProbes implements Feature {
   /** This table and the one of the world probes, and the movement of what a ray hits. */
   static readonly tables = 3;
 
-  static create({ device, options, diffuse }: FeatureSetup) {
-    return diffuse && options.screenProbes !== false ? new ScreenProbes(device) : undefined;
+  static create({ device, options, plan, diffuse }: FeatureSetup) {
+    return diffuse && options.screenProbes !== false ? new ScreenProbes(device, probeSpacing(plan)) : undefined;
   }
 
   static shaders(view: ViewProgram): EffectShader[] {
     return [{ label: "probes", code: probeRaysWGSL(view),
-      passes: { ...passes, ...(view.materialBinning && queuedPasses), ...worldPasses(surfaceWorld) } }];
+      passes: { ...passes, ...(view.materialBinning && queuedPasses), ...worldPasses(worldOf(view.probeSpacing)) } }];
   }
 
   private readonly device: GPUDevice;
+  private readonly spacing: number;
   private readonly world: WorldProbes;
   private buffer?: GPUBuffer;
   private indirect?: GPUBuffer;
 
-  constructor(device: GPUDevice) {
+  constructor(device: GPUDevice, spacing: number) {
     this.device = device;
-    this.world = new WorldProbes(device, surfaceWorld);
+    this.spacing = spacing;
+    this.world = new WorldProbes(device, worldOf(spacing));
   }
 
   wanted() { return true; }
 
   allowed({ buffers, limits, width, height, stats }: FeatureView, { radianceCache }: FeatureSwitches) {
     const fits = buffers + RadianceCache.tables + ScreenProbes.tables <= limits.maxStorageBuffersPerShaderStage &&
-      Math.max(worldBytes, bytesOf(width, height)) <= Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+      Math.max(worldBytes, bytesOf(width, height, this.spacing)) <= Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
     stats.screenProbesReason = !radianceCache ? "radiance-cache" : fits ? null : "storage-limit";
     return !stats.screenProbesReason;
   }
 
   /** The tables, with what the last frame left in them. */
   begin({ graph, width, height }: ViewRecording) {
-    const size = bytesOf(width, height);
+    const size = bytesOf(width, height, this.spacing);
     if (this.buffer?.size !== size) {
       this.buffer?.destroy();
       this.buffer = this.device.createBuffer({ label: "ThreeRT screen probes", size,
@@ -93,7 +99,7 @@ export class ScreenProbes implements Feature {
   }
 
   record(view: ViewRecording, resources: Resources & ReturnType<ScreenProbes["begin"]>, queue?: QueueFrame) {
-    const { graph } = view, kernels = view.kernels<typeof passes & typeof queuedPasses>(), tiles = tilesOf(view.width, view.height), { probeTable } = resources;
+    const { graph } = view, kernels = view.kernels<typeof passes & typeof queuedPasses>(), tiles = tilesOf(view.width, view.height, this.spacing), { probeTable } = resources;
     const count = graph.import("probe count", this.indirect!);
     graph.addClear(probeTable, 0, 16);
     for (const [name, size] of steps) {
@@ -132,7 +138,7 @@ fn probeShare(rough: f32) -> f32 { return 1.0 - saturate((0.4 - rough) * 10.0); 
 `;
 
 /** The light of the probes at a pixel, for whoever takes it. */
-export const probeLookupWGSL = /* wgsl */ `
+export const probeLookupWGSL = (view: ViewProgram) => /* wgsl */ `
 ${directionsWGSL()}
 struct Probe {
   // A negative depth means that nothing here takes light.
@@ -162,12 +168,13 @@ struct ProbeTable {
   slots: array<ProbeSlot>,
 }
 @group(0) var<storage, read_write> probeTable: ProbeTable;
+const PROBE_SPACING = ${view.probeSpacing}u;
 const PROBE_FAR = 65504.0;
 const PROBE_LEAST = 0.01;
 const PROBE_DEPTH_WEIGHT = -10000.0;
 
 fn probeNow() -> u32 { return params.frame & 1u; }
-fn probeGrid() -> vec2u { return max((textureDimensions(depth) + ${spacing - 1}u) / ${spacing}u, vec2u(2u)); }
+fn probeGrid() -> vec2u { return max((textureDimensions(depth) + PROBE_SPACING - 1u) / PROBE_SPACING, vec2u(2u)); }
 fn probeNoise(v: vec3u) -> vec2u {
   var p = v * 1664525u + 1013904223u;
   p.x += p.y * p.z; p.y += p.z * p.x; p.z += p.x * p.y;
@@ -177,7 +184,7 @@ fn probeNoise(v: vec3u) -> vec2u {
 fn probeSequence(i: u32, count: u32, seed: vec2u) -> vec2f {
   return vec2f(fract(f32(i) / f32(count) + f32(seed.x) / 65536.0), f32((reverseBits(i) >> 16u) ^ seed.y) / 65536.0);
 }
-fn probeJitter(frame: u32) -> vec2u { return vec2u(probeSequence(frame % 8u, 8u, vec2u(0)) * ${spacing}.0); }
+fn probeJitter(frame: u32) -> vec2u { return vec2u(probeSequence(frame % 8u, 8u, vec2u(0)) * f32(PROBE_SPACING)); }
 
 // The cosine lobe around a normal.
 fn probeLobe(n: vec3f) -> array<f32, 9> {
@@ -197,7 +204,7 @@ fn probeOnPixel(p: vec2i, size: vec2u) -> Probe {
 fn probeTile(index: u32, probe: Probe) -> vec2u {
   let grid = probeGridNow();
   if (index < grid.x * grid.y) { return vec2u(index % grid.x, index / grid.x); }
-  return (probePixel(probe) - probeJitter(params.frame)) / ${spacing}u;
+  return (probePixel(probe) - probeJitter(params.frame)) / PROBE_SPACING;
 }
 fn probeGridNow() -> vec2u { return probeTable.views[probeNow()].size; }
 fn probePixel(probe: Probe) -> vec2u { return vec2u(probe.pixel & 0xffffu, probe.pixel >> 16u); }
@@ -206,9 +213,9 @@ struct ProbeCorners { tile: vec2u, weights: vec4f, fallback: vec4f }
 fn probeCorners(p: vec2f, offset: vec2f, at: Probe, size: vec2u) -> ProbeCorners {
   let grid = probeGrid();
   let coordinate = vec2u(clamp(p - vec2f(probeJitter(params.frame)) + offset, vec2f(0), vec2f(size) - 1.0));
-  let tile = min(coordinate / ${spacing}u, grid - 2u);
+  let tile = min(coordinate / PROBE_SPACING, grid - 2u);
   // Nothing stands beyond the last probe: what lies there has its light.
-  let t = min((vec2f(coordinate) - vec2f(tile * ${spacing}u) + 1.0) / ${spacing + 2}.0, vec2f(1));
+  let t = min((vec2f(coordinate) - vec2f(tile * PROBE_SPACING) + 1.0) / f32(PROBE_SPACING + 2u), vec2f(1));
   let area = vec4f((1.0 - t.y) * (1.0 - t.x), (1.0 - t.y) * t.x, t.y * (1.0 - t.x), t.y * t.x);
   var close = vec4f(0);
   var loosely = vec4f(0);
@@ -227,7 +234,7 @@ fn probeCorners(p: vec2f, offset: vec2f, at: Probe, size: vec2u) -> ProbeCorners
 fn probeAddedWeight(p: vec2f, at: Probe, other: Probe) -> vec2f {
   let gap = dot(other.position - at.position, at.normal) / at.depth;
   let away = abs(vec2f(probePixel(other)) - p);
-  let corner = 1.0 - saturate(min(away.x, away.y) / ${spacing}.0);
+  let corner = 1.0 - saturate(min(away.x, away.y) / f32(PROBE_SPACING));
   return exp2(vec2f(1.0, 0.1) * PROBE_DEPTH_WEIGHT * gap * gap) * corner;
 }
 
@@ -235,7 +242,7 @@ struct ProbeSet { index: vec4u, weights: vec4f }
 fn probesAround(p: vec2i, at: Probe, size: vec2u) -> ProbeSet {
   // Move the lookup by up to a probe, on the same plane. The history averages the grid away.
   let width = mix(1.0, 0.5, saturate((at.depth - 5.0) / 5.0));
-  let shift = (progressivePoint(0u, 1u, vec2u(p), 45u) * 2.0 - 1.0) * ${spacing}.0 * width;
+  let shift = (progressivePoint(0u, 1u, vec2u(p), 45u) * 2.0 - 1.0) * f32(PROBE_SPACING) * width;
   let moved = vec2i(clamp(vec2f(p) + shift, vec2f(0), vec2f(size) - 1.0));
   var offset = vec2f(0);
   let z = textureLoad(depth, moved, 0);
@@ -358,7 +365,7 @@ fn placeProbes(@builtin(global_invocation_id) id: vec3u) {
   let grid = probeGrid();
   if (id.x >= grid.x * grid.y) { return; }
   let tile = vec2u(id.x % grid.x, id.x / grid.x);
-  let p = min(tile * ${spacing}u + probeJitter(params.frame), size - 1u);
+  let p = min(tile * PROBE_SPACING + probeJitter(params.frame), size - 1u);
   probeTable.slots[id.x].probes[probeNow()] = probeOnPixel(vec2i(p), size);
   atomicStore(&probeTable.slots[id.x].mask, 0u);
   atomicStore(&probeTable.slots[id.x].added, 0u);
@@ -367,8 +374,8 @@ fn placeProbes(@builtin(global_invocation_id) id: vec3u) {
 // Eight more pixels of every tile. Those that no probe covers may get their own.
 fn probeSample(tile: vec2u, i: u32) -> vec2u {
   let frame = params.frame % 8u;
-  let offset = vec2u(probeSequence(i, ${extraSamples}u, probeNoise(vec3u(tile, frame))) * ${spacing}.0);
-  return tile * ${spacing}u + probeJitter(frame) + min(offset, vec2u(${spacing - 1}u));
+  let offset = vec2u(probeSequence(i, ${extraSamples}u, probeNoise(vec3u(tile, frame))) * f32(PROBE_SPACING));
+  return tile * PROBE_SPACING + probeJitter(frame) + min(offset, vec2u(PROBE_SPACING - 1u));
 }
 @compute @workgroup_size(64)
 fn markProbes(@builtin(global_invocation_id) id: vec3u) {
@@ -394,7 +401,7 @@ fn spawnProbes(@builtin(global_invocation_id) id: vec3u) {
   let p = probeSample(vec2u(index % grid.x, index / grid.x), own);
   let at = probeOnPixel(vec2i(p), size);
   let coordinate = vec2u(clamp(vec2f(p) - vec2f(probeJitter(params.frame)), vec2f(0), vec2f(size) - 1.0));
-  let first = min(coordinate / ${spacing}u, grid - 2u);
+  let first = min(coordinate / PROBE_SPACING, grid - 2u);
   // An earlier sample may cover this one already.
   var weights = vec4f(0);
   for (var i = 0u; i < 4u; i++) {
@@ -434,7 +441,7 @@ fn surveyProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_i
   let probe = probeTable.slots[group.x].probes[probeNow()];
   let cell = vec2u(lane % 8u, lane / 8u);
   let center = all(cell == vec2u(4u));
-  var offset = ((vec2f(cell) + 0.5) / 8.0 * 2.0 - 1.0) * ${spacing}.0;
+  var offset = ((vec2f(cell) + 0.5) / 8.0 * 2.0 - 1.0) * f32(PROBE_SPACING);
   if (center) { offset = vec2f(0); }
   let p = vec2i(clamp(vec2f(probePixel(probe)) + 0.5 + offset, vec2f(0), vec2f(size) - 1.0));
   surveyedPixels[lane] = vec2u(0);
@@ -577,7 +584,7 @@ fn probeBefore(probe: Probe, texel: u32) -> f32 {
   let frame = params.frame;
   var sum = vec4f(0);
   if (params.hasPreviousView != 0u && old.stamp == frame && all(old.size == probeGrid()) && all(at >= vec2f(-0.5)) && all(at <= size + 0.5)) {
-    let first = (at - vec2f(probeJitter(frame + 7u)) - 0.5) / ${spacing}.0;
+    let first = (at - vec2f(probeJitter(frame + 7u)) - 0.5) / f32(PROBE_SPACING);
     for (var i = 0u; i < 4u; i++) {
       let tile = vec2u(clamp(first + vec2f(vec2u(i & 1u, i >> 1u)), vec2f(0), vec2f(old.size) - 1.0));
       let index = tile.y * old.size.x + tile.x;
@@ -591,7 +598,7 @@ fn probeBefore(probe: Probe, texel: u32) -> f32 {
     // The world probes fill in what no probe of that frame knows.
     let level = worldLevel(probe.position);
     if (level >= ${surfaceWorld.levels}u) { return 1.0; }
-    let inside = progressivePoint(0u, 1u, vec2u(probePixel(probe) / ${spacing}u), 41u);
+    let inside = progressivePoint(0u, 1u, vec2u(probePixel(probe) / PROBE_SPACING), 41u);
     let d = probeDirection((vec2f(vec2u(texel % ${resolution}u, texel / ${resolution}u)) + inside) / ${resolution}.0);
     light += worldLight(probe.position, d, level).rgb * (1.0 - sum.w / 4.0);
   }
@@ -769,9 +776,9 @@ ${probeCountWGSL}
 @group(0) var lastGloss: texture_2d<f32>;
 ${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}
-${probeLookupWGSL}
-${worldWGSL(surfaceWorld)}
-${worldTraceWGSL(surfaceWorld)}
+${probeLookupWGSL(view)}
+${worldWGSL(worldOf(view.probeSpacing))}
+${worldTraceWGSL(worldOf(view.probeSpacing))}
 ${passesWGSL}
 ${leavesProxy(view) ? rayOriginWGSL(view.origins, view.proxyTolerance) : ""}
 ${traceWGSL(leavesProxy(view))}
@@ -813,7 +820,7 @@ export const glossHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
   age: "params.diffuseAge",
   format: "rgba16float",
   blend: /* wgsl */ `
-${probeLookupWGSL}
+${probeLookupWGSL(view)}
 ${probeBlendWGSL}
 fn blend(p: vec2i, q: vec2i, size: vec2u, motion: vec4f, last: vec4f) -> vec4f {
   let light = textureLoad(signalIn,p,0);

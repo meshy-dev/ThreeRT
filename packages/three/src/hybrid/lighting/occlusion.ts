@@ -6,7 +6,6 @@ import { historyWGSL } from "./history-filter.ts";
 import { cellTraces, cellWGSL, pixelsWGSL } from "../view/pixels.ts";
 import { rayBudget, tally } from "../view/sampling.ts";
 import { rayOriginWGSL, startsLate } from "./shadows.ts";
-import { probeSpacing } from "./probes.ts";
 import { MOVERS_ANYWHERE, moverCapacity, stillLampCapacity } from "../view/view.ts";
 import type { ViewProgram } from "../view/program.ts";
 
@@ -34,7 +33,7 @@ fn ambient(origin: vec3f, normal: vec3f, cell: vec2u, count: u32, radius: f32) -
 const reachWGSL = (view: ViewProgram) => /* wgsl */ `
 fn occlusionReach(world: vec4f, size: vec2u) -> f32 {
   ${view.screenProbes ? `let halfPixel = abs(world.w) * length(params.worldFromClip[1].xyz) / f32(size.y);
-  return min(params.occlusionRadius, halfPixel * ${probeSpacing}.0);` : "return params.occlusionRadius;"}
+  return min(params.occlusionRadius, halfPixel * ${view.probeSpacing}.0);` : "return params.occlusionRadius;"}
 }
 `;
 const ambientQuery = (candidates: boolean, start?: string) =>

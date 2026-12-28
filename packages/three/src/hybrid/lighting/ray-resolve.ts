@@ -124,7 +124,7 @@ ${bounce || interleavedGI ? `@group(0) var diffuseIn: texture_2d<f32>;
 ${bounce ? `@group(0) var specularIn: texture_2d<f32>;
 @group(0) var specularOut: texture_storage_2d<rgba16float, write>;` : ""}
 ${slotsWGSL(lightSlots, view.stillOcclusion)}
-${probes ? probeLookupWGSL : ""}
+${probes ? probeLookupWGSL(view) : ""}
 ${filterReflections ? lightRangeWGSL : ""}
 ${interleavedAO ? sparseTapsWGSL(interleavedGI) : ""}
 ${sameSurfaceWGSL}

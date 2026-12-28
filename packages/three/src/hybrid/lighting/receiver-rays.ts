@@ -231,7 +231,7 @@ ${pixelsWGSL(view)}
 ${leaves ? rayOriginWGSL(view.origins, view.proxyTolerance) : ""}
 ${view.counters ? counterWGSL : ""}
 ${radianceCache ? radianceWGSL(view) : ""}
-${probes ? probeLookupWGSL : ""}
+${probes ? probeLookupWGSL(view) : ""}
 ${thin ? thinDeclarations : ""}
 ${reflectionLimitWGSL(probes)}
 // The emitter draw must not reuse the GGX pair.

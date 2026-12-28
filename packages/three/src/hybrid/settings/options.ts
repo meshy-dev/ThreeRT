@@ -148,7 +148,8 @@ export interface HybridOptions {
    * pixel, and the samples of a cell are spread over its pixels. */
   rayScale?: 1 | 0.5;
   /** Overrides relative to the primary view. Shadows and AO share one visibility mask, whose scale every quality preset
-   * sets to 1. Sample counts are for each cell of the grid. */
+   * sets to 1. Sample counts are for each cell of the grid. Screen probes stand 16 pixels apart with diffuse rays at
+   * full rate and 32 pixels otherwise, where those in the world send fewer rays too. */
   shadowRayScale?: 1 | 0.5;
   diffuseRayScale?: 1 | 0.5;
   reflectionRayScale?: 1 | 0.5;

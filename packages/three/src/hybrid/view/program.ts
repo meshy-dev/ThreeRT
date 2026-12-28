@@ -72,6 +72,8 @@ export interface ViewProgram extends VisibilityVariant {
   oneSided: boolean;
   radianceLibrary: string;
   grid: RayGrid;
+  /** Pixels from one screen probe to the next. */
+  probeSpacing: number;
   signals: SignalPlan;
   bounces: number;
   /** The motion of every pixel is known. */

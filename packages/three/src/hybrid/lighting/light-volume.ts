@@ -28,7 +28,7 @@ const directions = 3;
 
 const airWorld: WorldPlan = {
   name: "Air", levels: 3, grid: 24, extent: 25, resolution: 8, capacity: 1 << 14, probesPerFrame: 100, maxTraces: 2752,
-  sphere: 10, guided: false,
+  sphere: 10, guided: false, near: 0,
 };
 const rayPasses = { ...worldPasses(airWorld), lightCells: "cell rays" };
 const cellPasses = {
