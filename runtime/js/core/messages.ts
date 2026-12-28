@@ -11,23 +11,26 @@ const needsOne = (what: string, there: number) => {
   if (!there) throw new TypeError(`Failed to execute '${what}': 1 argument required, but only 0 present.`);
 };
 
-/** What is named to be handed over, as a list or in `{ transfer }`. */
-function transferred(options: any): readonly unknown[] {
-  if (options === undefined || options === null) return [];
-  if (typeof options !== "object" && typeof options !== "function") throw new TypeError("The provided value cannot be converted to a sequence.");
-  return [...(Symbol.iterator in options ? options : options.transfer ?? [])];
-}
+const isOptions = (v: any): boolean => v === undefined || v === null || typeof v === "object" || typeof v === "function";
 
 /** What arrives of a message, and the ports that were handed over with it. */
-function sent(message: unknown, transfer: readonly unknown[]) {
+function sent(message: unknown, handed: Iterable<unknown> = []) {
+  const transfer = [...handed];
   if (!transfer.length) return { data: copy(message), ports: [] };
   const parts = serialize(message, transfer), ports = parts.held.map(end => new MessagePort(end as End));
   return { data: deserialize(parts, ports), ports };
 }
 
+function deliver(to: EventTarget, message: MessageEventInit<unknown> | ReturnType<typeof sent>) {
+  const event = new MessageEvent("message", message);
+  // (An event that is made without data has null. One that was sent `undefined` has that.)
+  (event as { data: unknown }).data = message.data;
+  to.dispatchEvent(event);
+}
+
 export function structuredClone<T>(value: T, options?: StructuredSerializeOptions): T {
   needsOne("structuredClone' on 'Window", arguments.length);
-  return sent(value, [...options?.transfer ?? []]).data;
+  return sent(value, options?.transfer).data;
 }
 
 /** One end of a channel. A port that is handed over leaves its end, with what has not been read, to a new one. */
@@ -53,7 +56,7 @@ class End {
     setTimeout(() => {
       const { port } = this;
       if (port?.[HELD] !== this || !this.waiting.length) return;
-      port.dispatchEvent(new MessageEvent("message", this.waiting.shift()));
+      deliver(port, this.waiting.shift()!);
     }, 0);
   }
 }
@@ -67,9 +70,10 @@ export class MessagePort extends EventTarget {
     if (!(end instanceof End)) throw new TypeError("Failed to construct 'MessagePort': Illegal constructor");
     this[HELD] = end;
   }
-  postMessage(message: any, options?: Transferable[] | StructuredSerializeOptions) {
+  postMessage(message: any, options?: any) {
     needsOne("postMessage' on 'MessagePort", arguments.length);
-    const transfer = transferred(options), far = this[HELD]?.far;
+    const handed = isOptions(options) && !options?.[Symbol.iterator] ? options?.transfer : options;
+    const transfer: unknown[] = [...handed ?? []], far = this[HELD]?.far;
     if (transfer.includes(this)) throw new DOMException("A port cannot be sent through itself.", "DataCloneError");
     const goes = sent(message, transfer);
     // (With the other end among what it sends, nobody is left to read it.)
@@ -119,7 +123,7 @@ export class BroadcastChannel extends EventTarget {
     for (const channel of same) {
       if (channel === this) continue;
       const own = copy(data);
-      setTimeout(() => { if (names.get(this.name)?.has(channel)) channel.dispatchEvent(new MessageEvent("message", { data: own, origin })); }, 0);
+      setTimeout(() => { if (names.get(this.name)?.has(channel)) deliver(channel, { data: own, origin }); }, 0);
     }
   }
   close() {
@@ -135,13 +139,13 @@ defineHandlers(BroadcastChannel.prototype, ["message", "messageerror"]);
 export function postMessage(message: any, target?: any, transfer?: Transferable[]) {
   needsOne("postMessage' on 'Window", arguments.length);
   const { origin } = g.location;
-  const options = arguments.length < 3 && (target === undefined || target === null || typeof target === "object");
+  const options = arguments.length < 3 && isOptions(target);
   const said = String(options ? target?.targetOrigin ?? "/" : target);
   let meant = said === "*" || said === "/";
   if (!meant) {
     try { meant = new URL(said).origin === origin; }
     catch { throw new DOMException(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${said}' in a call to 'postMessage'.`, "SyntaxError"); }
   }
-  const arrives = sent(message, transferred(options ? target : transfer));
-  if (meant) setTimeout(() => g.dispatchEvent(new MessageEvent("message", { ...arrives, origin, source: g })), 0);
+  const arrives = sent(message, (options ? target?.transfer : transfer) ?? undefined);
+  if (meant) setTimeout(() => deliver(g, { ...arrives, origin, source: g }), 0);
 }

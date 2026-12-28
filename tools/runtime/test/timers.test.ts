@@ -53,4 +53,11 @@ describe("timers", () => {
     assert.equal(timers.runTimers(9), false);
     assert.deepEqual([said.at(-1), wakes.at(-1)], ["late", Infinity]);
   });
+  it("do not run once what the one before left for later has cleared them", async () => {
+    const said: string[] = [];
+    timers.setTimeout(() => { said.push("first"); Promise.resolve().then(() => { timers.clearTimeout(next); timers.clearInterval(last); }); }, 1);
+    const next: number = timers.setTimeout(() => said.push("next"), 1), last: number = timers.setInterval(() => said.push("last"), 1);
+    for (let more = true; more; await null) more = timers.runTimers(1);
+    assert.deepEqual(said, ["first"]);
+  });
 });

@@ -29,11 +29,14 @@ export function clearTimeout(id: any) { if (timers.delete(Number(id))) reschedul
 export const clearInterval = clearTimeout;
 
 let due: Timer[] = [];
+const skipCleared = () => { while (due.length && !timers.has(due[0].id)) due.shift(); };
 
 /** Runs one callback that is due, and says whether another is: what the first left for later (a promise) runs before the
  *  next, which has a turn of its own, so the host calls again. Timers added meanwhile wait for the next wake. */
 export function runTimers(now: number): boolean {
   if (!due.length) due = [...timers.values()].filter((t) => t.at <= now + 0.5).sort((a, b) => a.at - b.at || a.id - b.id);
+  // (Also what the one before left for later can have cleared some.)
+  skipCleared();
   const t = due.shift();
   if (t) {
     if (t.every) t.at = Math.max(t.at + t.every, now); else timers.delete(t.id);
@@ -42,7 +45,7 @@ export function runTimers(now: number): boolean {
       else if (typeof t.fn === "string") (0, eval)(t.fn);
     } catch (e) { reportError(e); }
   }
-  while (due.length && !timers.has(due[0].id)) due.shift();
+  skipCleared();
   // (The host has forgotten when it was to wake.)
   if (due.length) sys.wakeAt(scheduled = due[0].at);
   else { scheduled = NaN; reschedule(); }

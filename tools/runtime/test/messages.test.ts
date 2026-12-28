@@ -38,6 +38,14 @@ test("a page hears what it posts to itself, each message in a turn of its own", 
     parent.postMessage({ hello: 1 }, "*");`), [[{ hello: 1 }, "http://localhost", true, true, 0, true, "", false]]);
 });
 
+test("undefined arrives as it is, and an event made without data has null", async () => {
+  assert.deepEqual(await page(`
+    const { port1, port2 } = new MessageChannel(), [a, b] = [new BroadcastChannel("x"), new BroadcastChannel("x")];
+    window.onmessage = port2.onmessage = b.onmessage = e => say(e.data === undefined);
+    postMessage(undefined); port1.postMessage(undefined); a.postMessage(undefined);
+    say(new MessageEvent("message", { data: undefined }).data);`), [null, true, true, true]);
+});
+
 test("a message goes only to the origin it is meant for", async () => {
   assert.deepEqual(await page(`
     onmessage = e => say(e.data);
@@ -97,6 +105,13 @@ test("a buffer can be handed over instead of copied", async () => {
     say(fails(() => postMessage(() => {}, "*", [kept])), fails(() => postMessage(1, "*", [kept, kept])), kept.byteLength);
     say(structuredClone(kept, { transfer: [kept] }).byteLength, kept.byteLength);`),
   [[0, 0], ["DataCloneError 25", "DataCloneError 25", "DataCloneError 25", "TypeError "], ["DataCloneError 25", "DataCloneError 25", 8], [8, 0], [[2, 3], true, 1]]);
+});
+
+test("what is handed over is named in a list, and to a window as the third argument or in its options", async () => {
+  assert.deepEqual(await page(`
+    const [a, b, c, d] = [1, 2, 3, 4].map(size => new ArrayBuffer(size)), { port1 } = new MessageChannel();
+    postMessage(1, [a]); postMessage(1, { transfer: [b] }); port1.postMessage(1, new Set([c])); port1.postMessage(1, { transfer: [d] });
+    say([a, b, c, d].map(bytes => bytes.byteLength));`), [[1, 0, 0, 0]]);
 });
 
 test("every open channel of a name hears the others, with a value of its own", async () => {
