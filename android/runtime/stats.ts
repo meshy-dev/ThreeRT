@@ -21,6 +21,9 @@ export interface Axis {
   /** For what is decided once, before the game loads it (geometry, texture sizes): the bytes each level takes. The first
    * level the device has room for is chosen, after the axes before it have taken theirs, and stays. */
   needs?:readonly number[];
+  /** With `needs`: the watts each level takes while the game runs at its rate. A device that cannot give them for long
+   * goes on to the next level. */
+  watts?:readonly number[];
   /** Where to start. */
   level?:number;
 }
@@ -124,13 +127,14 @@ export function installStats(g:any,post:(message:object)=>void){
     if(to!==null)give(i,to);
   };
   // What a device came to rest at, and what each step left of its stages' time, is where the game starts there the next
-  // time, instead of learning it again. Each set of axes has its own: with ray tracing and without.
+  // time, instead of learning it again. Each set of axes has its own: with ray tracing and without. So has another order in
+  // which they are given up: what was right by the old one is not by the new one.
   let memory='',rests:any;
-  const key=(axes:readonly Axis[])=>'threert.quality '+axes.filter(a=>!a.needs).map(a=>a.name+a.steps.length).join();
-  const recall=(axes:readonly Axis[]):{rate:number;levels:Record<string,number>;left?:Record<string,unknown>}|undefined=>{
+  const key=(axes:readonly Axis[],rateRank:readonly number[]=[])=>'threert.quality '+[...axes.filter(a=>!a.needs).map(a=>a.name+a.steps.length),...rateRank].join();
+  const recall=(axes:readonly Axis[],rateRank?:readonly number[]):{rate:number;levels:Record<string,number>;left?:Record<string,unknown>}|undefined=>{
     if(trial.fresh||trial.adaptive===false)return;
     try{
-      const saved=JSON.parse(g.localStorage?.getItem(key(axes))??'null');
+      const saved=JSON.parse(g.localStorage?.getItem(key(axes,rateRank))??'null');
       return saved?.levels&&typeof saved.levels==='object'?saved:undefined;
     }catch{return;}
   };
@@ -155,15 +159,17 @@ export function installStats(g:any,post:(message:object)=>void){
     const axes=next.axes.filter(a=>a.needs||typeof by[a.name]==='function');
     // The system needs some of what it calls free, and three.js holds an upload twice for a moment.
     let room=(g.ThreeRT?.memory?.available()??Infinity)*0.7;
-    const known=recall(axes);
+    // What the device can spend for as long as it runs, if its host knows.
+    const power=boot.watts||Infinity;
+    const known=recall(axes,next.rateRank);
     const start=axes.map(a=>{
-      const last=a.steps.length-1,found=a.needs?a.needs.findIndex((bytes:number)=>bytes<=room):0;
+      const last=a.steps.length-1,found=a.needs?a.needs.findIndex((bytes:number,i:number)=>bytes<=room&&(a.watts?.[i]??0)<=power):0;
       const level=Math.max(0,Math.min(last,trial.levels?.[a.name]??a.level??(a.needs?found<0?last:found:known?.levels[a.name])??0));
       if(a.needs)room-=a.needs[level]??0;
       return level;
     });
     // A device's profile can have a rate of its own (Android's boot.frameRate for a traced picture): the highest here.
-    memory=axes.some(a=>!a.needs)?key(axes):'';
+    memory=axes.some(a=>!a.needs)?key(axes,next.rateRank):'';
     const cap=boot.frameRate||Infinity,all=next.rates??[60],wanted=all.filter(fps=>fps<=cap);
     plan={rates:trial.rates??(wanted.length?wanted:[cap]),axes,
       rateRank:trial.rates?undefined:next.rateRank?.slice(all.length-wanted.length)};

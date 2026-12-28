@@ -9,7 +9,8 @@ import type { Handle, RenderGraph, Resources } from "../graph/graph.ts";
 import type { Kernel } from "../graph/shader.ts";
 import { lampDistanceWGSL } from "../materials/alpha.ts";
 
-/** An instance with cut-out casters, in a scene traced without indirect light: there the bit is free. */
+/** An instance with cut-out casters. Paths take the bit for what is solid once they have been through enough glass, so it is free where
+ * there are none, and where they pass all glass. */
 export const cutoutMask = 16;
 
 export const cutoutCellsWGSL = /* wgsl */ `
@@ -33,17 +34,18 @@ fn testAgain(cell: vec2u, width: u32) {
 }
 `;
 
-export const findCutoutsWGSL = /* wgsl */ `
+export const findCutoutsWGSL = (sides = "0u") => /* wgsl */ `
 ${lampDistanceWGSL}
 ${cutoutCellsWGSL}
 var<private> cutoutMet: bool;
 fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u32) -> vec3f {
   var query: ray_query;
   // Terminate on the first hit, skip what is not opaque.
-  rayQueryInitialize(&query, scene, RayDesc(0x84u, casterMask, 0.0, distance, origin, direction));
+  rayQueryInitialize(&query, scene, RayDesc(0x84u | ${sides}, casterMask, 0.0, distance, origin, direction));
   rayQueryProceed(&query);
   if (rayQueryGetCommittedIntersection(&query).kind != 0u) { return vec3f(0); }
-  // Any triangle of a cut-out, whether there is something of it at the hit or not.
+  // Any triangle of a cut-out, whether there is something of it at the hit or not. (A query for candidates alone, left at the first one, hangs
+  // an Adreno 740.)
   var other: ray_query;
   rayQueryInitialize(&other, scene, RayDesc(5u, ${cutoutMask}u, 0.0, distance, origin, direction));
   rayQueryProceed(&other);

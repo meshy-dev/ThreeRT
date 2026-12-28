@@ -16,11 +16,12 @@ const ABOVE = 1.25, LEAST = 0.15;
  *  Light has no such lines that a picture with that error would show. */
 const HIDDEN = 0.01;
 
-/** `ids`: the sample at each corner of all triangles, `seen`: from which sides each is seen. The function gets a vertex with
+/** `ids`: the sample at each corner of all triangles, `behind`: the same for whoever looks from behind, `seen`: from which
+ *  sides each is seen. The function gets a vertex with
  *  the error of its level, and changes the look it has by itself: the light is what arrives around it, and its colour is
  *  that of what hides it. `soup`: the corners of
  *  its own surface, whose triangles are numbered from `first` on. Of others it takes only the light. */
-export function shown(tree: Tree, world: ArrayLike<number>, ids: Uint32Array, seen: Uint8Array, light: Uint8Array, channels: number) {
+export function shown(tree: Tree, world: ArrayLike<number>, ids: Uint32Array, seen: Uint8Array, light: Uint8Array, channels: number, behind = ids) {
   const trace = tracer(tree), e = world, bright = new Float64Array(channels), color = new Float64Array(3), CORNER = 11;
   return (position: Float32Array, normal: Float32Array, o: number, error: number, to: Look, soup: Float32Array, first: number) => {
     const at = (r: number) => e[r] * position[o] + e[4 + r] * position[o + 1] + e[8 + r] * position[o + 2] + e[12 + r], along = (r: number) => e[r] * normal[o] + e[4 + r] * normal[o + 1] + e[8 + r] * normal[o + 2];
@@ -40,10 +41,10 @@ export function shown(tree: Tree, world: ArrayLike<number>, ids: Uint32Array, se
       const p = a * error, q = b * error, hit = trace(x + nx * up + ux * p + vx * q, y + ny * up + uy * p + vy * q, z + nz * up + uz * p + vz * q, -nx, -ny, -nz, 2 * up);
       if (hit.part < 0 || !(seen[hit.part] & (hit.back ? 2 : 1))) continue;
       // As much as it looks this way.
-      const w = hit.x * nx + hit.y * ny + hit.z * nz, t = 3 * hit.part, share = [w * (1 - hit.u - hit.v), w * hit.u, w * hit.v];
+      const w = hit.x * nx + hit.y * ny + hit.z * nz, t = 3 * hit.part, samples = hit.back ? behind : ids, share = [w * (1 - hit.u - hit.v), w * hit.u, w * hit.v];
       if (!(w > 0)) continue;
       all += w;
-      for (let k = 0; k < 3; k++) for (let c = 0, s = channels * ids[t + k]; c < channels; c++) bright[c] += share[k] * light[s + c] * light[s + c];
+      for (let k = 0; k < 3; k++) for (let c = 0, s = channels * samples[t + k]; c < channels; c++) bright[c] += share[k] * light[s + c] * light[s + c];
       const mine = CORNER * (t - 3 * first);
       if (!hidden || mine < 0 || mine >= soup.length) continue;
       own += w;

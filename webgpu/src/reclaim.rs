@@ -1,4 +1,4 @@
-//! Give the memory of destroyed and dropped textures back to the system (macOS).
+//! Give the memory of destroyed and dropped textures back to the system (macOS, iOS).
 //!
 //! Metal keeps a released texture's pages in the process's resource pool, where they stay in its
 //! footprint: five 2048² textures (112 MB), destroyed, never came back. Marking the contents
@@ -9,7 +9,7 @@
 //! Use: [`texture`] for each texture before destroying or dropping it, then [`arm`] once the
 //! page's batched command buffers are on the queue ([`crate::flush_writes_now`]); [`poll`] from
 //! the host's poll.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod imp {
     use objc2::{Message, rc::Retained, runtime::ProtocolObject};
     use objc2_metal::{MTLPurgeableState, MTLResource, MTLTexture};
@@ -68,7 +68,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod imp {
     pub fn texture(_: &wgpu::Texture) -> bool { false }
     pub fn arm(_: &wgpu::Queue) {}

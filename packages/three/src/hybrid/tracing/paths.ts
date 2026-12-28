@@ -1,6 +1,6 @@
 // What a ray finds: the tables of the materials at its hits, their shading, and the paths that go on from there. The
 // types, tangent normals and BSDF math come from the native GPU library.
-import { mirrorMask, traceQuery, softParticleGap } from "../materials/alpha.ts";
+import { mirrorMask, traceQuery, softParticleGap, type Candidates } from "../materials/alpha.ts";
 import { surfaceIntersection } from "./hit-queue-wgsl.ts";
 import { LAYERS } from "../scene/particles.ts";
 import { layerCapacity } from "../view/view.ts";
@@ -226,7 +226,7 @@ export interface PathLayout {
   directs: string;
   outputs: string;
   reflection: ReturnType<typeof reflectionWGSL>;
-  candidates: boolean;
+  candidates: Candidates;
   /** Other candidates than soft particles. */
   solidCandidates: boolean;
   decals: boolean;
@@ -559,7 +559,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     ${layers ? `let pathMask = select(select(4u,16u,crossings>=crossingBudget),
       select(32u,2u,crossings>=crossingBudget),sheets>=layerBudget);
     let mirrored = select(0u,${mirrorMask}u,sharp && sheets < layerBudget);` :
-      "let pathMask = select(4u,16u,crossings>=crossingBudget);"}
+      candidates === "solid" ? "let pathMask = 4u;" : "let pathMask = select(4u,16u,crossings>=crossingBudget);"}
     ${layers ? `// A blended sheet does not bend the ray. Advance tMin on the
     // original ray instead of nudging a rounded world position, which
     // can hit the same sheet twice at large distances or grazing angles.

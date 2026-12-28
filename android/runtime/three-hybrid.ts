@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
 import { installDrawingPipeline } from '../../webgpu/js/admission.ts';
-import { createExposureMeter, createMotionResolve, createWhiteBalance, enableHybridRayTracing, type RayTracingOptions } from '../../packages/three/src/hybrid.ts';
+import { createExposureMeter, createMotionResolve, createWhiteBalance, enableHybridRayTracing, rayTracingOptions, type RayTracingOptions } from '../../packages/three/src/hybrid.ts';
 import {hybridLaunchOptions} from './policy.ts';
 import {readPackageHybrid} from '../catalog/hybrid-package.ts';
 import {simplifyCharacters} from './characters.ts';
@@ -28,13 +28,12 @@ host.__hybridSettings={asked:readPackageHybrid(host.__boot?.package?.hybrid?host
 const diagnostic=!!host.__boot?.diagnostic;
 // What this device traces with, whatever the package asks for: the renderer's options only a client chooses
 // (HybridProfile.java). A desktop's page has none.
-const device=host.__boot?.tracing as RayTracingOptions&{characters?:boolean}|undefined;
-if(device){
-  const {characters,...settings}=device;
-  Object.assign(options,settings);
-}
-const characters=!!device?.characters;
-if(__DEVELOPMENT__)Object.assign(options,host.__boot?.tune);
+const {characters=false,...device}=(host.__boot?.tracing??{}) as RayTracingOptions&{characters?:boolean};
+// Settings of a measuring run, in place of everybody's: `tune` on Android (bench/USAGE.md), `tracingTrial` on an iPhone.
+const trial:RayTracingOptions={...(__DEVELOPMENT__&&typeof host.__boot?.tune==='object'?host.__boot.tune:undefined),...host.__boot?.tracingTrial};
+// `tracingLight` finds the light of a package's settings for less. A page with settings of its own gets none of it.
+Object.assign(options,device,host.__boot?.tracingLight,trial);
+const budget=Object.fromEntries((['renderScale','targetFps','minRenderPixels','frameGeneration'] as const).flatMap(name=>device[name]===undefined?[]:[[name,device[name]]]));
 // The person's ray tracing preference (docs/RAY-TRACING-SWITCH.md): off starts the project raster.
 if(host.__boot?.rayTracing===false)host.__rayTracingWanted??=false;
 // Three bounds every mesh before culling its first frame: two passes over the positions through accessor calls,
@@ -61,6 +60,9 @@ if(typeof sphere==='function'){
 }
 class WebGPURenderer extends THREE.WebGPURenderer {
   rayTracing:ReturnType<typeof enableHybridRayTracing>|undefined;
+  /** What the rays are traced with. A page that asks for settings of its own finds out here whether it got them: clients
+   * up to 0.6.12 have no such property and know the package's settings only. */
+  readonly hybridSettings:ReturnType<typeof rayTracingOptions>|undefined;
   readonly createExposureMeter=createExposureMeter;
   readonly createMotionResolve=createMotionResolve;
   readonly createWhiteBalance=createWhiteBalance;
@@ -75,12 +77,19 @@ class WebGPURenderer extends THREE.WebGPURenderer {
   setDirectSpecularVisible(visible:boolean){this.rayTracing?.setDirectSpecularVisible(visible);}
   setIndirectSpecularVisible(visible:boolean){this.rayTracing?.setIndirectSpecularVisible(visible);}
   constructor(parameters:any={}){
-    const {forceWebGL:_,...settings}=parameters;
+    // A page that knows more than its package, such as which data it loads here, gives settings that take the place of the
+    // package's. The device's methods come with those it says nothing about, and what the device can afford stays.
+    const {forceWebGL:_,hybrid,...settings}=parameters;
     super({...settings,canvas:settings.canvas??host.__threertGpuCanvas});
     // The window's pixels, as a browser page that sets no pixel ratio would not get:
     // the stage is 960×540 logical pixels, the drawable up to the client's resolution.
     this.setPixelRatio(host.devicePixelRatio||1);
-    try{this.rayTracing=enableHybridRayTracing(this,options);}
+    const asked:RayTracingOptions=hybrid?{effects:'world',...device,...hybrid,...budget,...trial}:options;
+    host.__hybridSettings.applied=asked;
+    try{
+      this.hybridSettings=rayTracingOptions(asked);
+      this.rayTracing=enableHybridRayTracing(this,asked);
+    }
     catch(error){host.__hybridError=String(error);console.warn('Hybrid ray tracing is off: '+String(error));}
     host.__threeRTHybrid=this.rayTracing;
     host.__threeRTRenderer=this;

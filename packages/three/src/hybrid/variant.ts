@@ -13,9 +13,11 @@ export interface VariantSetup {
   bounce: boolean;
   diffuse: boolean;
   occlusion: boolean;
+  stillOcclusion: boolean;
   reflectionDenoising: boolean;
   emitterFeedback: boolean;
   cutouts: boolean;
+  solidReflections: boolean;
 }
 
 /** What a view brings with it. */
@@ -45,6 +47,7 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
     ...features,
     denoiser: rays.denoiser,
     sampling: rays.sampling,
+    diffuseRays: setup.diffuse && indirect && !features.screenProbes,
     filterIrradiance: setup.diffuse && indirect && !features.screenProbes && history,
     reflectionDenoising: setup.reflectionDenoising && indirect && history,
     emitterFeedback: setup.emitterFeedback && indirect && history &&
@@ -57,8 +60,10 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
     origins: view.origins,
     deformed: view.deformed,
     occlusion: setup.occlusion && !features.interleavedAO,
+    stillOcclusion: setup.occlusion && setup.stillOcclusion,
     interleavedGI: features.interleavedAO && plan.interleavedGI && view.sky,
-    cutoutPass: setup.cutouts && !!hits.coverage && !indirect && shadowTint === "none",
+    cutoutPass: setup.cutouts && !!hits.coverage && (!indirect || setup.solidReflections) && shadowTint === "none",
+    solidReflections: setup.solidReflections && indirect && !!hits.coverage,
   };
 }
 

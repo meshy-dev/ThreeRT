@@ -4,7 +4,8 @@
 //! with macOS/iOS at zero disk cost with full Apple ARM64 JIT tiers.
 //! With `--features v8` it exposes the same handle/context API over V8 (`v8` crate) for Windows
 //! and Linux A/B validation and deployment.
-#[cfg(all(feature = "jsc", not(feature = "v8")))]
+//! With `--features tsn` the same API runs a page that was compiled to machine code before (see `tsn_backend.rs`).
+#[cfg(all(feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
 pub use pocket_guest_jsc::jsc::*;
 
 #[cfg(feature = "v8")]
@@ -14,11 +15,18 @@ pub use v8_backend::*;
 #[cfg(feature = "v8")]
 pub use v8;
 
-#[cfg(not(any(feature = "jsc", feature = "v8")))]
-compile_error!("threert-jsc requires either the `jsc` or `v8` feature");
+#[cfg(feature = "tsn")]
+mod tsn_backend;
+#[cfg(feature = "tsn")]
+pub use tsn_backend::*;
+
+#[cfg(not(any(feature = "jsc", feature = "v8", feature = "tsn")))]
+compile_error!("threert-jsc requires the `jsc`, `v8` or `tsn` feature");
+#[cfg(all(feature = "v8", feature = "tsn"))]
+compile_error!("threert-jsc has one engine: `v8` or `tsn`");
 
 /// An ArrayBuffer that takes `bytes` over (freed by the engine's collector): no copy.
-#[cfg(all(feature = "jsc", not(feature = "v8")))]
+#[cfg(all(feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
 pub fn array_buffer(c: Ctx, bytes: Vec<u8>) -> Value {
     use std::ffi::c_void;
     unsafe extern "C" fn free(bytes: *mut c_void, len: *mut c_void) {
@@ -37,7 +45,7 @@ pub fn array_buffer(c: Ctx, bytes: Vec<u8>) -> Value {
     Value(o)
 }
 
-#[cfg(feature = "v8")]
+#[cfg(any(feature = "v8", feature = "tsn"))]
 pub fn array_buffer(c: Ctx, bytes: Vec<u8>) -> Value {
     c.array_buffer(bytes)
 }
@@ -64,7 +72,7 @@ pub fn limit_heap() {
 /// Has what the page dropped collected. On Windows it is gone when this returns: JavaScriptCore frees large arrays from a
 /// timer of a run loop, which hosts there do not have. Elsewhere the engine is told to do it soon.
 pub fn collect(c: Ctx) {
-    #[cfg(all(windows, feature = "jsc", not(feature = "v8")))]
+    #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
     {
         unsafe extern "C" {
             fn JSSynchronousGarbageCollectForDebugging(c: JSContextRef);
@@ -72,6 +80,6 @@ pub fn collect(c: Ctx) {
         // SAFETY: a live context on its own thread. The function takes the engine's lock itself.
         unsafe { JSSynchronousGarbageCollectForDebugging(c.0) };
     }
-    #[cfg(not(all(windows, feature = "jsc", not(feature = "v8"))))]
+    #[cfg(not(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn")))))]
     c.gc();
 }

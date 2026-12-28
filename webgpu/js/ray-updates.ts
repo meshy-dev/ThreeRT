@@ -4,6 +4,9 @@ export const RAY_STRIDE = 21;
 export const RAY_REBOUND = 1 << 30;
 const REMOVE = 0x8000_0000;
 const DEFORMING = 1 << 29;
+const POSED = 1 << 28;
+/** `skin`: it bends, and its triangles stay beside each other. Its tree is built again less often. */
+export type Deforming = boolean | "skin";
 // Older runtimes return only commands. Newer ones include per-scene counters.
 type BuildResult = number | readonly [
   commands: number, refits: number, live: number, unused?: unknown,
@@ -171,7 +174,7 @@ export class RayUpdates {
 
   add(key: number, position: number, vertices: number, positionVersion: number,
       index: number, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming = false): number {
+      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming: Deforming = false): number {
     return this.append(key, position, vertices, positionVersion, index, indices, indexSize, indexVersion,
       mask, world, undefined, sections, deforming);
   }
@@ -179,7 +182,7 @@ export class RayUpdates {
   /** Fast path when the caller already has a row-major 3×4 transform in `world3x4[offset..offset+12]`. */
   addRowMajor(key: number, position: number, vertices: number, positionVersion: number,
       index: number, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming = false): number {
+      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming: Deforming = false): number {
     return this.append(key, position, vertices, positionVersion, index, indices, indexSize, indexVersion,
       mask, world3x4, offset, sections, deforming);
   }
@@ -188,7 +191,7 @@ export class RayUpdates {
   private append(key: number, position: number, vertices: number, positionVersion: number,
       index: number, indices: number, indexSize: number, indexVersion: number,
       mask: number, world: ArrayLike<number>, rowOffset: number | undefined,
-      sections: Uint32Array | undefined, deforming: boolean): number {
+      sections: Uint32Array | undefined, deforming: Deforming): number {
     let slot = this.slots.get(key);
     if (slot === undefined) {
       if (this.high >= MAX && !this.free.length) throw new RangeError("Ray scene too large");
@@ -209,7 +212,7 @@ export class RayUpdates {
 
     this.reserve();
     const i = this.count, w = this.words;
-    w[i] = deforming ? slot | DEFORMING : slot;
+    w[i] = deforming ? slot | DEFORMING | (deforming === "skin" ? POSED : 0) : slot;
     w[i + 1] = position; w[i + 2] = vertices; w[i + 3] = positionVersion;
     w[i + 4] = index; w[i + 5] = indices; w[i + 6] = indexSize; w[i + 7] = indexVersion;
     w[i + 8] = mask;

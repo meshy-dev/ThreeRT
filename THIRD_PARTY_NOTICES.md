@@ -167,13 +167,14 @@ and are in no build. Their licence, BSD 3-Clause, is beside them.
 
     Copyright (c) web-platform-tests contributors. https://github.com/web-platform-tests/wpt
 
-## The compiled apps of the consoles (`console/ps3/aot/`, `console/vita/aot/`)
+## Apps compiled ahead of time (`console/ps3/aot/`, `console/vita/aot/`, `tools/tsn/`)
 
 ### tsn
 
 Each `tsn-0.5.2.patch` changes tsn's runtime for its console and holds lines of it: that of the PlayStation 3 for a
 machine without an operating system, that of the PlayStation Vita for pointers of 32 bits. The runtime is not in this
 repository. It is linked into the programs that `console/ps3/tools/native.py` and `console/still/app/library.py` build,
-which have to ship its licences and its `THIRD_PARTY_NOTICES.md`.
+which have to ship its licences and its `THIRD_PARTY_NOTICES.md`. `tools/tsn/build.ts` links the runtime of 0.7.0 into the
+iPhone apps of ray traced games, and `iphone/native.ts` puts the same files into them (`page/licenses/tsn`).
 
     MIT or Apache License 2.0. Copyright (c) 2026 The tsn Contributors. https://github.com/typenoon/tsn

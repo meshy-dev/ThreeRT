@@ -48,6 +48,8 @@ type Section = [u32; 3]; // first element, count, non-opaque flag
 struct Geometry {
     buffers: Buffers,
     deforming: bool,
+    // A skin: it bends, but its triangles stay beside each other.
+    posed: bool,
     // None keeps a full opaque triangle list free of layout allocations.
     sections: Option<std::sync::Arc<[Section]>>,
 }
@@ -101,6 +103,8 @@ pub struct Scene {
     packing: Packing,
     tlas: Option<RayScene>,
     pub(crate) view: Option<threert_reconstruction::hybrid::View>,
+    /// The one before it, at another size. A quality controller often goes back to that, and a scaler is slow to make.
+    pub(crate) parked: Option<threert_reconstruction::hybrid::View>,
     pub(crate) view_timer: Option<Box<crate::timing::Timer>>,
     /// The replay worker has the timer.
     pub(crate) view_away: bool,
@@ -314,6 +318,7 @@ const REMOVE: u32 = 1 << 31;
 const REBOUND: u32 = 1 << 30;
 // Flag on the sparse slot word. The 8-bit visibility mask stays independent.
 const DEFORMING: u32 = 1 << 29;
+const POSED: u32 = 1 << 28; // of a deforming mesh
 
 struct Update {
     slot: usize,
@@ -368,13 +373,15 @@ fn decode_rows(
     let updates = words
         .chunks_exact(STRIDE)
         .map(|row| {
-            let slot = (row[0] & !(REMOVE | DEFORMING)) as usize;
-            if row[0] & (REMOVE | DEFORMING) == (REMOVE | DEFORMING) || slot >= limit || !seen.insert(slot) {
+            let slot = (row[0] & !(REMOVE | DEFORMING | POSED)) as usize;
+            let edit = row[0] & (REMOVE | DEFORMING | POSED);
+            if !matches!(edit, 0 | REMOVE | DEFORMING) && edit != DEFORMING | POSED || slot >= limit || !seen.insert(slot) {
                 return Err("buildRayScene: invalid or repeated slot".into());
             }
             let geometry = (row[0] & REMOVE == 0).then(|| Geometry {
                 buffers: row[1..8].try_into().unwrap(),
                 deforming: row[0] & DEFORMING != 0,
+                posed: row[0] & POSED != 0,
                 sections: sections.remove(&slot),
             });
             let transform: [f32; 12] = std::array::from_fn(|i| f32::from_bits(row[9 + i]));
@@ -655,7 +662,7 @@ pub(crate) fn build(
         .map(|(key, m, mode)| {
             let entry = scene.geometries.get_mut(key).unwrap();
             entry.updates = if *mode == BuildMode::Update { entry.updates + 1 } else { 0 };
-            (entry.updates, m.triangles())
+            (entry.updates, if key.posed { refresh::POSES } else { refresh::UPDATES }, m.triangles())
         })
         .collect();
     let due = refresh::due(&ages);
@@ -883,6 +890,7 @@ mod tests {
         let key = Geometry {
             buffers: [1, 3, 0, 0, 0, 0, 0],
             deforming: false,
+            posed: false,
             sections: Some(std::sync::Arc::from([[0, 3, 1]])),
         };
         scene.slots = vec![None, Some(key.clone()), None, Some(key.clone())];
@@ -971,8 +979,8 @@ mod tests {
 
     #[test]
     fn vertex_edits_keep_the_mesh_allocation_and_layout_identity() {
-        let mut a = Geometry { buffers: [13, 6, 3, 15, 12, 4, 7], deforming: true, sections: None };
-        let mut b = Geometry { buffers: [13, 6, 9, 15, 12, 4, 8], deforming: true, sections: None };
+        let mut a = Geometry { buffers: [13, 6, 3, 15, 12, 4, 7], deforming: true, posed: false, sections: None };
+        let mut b = Geometry { buffers: [13, 6, 9, 15, 12, 4, 8], deforming: true, posed: false, sections: None };
         assert_eq!(a.take_revisions(), [3, 7]);
         assert_eq!(b.take_revisions(), [9, 8]);
         assert_eq!(a, b);
@@ -983,7 +991,7 @@ mod tests {
     #[test]
     fn sparse_edits_preserve_slot_mask_geometry_and_row_major_transform() {
         let mut words = [0; STRIDE * 2];
-        words[0] = 45 | DEFORMING;
+        words[0] = 45 | DEFORMING | POSED;
         let key = [13, 6, 3, 15, 12, 4, 7];
         words[1..8].copy_from_slice(&key);
         words[8] = 0x81;
@@ -998,6 +1006,7 @@ mod tests {
             Some(Geometry {
                 buffers: key,
                 deforming: true,
+                posed: true,
                 sections: None
             })
         );
@@ -1016,7 +1025,7 @@ mod tests {
     fn rejects_an_entire_edit_batch_for_one_invalid_operation() {
         let mut words = [0; STRIDE * 2];
         words[0] = 1;
-        for slot in [1, REMOVE | 1, 10, REMOVE | 10, REBOUND, DEFORMING | REMOVE | 9] {
+        for slot in [1, REMOVE | 1, 10, REMOVE | 10, REBOUND, DEFORMING | REMOVE | 9, POSED | 9] {
             words[STRIDE] = slot;
             assert!(decode(&words, &[], 10).is_err());
         }
@@ -1158,6 +1167,7 @@ mod tests {
         let geo = |buffers| Geometry {
             buffers,
             deforming: false,
+            posed: false,
             sections: None,
         };
         // Unindexed valid

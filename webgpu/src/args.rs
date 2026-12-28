@@ -4,8 +4,8 @@
 //! through `JSValueToNumber` costs an API lock round-trip per argument, so on 64-bit JavaScriptCore we
 //! decode the NaN-boxed `JSValueRef` bits directly (the C API passes encoded `JSValue`s on 64-bit).
 //! `calibrate` checks the encoding against the live engine once per page; if anything differs the
-//! slow, fully general API path is used instead.
-#[cfg(not(feature = "v8"))]
+//! slow, fully general API path is used instead. The other engines' handles decode numbers themselves.
+#[cfg(not(any(feature = "v8", feature = "tsn")))]
 mod imp {
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -171,7 +171,7 @@ mod imp {
     }
 }
 
-#[cfg(feature = "v8")]
+#[cfg(any(feature = "v8", feature = "tsn"))]
 mod imp {
     use jsc::{Ctx, Value};
 

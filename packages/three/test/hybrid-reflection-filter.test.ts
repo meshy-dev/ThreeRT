@@ -20,6 +20,7 @@ const shader = new Shader("history", `
 @group(0) var signalIn: texture_2d<f32>;
 @group(0) var signalBefore: texture_2d<f32>;
 @group(0) var signalOut: texture_storage_2d<rgba8unorm,write>;
+@group(0) var signalKept: texture_storage_2d<rgba8unorm,write>;
 @group(0) var diffuseIn: texture_2d<f32>;
 @group(0) var specularIn: texture_2d<f32>;
 @group(0) var specularOut: texture_storage_2d<rgba16float,write>;
@@ -34,13 +35,13 @@ const shader = new Shader("history", `
 @group(0) var oldState: texture_2d<u32>;
 @group(0) var newState: texture_storage_2d<r32uint,write>;
 @compute @workgroup_size(8,8) fn reproject() { _ = oldGuide; _ = newGuide; _ = velocityOut; }
-@compute @workgroup_size(8,8) fn accumulateShadows() { _ = signalIn; _ = signalBefore; _ = signalOut; _ = velocity; }
+@compute @workgroup_size(8,8) fn accumulateShadows() { _ = signalIn; _ = signalBefore; _ = signalOut; _ = signalKept; _ = velocity; }
 @compute @workgroup_size(8,8) fn accumulateReflections() {
   _ = diffuseIn; _ = specularIn; _ = specularOut; _ = previousDiffuse; _ = previousSpecular; _ = reflectionErrorOut;
   _ = oldGuide; _ = velocity; _ = oldState; _ = newState;
 }
 @compute @workgroup_size(8,8) fn filterReflections() { _ = diffuseIn; _ = previousSpecular; _ = specularOut; _ = oldGuide; _ = oldState; }
-@compute @workgroup_size(8,8) fn accumulateDiffuse() { _ = signalIn; _ = signalBefore; _ = signalOut; _ = velocity; _ = reflectionError; }`);
+@compute @workgroup_size(8,8) fn accumulateDiffuse() { _ = signalIn; _ = signalBefore; _ = signalOut; _ = signalKept; _ = velocity; _ = reflectionError; }`);
 const order = ["reproject", "accumulateShadows", "accumulateReflections", "filterReflections", "accumulateDiffuse"] as const;
 const batch = Object.fromEntries(order.map(name => [name, shader.kernel(name, name)])) as unknown as Batch;
 const reproject = batch.reproject!;
@@ -117,21 +118,25 @@ test("reflection history uses the current parity across display filtering, regri
     assert.equal(reflections.newState, display.oldState);
     assert.notEqual(reflections.oldState, display.oldState);
     assert.equal(display.specularOut, outputs[2]);
-    assert.equal(display.previousSpecular, reflections.previousSpecular);
+    // Two textures take turns: what this frame adds up is what the filter reads, and the past of the next frame.
+    assert.equal(display.previousSpecular, reflections.specularOut);
+    assert.notEqual(reflections.specularOut, reflections.previousSpecular);
     assert.notEqual(reflections.specularIn, outputs[2]);
     // Every signal has a history of its own, and the errors of the reflections go into that of the diffuse light.
     assert.equal(new Set([shadows.signalBefore, diffuse.signalBefore, reflections.previousSpecular]).size, 3);
     assert.deepEqual([shadows.signalOut, diffuse.signalOut], outputs.slice(0, 2));
+    assert.equal(new Set([shadows.signalKept, diffuse.signalKept, shadows.signalBefore, diffuse.signalBefore]).size, 4);
     assert.equal(diffuse.signalIn, reflections.diffuseIn);
     assert.equal(diffuse.signalBefore, reflections.previousDiffuse);
     assert.equal(diffuse.reflectionError, reflections.reflectionErrorOut);
     assert.equal(filter.reflectionBytes, w*h*8);
     outputs.forEach(o => o.destroy());
-    return Object.assign(reflections, { shadowsBefore: shadows.signalBefore });
+    return Object.assign(reflections, { shadowsBefore: shadows.signalBefore, shadowsKept: shadows.signalKept });
   }
   const first = draw(51,33);
   const next = draw(51,33);
   assert.equal(first.newState, next.oldState);
+  assert.equal(first.specularOut, next.previousSpecular);
   filter.resize(39,25,true);
   const [signals,states] = commands.splice(0);
   assert.equal(signals.entries.length,8);
@@ -143,9 +148,9 @@ test("reflection history uses the current parity across display filtering, regri
   // Light from probes is no history for light from rays. The surfaces and the shadows go on.
   const kept = draw(39,25), switched = draw(39,25,true);
   assert.deepEqual(ages,[1,1,1]);
-  assert.equal(switched.shadowsBefore,kept.shadowsBefore);
+  assert.equal(switched.shadowsBefore,kept.shadowsKept);
   assert.equal(filter.hasPreviousView,true);
-  assert.notEqual(switched.previousSpecular,kept.previousSpecular);
+  assert.notEqual(switched.previousSpecular,kept.specularOut);
   assert.equal(switched.velocity,kept.velocity);
   assert.notEqual(switched.oldState,kept.newState);
   draw(39,25,true);

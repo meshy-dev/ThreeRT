@@ -4,11 +4,11 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { Object3D } from "three/webgpu";
-import { Bytes, type Channel, type Plan, type SurfaceRecord } from "./file.ts";
+import { Bytes, FACES, type Channel, type Plan, type SurfaceRecord } from "./file.ts";
 import { directions, FRONT, kinds, type AirWork, type LightWork } from "./light.ts";
 import type { Reduced, ReduceWork } from "./reduce.ts";
 import { GROUP, NONE, RUN, upward } from "./runs.ts";
-import { collect, CORNER, eyes, samples, type Scene } from "./scene.ts";
+import { collect, CORNER, eyes, faced, samples, type Scene } from "./scene.ts";
 import type { SeenWork } from "./seen.ts";
 import { shares, UNDER_EYES, type UnderWork } from "./under.ts";
 import { LEAST_EYES, MOST_EYES, SMALLEST, STANDS, type SightWork } from "./sight.ts";
@@ -31,88 +31,102 @@ export type Options = {
   /** A folder that keeps the light, which takes the longest, for the next time. It is worked out again when the scene, the
    *  facts or the code that does it have changed. */
   cache?: string;
+  /** How much larger the error of a level is than that of the one before. The default of 1.3 suits a device that reads what it
+   *  draws: it always has a level that just fits, and a step does not show. Whoever holds the whole scene at once pays for
+   *  each level, and has room for finer ones with 2.2. */
+  growth?: number;
 };
 
-export async function prepare(root: Object3D, { log = () => {}, cache }: Options = {}): Promise<Prepared> {
+export async function prepare(root: Object3D, { log = () => {}, cache, growth }: Options = {}): Promise<Prepared> {
   let began = performance.now();
   const took = (what: string) => { const now = performance.now(); log(`${what} (${((now - began) / 1000).toFixed(1)} s)`); began = now; };
   const scene = collect(root), { surfaces, lamps, groups, suns } = scene;
-  const { ids, solid, pale, glow, group, thin, places } = samples(scene), count = places.length / 6, triangles = pale.length;
-  took(`${surfaces.length} surfaces, ${triangles} triangles, light in ${count} places, ${lamps.length} lamps in ${groups.length} groups, ${suns.length} places of the sun`);
+  const sampled = samples(scene), { solid, pale, glow, group, thin } = sampled, triangles = pale.length;
+  took(`${surfaces.length} surfaces, ${triangles} triangles, ${lamps.length} lamps in ${groups.length} groups, ${suns.length} places of the sun`);
 
   const sky = Object.values(scene.sky).map((bright) => Float32Array.from(directions, ([x, y, z]) => bright({ x, y, z })));
   const hash = createHash("sha256");
   for (const s of surfaces) hash.update(s.key).update(s.soup).update(s.glow);
-  for (const a of [ids, places, pale]) hash.update(a);
+  for (const a of [sampled.ids, sampled.places, pale]) hash.update(a);
   for (const s of sky) hash.update(s);
   hash.update(thin);
   const stands = eyes(scene);
   hash.update(stands).update(JSON.stringify([lamps, groups, suns, scene.within.area, scene.within.eyes, Object.keys(scene.sky)]));
 
-  // Light.
   const every = Uint32Array.from({ length: triangles }, (_, i) => i), standing = every.filter((t) => !thin[t]), firm = new Float32Array(9 * standing.length);
   standing.forEach((t, i) => firm.set(solid.subarray(9 * t, 9 * t + 9), 9 * i));
   // It goes through glass, and that is lit like anything else.
   const whole = tree(firm, standing);
-  const work: LightWork = {
-    tree: whole, sky, lamps, groups: groups.length, suns: suns.map((s) => s.towards),
-    at: share(places), corners: share(ids), pale: share(pale), glow: share(glow), glows: share(group),
-    side: new SharedArrayBuffer(count), hits: new SharedArrayBuffer(4 * FRONT * count), light: new SharedArrayBuffer(4 * kinds({ sky, groups: groups.length, suns: suns as never }) * count),
-    sent: Array.from({ length: TURNS }, () => new SharedArrayBuffer(4 * kinds({ sky, groups: groups.length, suns: suns as never }) * count)),
-    bulbs: new SharedArrayBuffer(lamps.length * count), open: new SharedArrayBuffer(4 * count),
-  };
   // What a camera sees: all but what lies behind something that is no glass.
-  const seenWork: SeenWork = { tree: whole, solid: share(solid), eyes: share(stands), looks: new SharedArrayBuffer(8 * triangles), seen: new SharedArrayBuffer(triangles) };
-  await kept(cache, hash.copy(), ["light.ts", "trace.ts"], [work.light, ...work.sent, work.bulbs, work.open], async () => {
-    await all("straight", work, count, undefined, 2048);
-    for (let turn = 0; turn < TURNS; turn++) await all("onward", { work, turn }, count, undefined, 4096);
-  });
-  took("light");
-  await kept(cache, hash.copy(), ["seen.ts", "trace.ts"], [seenWork.seen], async () => {
+  const seenWork: SeenWork = { tree: whole, solid: share(solid), eyes: share(stands), looks: new SharedArrayBuffer(8 * triangles), seen: new SharedArrayBuffer(triangles), spots: new SharedArrayBuffer(8 * triangles) };
+  await kept(cache, hash.copy(), ["seen.ts", "trace.ts"], [seenWork.seen, seenWork.spots], async () => {
     await all("looked", seenWork, stands.length / 3);
     await all("visible", seenWork, triangles, undefined, 2048);
   });
   // Light is kept where corners share it, and so is being seen: a stone does not lose half of a face.
-  const seen = new Uint8Array(seenWork.seen), touched = new Uint8Array(count);
-  for (let t = 0; t < triangles; t++) if (seen[t]) for (let k = 0; k < 3; k++) touched[ids[3 * t + k]] |= seen[t];
+  const seen = new Uint8Array(seenWork.seen), touched = new Uint8Array(sampled.places.length / 6);
+  for (let t = 0; t < triangles; t++) if (seen[t]) for (let k = 0; k < 3; k++) touched[sampled.ids[3 * t + k]] |= seen[t];
   let shown = 0;
   for (let t = 0; t < triangles; t++) {
     // It is turned as what it hangs on to.
-    const beside = seen[t] ? 0 : touched[ids[3 * t]] | touched[ids[3 * t + 1]] | touched[ids[3 * t + 2]];
+    const beside = seen[t] ? 0 : touched[sampled.ids[3 * t]] | touched[sampled.ids[3 * t + 1]] | touched[sampled.ids[3 * t + 2]];
     if (beside) seen[t] = beside & 1 || 2;
     shown += Number(seen[t] > 0);
   }
   took(`${Math.round((100 * shown) / triangles)} % of the triangles in sight from ${stands.length / 3} places`);
 
-  const { channels, light, weights } = coded(scene, work, touched);
+  // Light.
+  const { ids, behind, places, ways, homes } = faced(sampled, seen, new Float32Array(seenWork.spots)), count = ways.length;
+  const work: LightWork = {
+    tree: whole, sky, lamps, groups: groups.length, suns: suns.map((s) => s.towards),
+    at: share(places), corners: share(ids), behind: share(behind), seen: seenWork.seen, pale: share(pale), glow: share(glow), glows: share(group),
+    ways: share(ways), homes: share(homes), solid: seenWork.solid, spots: seenWork.spots, side: new SharedArrayBuffer(count), hits: new SharedArrayBuffer(4 * FRONT * count), light: new SharedArrayBuffer(4 * kinds({ sky, groups: groups.length, suns: suns as never }) * count),
+    sent: Array.from({ length: TURNS }, () => new SharedArrayBuffer(4 * kinds({ sky, groups: groups.length, suns: suns as never }) * count)),
+    bulbs: new SharedArrayBuffer(lamps.length * count), open: new SharedArrayBuffer(4 * count),
+  };
+  await kept(cache, hash.copy().update(places).update(ways).update(homes).update(new Uint8Array(seenWork.spots)), ["light.ts", "trace.ts"], [work.light, ...work.sent, work.bulbs, work.open], async () => {
+    await all("straight", work, count, undefined, 2048);
+    for (let turn = 0; turn < TURNS; turn++) await all("onward", { work, turn }, count, undefined, 4096);
+  });
+  took(`light in ${count} places`);
 
-  // Shape. The largest first, so that no thread is left with one at the end.
-  const order = surfaces.map((_, i) => i).sort((a, b) => surfaces[b].soup.length - surfaces[a].soup.length), corner: number[] = [];
+  const { channels, light, weights } = coded(scene, work, ways), sent = colours(scene, work, seen, ways);
+  log(`  what surfaces send on is ${sent.colour.join(", ")}, and of the light of the sky ${sent.sky[0]} - ${sent.sky[1]} × how much of it there is`);
+
+  // Shape. What is seen from both sides is a surface of its own, but for the parts of a crowd: light comes to those from
+  // everywhere. The largest first, so that no thread is left with one at the end.
+  const corner: number[] = [];
   surfaces.reduce((at, s, i) => { corner[i] = at; return at + s.soup.length / CORNER; }, 0);
+  const parts = surfaces.flatMap((s, i) => {
+    const sheets = !s.crowd && seen.subarray(corner[i] / 3, (corner[i] + s.soup.length / CORNER) / 3).some((s) => s > 3);
+    return [{ s, i, part: s.crowd ? undefined : ("solid" as const) }, ...(sheets ? [{ s, i, part: "sheets" as const }] : [])];
+  });
+  const order = parts.map((_, i) => i).sort((a, b) => parts[b].s.soup.length - parts[a].s.soup.length), soups = surfaces.map((s) => share(s.soup));
   const reduced: Reduced[] = [], reduceWork: ReduceWork = {
-    surfaces: order.map((i) => ({ soup: share(surfaces[i].soup), corner: corner[i], importance: surfaces[i].importance, crowd: surfaces[i].crowd, thin: surfaces[i].thin })),
-    ids: share(ids), seen: seenWork.seen, open: work.open, light: share(light), channels: channels.length, weights, tree: whole, world: [...scene.world.elements], eye: (scene.within.eyes[0] + scene.within.eyes[1]) / 2,
+    growth, surfaces: order.map((p) => { const { s, i, part } = parts[p]; return { soup: soups[i], corner: corner[i], importance: s.importance, crowd: s.crowd, thin: s.thin, part }; }),
+    ids: share(ids), behind: share(behind), seen: seenWork.seen, open: work.open, light: share(light), channels: channels.length, weights, tree: whole, world: [...scene.world.elements], eye: (scene.within.eyes[0] + scene.within.eyes[1]) / 2,
   };
   await all<Reduced>("reduce", reduceWork, order.length, (job, r) => {
     reduced[order[job]] = r;
-    log(`  ${surfaces[order[job]].key}: ${r.before} triangles, ${finest(r)} seen, ${r.index.length / 3} on all levels, ${r.runs.length / RUN} runs, ${((performance.now() - began) / 1000).toFixed(0)} s`);
+    const { s, part } = parts[order[job]];
+    log(`  ${s.key}${part === "sheets" ? ", its sheets" : ""}: ${r.before} triangles, ${finest(r)} seen, ${r.index.length / 3} on all levels, ${r.runs.length / RUN} runs, ${((performance.now() - began) / 1000).toFixed(0)} s`);
   });
   took("shape");
 
   const bytes = new Bytes(), records: SurfaceRecord[] = [];
   let runs = 0;
-  for (const [i, s] of surfaces.entries()) {
-    const r = reduced[i];
+  for (const [p, { s, part }] of parts.entries()) {
+    const r = reduced[p];
     if (!r.runs.length) continue;
     records.push({
-      key: s.key, look: s.look, thin: s.thin, textured: s.textured, meshes: [...new Set(s.meshes)], before: r.before, triangles: finest(r), vertices: r.position.length / 3,
+      key: s.key, ...(part === "sheets" && { sheets: true as const }), look: s.look, thin: s.thin, textured: s.textured, meshes: [...new Set(s.meshes)], before: r.before, triangles: finest(r), vertices: r.position.length / 3,
       position: bytes.add(r.position), normal: bytes.add(r.normal), color: bytes.add(r.color), uv: bytes.add(r.uv), light: bytes.add(r.light), index: bytes.add(r.index),
       runs: bytes.add(r.runs), boxes: bytes.add(r.boxes), groups: bytes.add(r.groups), clusters: bytes.add(r.clusters), sides: bytes.add(r.sides), first: runs,
     });
     runs += r.runs.length / RUN;
   }
 
-  const sight = await seenFrom(scene, surfaces.flatMap((s, i) => (reduced[i].runs.length ? [{ ...reduced[i], thin: s.thin }] : [])), runs, bytes);
+  const sight = await seenFrom(scene, parts.flatMap(({ s }, p) => (reduced[p].runs.length ? [{ ...reduced[p], thin: s.thin }] : [])), runs, bytes);
   took(`what can be seen from ${sight.squares} squares: ${sight.views} of ${runs} runs from one on average, shadows of ${sight.shades}`);
   for (const r of records) r.under = bytes.add(sight.under.slice(r.first, r.first + r.runs.count / RUN));
   const over = await breath(scene, work, channels, bytes);
@@ -120,7 +134,7 @@ export async function prepare(root: Object3D, { log = () => {}, cache }: Options
 
   const { area, eyes: heights } = scene.within;
   const plan: Plan = {
-    version: 1, source: hash.digest("hex"), bytes: bytes.size, world: [...scene.world.elements], sky: Object.keys(scene.sky), groups, suns, lamps: lamps.map((l) => [...l]), channels, surfaces: records, runs,
+    version: 1, source: hash.digest("hex"), bytes: bytes.size, world: [...scene.world.elements], sky: Object.keys(scene.sky), groups, suns, lamps: lamps.map((l) => [...l]), channels, sent, surfaces: records, runs,
     within: { area: [...area], eyes: [...heights] }, sight: sight.plan, air: over,
   };
   return { plan, bytes };
@@ -188,6 +202,32 @@ function coded(scene: Scene, work: LightWork, used: Uint8Array) {
   return { channels, light, weights };
 }
 
+/** What the surfaces do to the colour of the light that they send on, all together. */
+function colours({ surfaces }: Scene, work: LightWork, seen: Uint8Array, used: Uint8Array): NonNullable<Plan["sent"]> {
+  const K = kinds(work), L = work.sky.length, straight = new Float32Array(work.light), solid = new Float32Array(work.solid), corners = new Uint32Array(work.corners), sum = [0, 0, 0];
+  let t = 0;
+  for (const { soup, look, thin } of surfaces) for (let o = 0; o < soup.length; o += 3 * CORNER, t++) {
+    if (!seen[t] || thin) continue;
+    const p = 9 * t, u = [0, 1, 2].map((a) => solid[p + 3 + a] - solid[p + a]), v = [0, 1, 2].map((a) => solid[p + 6 + a] - solid[p + a]);
+    let light = 0;
+    for (let k = 0; k < 3; k++) for (let c = 0, s = corners[3 * t + k] * K; c < K; c++) light += straight[s + c];
+    light *= Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+    for (let k = 0; k < 3; k++) for (let a = 0; a < 3; a++) sum[a] += light * soup[o + CORNER * k + 6 + a] * look.color[a];
+  }
+  const bright = 0.2126 * sum[0] + 0.7152 * sum[1] + 0.0722 * sum[2] || 1, short = (x: number) => Number(x.toPrecision(3));
+  // A line through the share of what is sent on, over all that a place gets of the sky.
+  const later = work.sent.map((b) => new Float32Array(b));
+  let n = 0, x = 0, y = 0, xx = 0, xy = 0;
+  for (let s = 0; s < used.length; s += 7) if (used[s]) {
+    let all = 0, on = 0;
+    for (let l = 0; l < L; l++) { all += straight[s * K + l]; for (const b of later) on += b[s * K + l]; }
+    all += on;
+    if (all > 1e-3) { n++; x += all; y += on / all; xx += all * all; xy += on; }
+  }
+  const slope = n * xx - x * x > 1e-9 ? (n * xy - x * y) / (n * xx - x * x) : 0;
+  return { colour: sum.map((c) => short(c / bright || 1)) as [number, number, number], sky: [short(n ? (y - slope * x) / n : 0), short(-slope)] };
+}
+
 /** The table of what can be seen from each square of the ground. */
 async function seenFrom({ within: { area: [x0, z0, x1, z1], floor, eyes: [low, high] }, world, suns }: Scene, parts: (Reduced & { thin: boolean })[], runs: number, bytes: Bytes) {
   let corners = 0, groupsBefore = 0, run = 0;
@@ -253,10 +293,10 @@ async function breath({ within: { area: [x0, z0, x1, z1], floor }, lamps }: Scen
   const L = work.sky.length, G = work.groups, S = work.suns.length, K = L + G + S;
   // As the surfaces have it, but without what comes straight from a lamp or the sun: that has a direction.
   const kept = [...channels.filter((c) => c.kind === "sky"), ...channels.filter((c) => c.kind === "lamps-sent"), ...channels.filter((c) => c.kind === "sun-sent")];
-  const size = 2 * K + lamps.length, data = new Uint8Array(size * wide * deep), { at: _, side: __, hits: ___, open: ____, bulbs: _____, ...rest } = work;
+  const size = FACES * K + lamps.length, data = new Uint8Array(size * wide * deep), { at: _, ways: ______, homes: _______, side: __, hits: ___, open: ____, bulbs: _____, ...rest } = work;
   await all<Float32Array>("air", { ...rest, places: share(places) } satisfies AirWork, wide * deep, (job, got) => {
-    for (let k = 0; k < 2 * K; k++) data[job * size + k] = Math.round(255 * Math.sqrt(Math.min(1, got[k] / kept[k % K].full)));
-    for (let k = 2 * K; k < size; k++) data[job * size + k] = Math.round(255 * got[k]);
+    for (let k = 0; k < FACES * K; k++) data[job * size + k] = Math.round(255 * Math.sqrt(Math.min(1, got[k] / kept[k % K].full)));
+    for (let k = FACES * K; k < size; k++) data[job * size + k] = Math.round(255 * got[k]);
   }, 256);
   return { square: AIR, from: [x0, z0], size: [wide, deep], height: BREAST, channels: kept, data: bytes.add(data) };
 }

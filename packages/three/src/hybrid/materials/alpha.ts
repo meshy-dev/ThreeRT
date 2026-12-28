@@ -7,11 +7,13 @@ export const mirrorMask = 64;
 // frames visit only the BLAS geometries marked non-opaque at build time.
 // `pixel` is that at the candidate c, for the level of its maps. Without it a cutout keeps its full detail.
 // `sides` is DRAWN_SIDES (view/pixels.ts) for a ray that sees of a surface what the camera would.
+/** Whether a ray tests what is neither solid nor missing: with false all is solid, with "solid" it passes everything else. */
+export type Candidates = boolean | "solid";
 // `passes` runs for each candidate `c` in the way of the ray. After a `continue` it does not stop there.
-export function traceQuery(query: string, mask: string, distance: string, direction: string, candidates: boolean, any = false, skipLayers = false, coverageMask = mask, minimum = "0.0", pixel = "mat2x3f()", sides = "", passes = "") {
-  const flags = (any ? 4 : 0) | Number(!candidates);
+export function traceQuery(query: string, mask: string, distance: string, direction: string, candidates: Candidates, any = false, skipLayers = false, coverageMask = mask, minimum = "0.0", pixel = "mat2x3f()", sides = "", passes = "") {
+  const flags = (any ? 4 : 0) | (candidates === "solid" ? 0x80 : Number(!candidates));
   const init = `rayQueryInitialize(&${query}, scene, RayDesc(${flags}u${sides && ` | ${sides}`}, ${mask}, ${minimum}, ${distance}, origin, ${direction}));`;
-  if (!candidates) return init + `\n    rayQueryProceed(&${query});`;
+  if (candidates !== true) return init + `\n    rayQueryProceed(&${query});`;
   return /* wgsl */ `${init}
     while (rayQueryProceed(&${query})) {
       let c = rayQueryGetCandidateIntersection(&${query});
@@ -256,7 +258,7 @@ export type ShadowTint = "none" | "gray" | "color";
 // Thin sheets have no volumetric path length. Multiply the colored
 // transmittance of every accepted candidate. The product is independent of
 // BVH traversal order. Any opaque blocker still terminates the ray early.
-export function shadowQuery(candidates: boolean, tint: ShadowTint) {
+export function shadowQuery(candidates: Candidates, tint: ShadowTint, sides = "") {
   const through = { none: "vec3f(1)", gray: "vec3f(dot(through, vec3f(0.2126, 0.7152, 0.0722)))", color: "through" }[tint];
   return /* wgsl */ `
 ${lampDistanceWGSL}
@@ -264,7 +266,7 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
   var query: ray_query;
   ${tint !== "none" ? `
   var through = vec3f(1);
-  rayQueryInitialize(&query, scene, RayDesc(4u,casterMask,0.0,distance,origin,direction));
+  rayQueryInitialize(&query, scene, RayDesc(4u${sides && ` | ${sides}`},casterMask,0.0,distance,origin,direction));
   while (rayQueryProceed(&query)) {
     let c = rayQueryGetCandidateIntersection(&query);
     let resolved = resolveHit(c.instance_custom_data, c.geometry_index, c.primitive_index);
@@ -286,7 +288,7 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
     } else if (covered(resolved,c.barycentrics,c.front_face,1u,origin+direction*c.t,direction,c.object_to_world,c.world_to_object,mat2x3f())) {
       rayQueryConfirmIntersection(&query);
     }
-  }` : traceQuery("query", "casterMask", "distance", "direction", candidates, true, false, "1u")}
+  }` : traceQuery("query", "casterMask", "distance", "direction", candidates, true, false, "1u", "0.0", "mat2x3f()", sides)}
   return select(${through}, vec3f(0), rayQueryGetCommittedIntersection(&query).kind != 0u);
 }
 `;

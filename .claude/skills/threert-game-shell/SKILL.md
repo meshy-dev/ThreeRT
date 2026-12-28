@@ -10,6 +10,10 @@ work. [ios/README.md](../../../ios/README.md) covers the iOS shell; [android/INP
 `input` declaration. The template [templates/game](../../../templates/game) is a complete, small game that uses every
 piece: copy its patterns.
 
+**Ray traced games** (`"renderer": "hybrid"`) start from [templates/raytraced](../../../templates/raytraced): plain three.js with
+a page's DOM, so most of the porting checklist below is not for them. Their iPhone app is described in
+[iphone/README.md](../../../iphone/README.md#one-game-as-its-own-app). Run it on a real iPhone, never in the simulator.
+
 The game runs in a JavaScriptCore realm with three.js r188 and ThreeRT's native renderer, not in a browser. Most of a
 port is removing what assumed a page.
 

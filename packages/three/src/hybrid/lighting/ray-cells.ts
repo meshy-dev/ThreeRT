@@ -3,8 +3,9 @@ export interface CellSignals { shadows: boolean; indirect: boolean; reflections:
 
 /** What a pixel looks at in the ray cells around it: the surface that a cell has its rays on, and what they found. For a
  * grid of so many pixels a cell, `readCell` gets it from the textures. At half the size the workgroup reads each cell
- * once and shares it: eight by eight pixels need four by four cells and two more on every side, one for each thread. */
-export function rayCellsWGSL(step: 1 | 2, { shadows, indirect, reflections }: CellSignals, lightSlots: number) {
+ * once and shares it: eight by eight pixels need four by four cells and `radius` more on every side. With two of them that
+ * is one for each thread. */
+export function rayCellsWGSL(step: 1 | 2, { shadows, indirect, reflections }: CellSignals, lightSlots: number, radius: number) {
   return /* wgsl */ `
 struct Cell${step} {
   position: vec3f,
@@ -35,6 +36,8 @@ fn readCell${step}(logical: vec2i, size: vec2u) -> Cell${step} {
   cell.lobe = lobeAt(q, surface);` : ""}
   return cell;
 }
-${step === 2 ? "var<workgroup> cells: array<Cell2, 64>;" : ""}
+${step === 2 ? `const SIDE = ${4 + 2 * radius};
+var<workgroup> cells: array<Cell2, ${(4 + 2 * radius) ** 2}>;
+var<workgroup> surfaces: atomic<u32>;` : ""}
 `;
 }

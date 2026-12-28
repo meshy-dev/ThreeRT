@@ -21,6 +21,7 @@ dlss = ["hybrid", "threert-webgpu/dlss"]
 oidn = ["hybrid", "threert-webgpu/oidn"]
 hybrid = ["dep:saves", "threert-webgpu/ray-query", "threert-webgpu/native-raster", "dep:winit", "dep:gilrs", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
 v8 = ["threert-webgpu/v8"]
+tsn = ["threert-webgpu/tsn"]
 
 [dependencies]
 serde_json = { version = "1", optional = true }

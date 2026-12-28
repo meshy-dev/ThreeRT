@@ -34,6 +34,9 @@ final class HybridProfile {
     /** Thousands of draws a frame: their encoding overlaps the page's scripts. A traced picture comes at one steady rate. */
     static void launch(JSONObject boot, DeviceProfile device, boolean traced) {
         put(boot, "renderWorker", true);
+        // What a handheld cools away for as long as it is played, by which a game chooses the scene it loads
+        // (docs/STATS.md): one with a fan twice as much as a phone.
+        put(boot, "watts", high(device) ? 10 : 5);
         if (!traced) return;
         put(boot, "frameRate", 30);
         // At 120 Hz the AYN Thor starts to compose a screen 2 ms before a refresh and needs 1.5 to 2 ms: a picture made
@@ -51,14 +54,11 @@ final class HybridProfile {
             // its own says so (reserveGpuTime). With 26 ms the queue was full: 97 % of EdinburghRT's frames were shown
             // in time, now 99 %. The size of the view follows, in steps from five eighths of the drawable to 720x405.
             "renderScale", .625, "targetFps", 39, "minRenderPixels", 720 * 405, "raySampling", "sobol");
-        if (high(device)) {
-            put(tracing, "interleavedAO", true);
-            put(tracing, "interleavedGI", true);
-            put(tracing, "aoRadius", 1.5);
-            // The bounce sees each pixel of a block once in 16 frames. With the usual 12, armour in the shade was cloudy.
-            put(tracing, "historyLength", 32);
-        }
         put(boot, "tracing", tracing);
+        // How the light of a package's own settings is found here for less. A page that brings settings of its own knows
+        // most of its light from a file (prepareStill, webgpu/HYBRID.md) and gets none of this.
+        // The bounce sees each pixel of a block once in 16 frames. With the usual 12, armour in the shade was cloudy.
+        if (high(device)) put(boot, "tracingLight", json("interleavedAO", true, "interleavedGI", true, "aoRadius", 1.5, "historyLength", 32));
     }
 
     /** The project's entry with the device's ray budget applied to its `hybrid` settings. */

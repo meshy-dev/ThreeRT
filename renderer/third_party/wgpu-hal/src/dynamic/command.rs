@@ -19,6 +19,9 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
     /// Dynamic version of [CommandEncoder::begin_encoding]
     unsafe fn begin_encoding(&mut self, label: Label) -> Result<(), DeviceError>;
 
+    /// Dynamic version of [CommandEncoder::continue_encoding]
+    unsafe fn continue_encoding(&mut self, last: &dyn DynCommandBuffer);
+
     /// Dynamic version of [CommandEncoder::discard_encoding]
     unsafe fn discard_encoding(&mut self);
 
@@ -301,6 +304,10 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
 impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     unsafe fn begin_encoding(&mut self, label: Label) -> Result<(), DeviceError> {
         unsafe { C::begin_encoding(self, label) }
+    }
+
+    unsafe fn continue_encoding(&mut self, last: &dyn DynCommandBuffer) {
+        unsafe { C::continue_encoding(self, last.expect_downcast_ref()) }
     }
 
     unsafe fn discard_encoding(&mut self) {

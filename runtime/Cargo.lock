@@ -3099,6 +3099,7 @@ name = "threert-jsc"
 version = "0.1.0"
 dependencies = [
  "pocket-guest-jsc",
+ "sha2",
  "v8",
 ]
 

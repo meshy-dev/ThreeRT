@@ -13,12 +13,28 @@ type Four = T.Node<"vec4">;
 /** What it is worth now, as the light that a white surface sends back which faces the sun, or has all of the sky before it.
  *  Lamps: their colour, times how much stronger they are than when they were described. */
 export type Moment = { at: number; sky: Record<string, T.Color>; sun: T.Color; lamps?: Record<string, T.Color> };
-export type LightPlan = Pick<Plan, "channels" | "sky" | "groups" | "suns">;
+export type LightPlan = Pick<Plan, "channels" | "sky" | "groups" | "suns" | "sent">;
+/** Four channels in the light of the moment: those of the sky, and the others but the sun itself. */
+export function priced(kinds: readonly Channel["kind"][], share: Four, worth: (row: number) => Four): { sky?: Vector; lamps?: Vector; others?: Vector } {
+  const part = (is: (kind: Channel["kind"]) => boolean) => {
+    const mask = [0, 1, 2, 3].map((k) => Number(k < kinds.length && is(kinds[k]))) as [number, number, number, number];
+    if (!mask.some(Boolean)) return;
+    const of = (mask.every(Boolean) ? share : share.mul(vec4(...mask))) as unknown as Four;
+    return vec3(dot(of, worth(0)), dot(of, worth(1)), dot(of, worth(2))) as unknown as Vector;
+  };
+  return { sky: part((kind) => kind === "sky"), lamps: part((kind) => kind === "lamps"), others: part((kind) => kind !== "sky" && kind !== "sun" && kind !== "lamps") };
+}
+/** Light of the sky with the colour of the surfaces it came by: `open` is how much of the sky there is, that light included. */
+export const coloured = ({ sent }: Pick<Plan, "sent">, light: Vector, open: Scalar) =>
+  (sent ? light.mul(mix(vec3(1), vec3(...sent.colour), float(sent.sky[0]).sub(open.mul(sent.sky[1])).clamp(0, 1))) : light) as unknown as Vector;
 
 export class StillLight {
   /** What falls on a surface from everywhere but the sun itself, and how much of the sun does: the cosine to it, or less
    *  where something is in the way. To be read at its corners. */
   readonly around: Vector;
+  /** Its two parts: from the lamps, and from the sky and the surfaces that the sun shines on. */
+  readonly lamps: Vector;
+  readonly rest: Vector;
   readonly sunny: Scalar;
   /** What the sun is worth, and where it stands. */
   readonly sun = uniform(new T.Color()).setGroup(renderGroup) as unknown as T.UniformNode<"color", T.Color>;
@@ -37,31 +53,41 @@ export class StillLight {
     this.worth = Array.from({ length: 3 * blocks }, () => new T.Vector4());
     this.path = Array.from({ length: blocks }, () => new T.Vector4());
     const [worth, path] = [this.worth, this.path].map((list) => uniformArray(list, "vec4").setGroup(renderGroup) as unknown as { element(i: number): Four });
-    let sum = vec3(0) as unknown as Vector, open = float(0) as unknown as Scalar, sunny = float(0) as unknown as Scalar;
+    let sum = vec3(0) as unknown as Vector, lit = vec3(0) as unknown as Vector, above = vec3(0) as unknown as Vector, open = float(0) as unknown as Scalar, sunny = float(0) as unknown as Scalar;
     for (let b = 0; b < blocks; b++) {
       const root = attribute(name + b, "vec4") as unknown as Four, share = root.mul(root) as unknown as Four, sky = row(4 * b, ({ kind }) => kind === "sky");
       const kinds = plan.channels.slice(4 * b, 4 * b + 4).map(({ kind }) => kind);
       if (kinds.includes("sun")) sunny = sunny.add(dot(share, path.element(b))) as unknown as Scalar;
-      if (kinds.some((kind) => kind !== "sun")) sum = sum.add(vec3(dot(share, worth.element(3 * b)), dot(share, worth.element(3 * b + 1)), dot(share, worth.element(3 * b + 2)))) as unknown as Vector;
+      const parts = priced(kinds, share, (row) => worth.element(3 * b + row));
+      if (parts.sky) above = above.add(parts.sky) as unknown as Vector;
+      if (parts.lamps) lit = lit.add(parts.lamps) as unknown as Vector;
+      if (parts.others) sum = sum.add(parts.others) as unknown as Vector;
       if (sky.length()) open = open.add(dot(share, vec4(sky.x, sky.y, sky.z, sky.w))) as unknown as Scalar;
     }
-    this.around = sum;
+    this.lamps = lit;
+    this.rest = sum.add(coloured(plan, above, open)) as unknown as Vector;
+    this.around = lit.add(this.rest) as unknown as Vector;
     this.sunny = sunny;
     this.open = open;
   }
 
   /** `towards`: from the scene to the sun. Without it, it stands where the file has it at that moment. */
-  set({ at, sky, sun, lamps }: Moment, towards?: T.Vector3) {
-    const { channels, suns, groups, sky: parts } = this.plan, path = between(suns.map((s) => s.at), at);
-    this.sun.value.copy(sun);
+  set(moment: Moment, towards?: T.Vector3) {
+    const { channels, suns } = this.plan, path = between(suns.map((s) => s.at), moment.at);
+    this.sun.value.copy(moment.sun);
     if (towards) this.towards.value.copy(towards);
     else if (suns.length) { this.towards.value.setScalar(0); suns.forEach((s, i) => this.towards.value.addScaledVector(place.fromArray(s.towards), path[i])); this.towards.value.normalize(); }
-    for (let c = 0; c < (4 * this.worth.length) / 3; c++) {
-      const { kind, of, full } = channels[c], shines = kind === "sun-sent";
-      this.path[c >> 2].setComponent(c & 3, kind === "sun" ? full * path[of] : 0);
-      const colour = kind === "sky" ? sky[parts[of]] : shines ? sun : kind === "lamps" || kind === "lamps-sent" ? lamps?.[groups[of]] : undefined, much = shines ? full * path[of] : full;
-      for (const [k, a] of (["r", "g", "b"] as const).entries()) this.worth[3 * (c >> 2) + k].setComponent(c & 3, colour ? colour[a] * much : 0);
-    }
+    for (let c = 0; c < (4 * this.worth.length) / 3; c++) this.path[c >> 2].setComponent(c & 3, channels[c].kind === "sun" ? channels[c].full * path[channels[c].of] : 0);
+    price(this.plan, channels, moment, path, this.worth);
+  }
+}
+/** What each channel is worth in red, green and blue at a moment: three rows for each four of them. */
+export function price({ sky: parts, groups, sent }: Pick<Plan, "sky" | "groups" | "sent">, channels: readonly Channel[], { sky, sun, lamps }: Moment, path: readonly number[], worth: readonly T.Vector4[]) {
+  for (let c = 0; c < (4 * worth.length) / 3; c++) {
+    const channel = channels[c], shines = channel?.kind === "sun-sent";
+    const colour = !channel ? undefined : channel.kind === "sky" ? sky[parts[channel.of]] : shines ? sun : channel.kind === "lamps" || channel.kind === "lamps-sent" ? lamps?.[groups[channel.of]] : undefined;
+    const by = channel?.kind.endsWith("-sent") ? sent?.colour : undefined, much = !channel ? 0 : shines ? channel.full * path[channel.of] : channel.full;
+    for (const [k, a] of (["r", "g", "b"] as const).entries()) worth[3 * (c >> 2) + k].setComponent(c & 3, colour ? colour[a] * much * (by?.[k] ?? 1) : 0);
   }
 }
 /** How much each place of a path counts at a moment between two of them. */

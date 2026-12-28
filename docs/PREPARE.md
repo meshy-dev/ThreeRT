@@ -65,13 +65,26 @@ Everything any device has a use for, in metres and shares, and nothing about how
 
 - **Shape with its error.** Each surface as runs of clusters on all levels of detail. A run was made by one *group* and is
   replaced by another. A group is a box and an error in metres.
+- **The mean look of a coarse level.** A corner of it is one corner of the finest mesh, and that may be the bright top of a
+  moulding or its dark underside. So it gets the mean of the colour and light around it, as wide as the level's error
+  (`mean.ts`). Only what is painted keeps its own colour.
 - **Light by its causes.** For every vertex the share that it gets of each part of the sky, of the sun at each place of its
   path (straight, and by way of other surfaces) and of each group of lamps. So the hour, the weather and a switch change
-  a few numbers and no file.
+  a few numbers and no file. What surfaces send on has their colour, one for the whole scene (`plan.sent`).
+  Light is looked for a hand's breadth before the side that is seen, further out than the joints between stones. What lies
+  under a cover of up to ten centimetres has the light of the cover: a coarse level of that is off by some centimetres, and
+  what then shows through would be black.
+  Of a triangle that is only partly to be seen, such as the side of a paving stone that goes on under the mortar, the rays
+  that found it say where that is (`seen.ts`), and a corner that lies buried has the light of that place. In a gap narrower
+  than three centimetres it is the light at its mouth, because a coarse level closes the gap.
 - **What can be seen** from each three metres of the ground, how large it is in the picture, and what throws a shadow on it.
 - **What lies right under something else**, as the bed of mortar below paving stones: for each run, how much of it is hidden
   by what is less than ten centimetres over it.
-- The light in the air, for what moves through the scene.
+- The light in the air, for what moves through the scene: for each metre of the ground what a surface gets there that faces
+  one of the six ways along the axes. A back that is turned to a wall in the sun is warm, and the front cold.
+- **Two sides of a sheet.** What is seen from both sides, a flag, is two layers of triangles back to back, each in the light
+  of its own side. They are a surface with the same `key` and `sheets: true`, and must be drawn without backs. They
+  have one level: a flag is its outline and what is printed on it, and there are few.
 
 The same scene, facts and tool give the same bytes (`plan.source`).
 
@@ -115,6 +128,10 @@ right before the camera stays fine, and a roof that is seldom seen does not. Nob
 first when a device shows broken shapes. The rule for the levels is the same everywhere, so if one device draws worse than
 another at the same `radians`, it has no room for the levels that the rule asks for. Then a smaller vertex helps more than
 any other number.
+
+How far apart the levels are is said when the scene is prepared (`prepare(scene, { growth })`). At 1.3 a step from one to
+the next does not show, and a device that reads what it draws always has one that just fits. A device that holds the whole
+scene at once pays for each of them. EdinburghRT in 370 MB had a `loss` of 0.82 that way, and 0.21 with 2.2.
 
 ```sh
 node packages/three/src/prepare/fit-file.ts out/city app/data/still \
@@ -214,6 +231,26 @@ still.choose(camera, height, pixels, { reach: sun.reach / 2 });
 error that may show, and with it an axis for [adaptive quality](STATS.md): the controller finds the level, the game has
 no table of devices. `StillMaterial` draws a standard material in this light once, straight onto the display. A game with
 materials of its own reads the light from the attributes (`Stonework` in EdinburghRT does).
+
+With rays, on a phone that has them, the picture needs less of them, because most of its light is in the file:
+
+```ts
+const still = new StillScene(plan, bytes, { material: ({ key }) => stillLit(standard[key], light), unite: true, pieces: true });
+still.traced(0.08);
+const air = new StillAir(plan, bytes);
+scene.add(air.light());
+pass.contextNode = air.context();
+// Before each picture:
+still.pieces = stats.active && stats.visibleTriangles;
+```
+
+- `stillLit` puts the light of the file into a standard material. Rays are left for the sun, what shines and what mirrors.
+- `traced(error)` gives rays one cut of the scene that stays. Its error belongs into `hybrid.proxyTolerance`.
+- `unite` makes one mesh of those whose materials differ in numbers only: every object costs the script as much as
+  thousands of its triangles cost the GPU.
+- `pieces` sends a list of pieces instead of indices, for `visibleTriangles: "covered"`. Nothing else can draw that. So
+  the app says before each picture whether the last one was drawn that way, and switching rays off shows the whole scene.
+- `StillAir` lights what moves.
 
 ## How to tell that the boundary is right
 

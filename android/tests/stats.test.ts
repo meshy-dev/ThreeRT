@@ -41,6 +41,15 @@ test('what a device has room for is chosen once, and stays',()=>{
   assert.deepEqual(said.declared[0].axes.map((a:any)=>[a.name,a.fixed,a.level]),[['textures',true,1]]);
 });
 
+test('what takes more power than the device has for long is not for it, whatever its memory',()=>{
+  const heavy={axes:[{name:'street',relieves:['memory'],steps:['whole','light'],needs:[500,0],watts:[20,0]},...plan.axes]} as Plan;
+  const chosen=(boot:object)=>({...client(boot).stats.declare(heavy,{}).level});
+  assert.deepEqual(chosen({}),{street:0,textures:2});
+  assert.deepEqual(chosen({watts:45}),{street:0,textures:2});
+  // And its memory is left for what comes after.
+  assert.deepEqual(chosen({watts:5}),{street:1,textures:1});
+});
+
 test('an axis nobody here applies is not one on this device',()=>{
   const {stats,said}=client(),{by,given}=hands();
   delete by.crowd;

@@ -51,8 +51,13 @@ export class ViewBudget {
     if (this.held === share) return;
     this.held = share;
     this.level = 0;
-    this.scale = share === null ? this.top : Math.max(1 / 16, this.top * share);
+    this.scale = share === null ? this.top : this.shared(share);
     this.changed();
+  }
+
+  /** Not below the pixels that the options ask for at least. */
+  private shared(share: number) {
+    return Math.max(this.options.minRenderPixels ? this.bottom : 1 / 16, this.top * share);
   }
 
   resize(w: number, h: number) {
@@ -65,7 +70,7 @@ export class ViewBudget {
       const floor = this.options.minRenderPixels;
       this.bottom = Math.min(this.top, floor ? Math.sqrt(floor / (w * h)) : 0.5);
       if (this.held === null) this.level = 0;
-      else this.scale = Math.max(1 / 16, this.top * this.held);
+      else this.scale = this.shared(this.held);
     }
   }
 

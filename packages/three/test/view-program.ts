@@ -5,10 +5,10 @@ import { viewShaders } from "../src/hybrid/view-shaders.ts";
 
 /** A view with shadows and nothing else. */
 export const shadowView: ViewProgram = {
-  denoiser: "spatial", sampling: "sobol", radianceCache: false, screenProbes: false, filterIrradiance: false, reflectionDenoising: false, emitterFeedback: false,
+  denoiser: "spatial", sampling: "sobol", radianceCache: false, screenProbes: false, diffuseRays: true, filterIrradiance: false, reflectionDenoising: false, emitterFeedback: false,
   materialBinning: false, guide: false, thinReflections: false, lightVolume: false, volumetricFog: false,
-  colored: false, shadowTint: "none", lightSlots: 0, origins: false, deformed: false, occlusion: false, interleavedAO: false,
-  interleavedGI: false, cutoutPass: false, library: "", oneSided: true, radianceLibrary: "", grid: planRayGrid({}),
+  colored: false, shadowTint: "none", lightSlots: 0, origins: false, deformed: false, occlusion: false, stillOcclusion: false, interleavedAO: false,
+  interleavedGI: false, cutoutPass: false, solidReflections: false, library: "", oneSided: true, radianceLibrary: "", grid: planRayGrid({}),
   signals: { shadows: { source: "0 slots", denoiser: "spatial" } }, bounces: 1, motion: false, coverage: "",
 };
 

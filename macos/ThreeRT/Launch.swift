@@ -35,6 +35,35 @@ struct Launch {
     var package: [String: Any] = [:]
 }
 
+extension Launch {
+    /// A package by its files.json, which is at `filesURL`. What the package does not say of itself, `renderer`, `input` and
+    /// `resolution` do.
+    init(_ files: PackageFiles, at filesURL: URL, id: String, title: String, renderer: String, source: String,
+         author: String = "", input: Any? = nil, resolution: Int = 0) throws {
+        guard let index = URL(string: files.html ?? "index.html", relativeTo: filesURL)?.absoluteURL else { throw Failure("Invalid package") }
+        var pins: [URL: String] = [:]
+        for (path, file) in files.files {
+            if let u = URL(string: path, relativeTo: filesURL)?.absoluteURL, u.host == filesURL.host { pins[u] = file.sha256 }
+        }
+        for (path, plan) in files.modules {
+            if let plan = plan as? [String: Any], let sha = plan["sha256"] as? String, let u = URL(string: path, relativeTo: index)?.absoluteURL { pins[u] = sha }
+        }
+        let renderer = files.renderer ?? renderer
+        var game: [String: Any] = ["slug": id, "id": id, "title": title, "author": author, "entry": files.entry, "renderer": renderer,
+                                   "revision": ["modules": files.modules]]
+        game["input"] = files.input ?? input
+        game["hybrid"] = files.hybrid
+        game["hybridV2"] = files.hybridV2
+        var origin = URLComponents()
+        origin.scheme = "https"
+        origin.host = filesURL.host
+        origin.path = "/"
+        self.init(kind: .package, id: id, title: title, game: game, url: index, renderer: renderer,
+                  scope: .package(origin: origin.url!, root: filesURL.deletingLastPathComponent()), pins: pins, resolution: files.resolution ?? resolution,
+                  bytes: files.total, package: files.about.merging(["source": source, "files": filesURL.absoluteString]) { $1 })
+    }
+}
+
 /// What the SwiftUI player shows around the game.
 final class PlayerState: ObservableObject {
     @Published var stage = "Opening"
@@ -104,7 +133,7 @@ extension HUDView {
             let escaped = NSRegularExpression.escapedPattern(for: host)
             list.append(["trigger": ["url-filter": "^https://\(escaped)/"], "action": ["type": "ignore-previous-rules"]])
         }
-        for scheme in ["data:", "blob:", "about:"] {
+        for scheme in ["data:", "blob:", "about:", "threert-game:"] {
             list.append(["trigger": ["url-filter": "^\(scheme)"], "action": ["type": "ignore-previous-rules"]])
         }
         let id = "hud-" + hosts.joined(separator: ",")

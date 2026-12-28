@@ -22,6 +22,8 @@ import { shadowLightCapacity, type ViewParams } from "../view/view.ts";
 export function reprojectionWGSL(view: ViewProgram) {
   const { deformed, guide, grid: { hasHalf } } = view;
   const bounce = !!view.paths, adaptive = view.sampling === "adaptive";
+  // Each of its four pixels is another read of the widest texture there is, and memory is what a phone has least of.
+  const light = view.screenProbes || [view.signals.diffuse, view.signals.gloss].some(signal => signal?.denoiser === "temporal");
   return /* wgsl */ `
 ${pixelsWGSL(view)}
 ${historyCoordinates}
@@ -36,7 +38,7 @@ ${classifyHistory(bounce, view.lightSlots)}` : ""}
 @group(0) var oldGuide: texture_2d<u32>;
 @group(0) var newGuide: texture_storage_2d<rgba32uint, write>;
 @group(0) var velocityOut: texture_storage_2d<rgba16float, write>;
-@group(0) var lightPastOut: texture_storage_2d<r32uint, write>;
+${light ? "@group(0) var lightPastOut: texture_storage_2d<r32uint, write>;" : ""}
 
 // Pixels of the last frame count for the light at a point unless they lie apart from it in depth. The jitter moves the
 // samples, so on a detailed wall even the depth varies, and more so at a slant. A bound that varies shows no edge.
@@ -80,7 +82,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
     if (params.hasHistory != 0u && prevClip.w > 0.0 && prevNdc.z >= 0.0 && prevNdc.z < 1.0 &&
         all(prevPixel >= vec2f(0)) && all(prevPixel < vec2f(size))) {
       let dir = normalize(params.eye-w.xyz*params.perspective);
-      let past = pastPixels(px,velocity);
+      ${light ? `let past = pastPixels(px,velocity);
       let reach = depthReach(prevClip.w,dot(dir,decodeOct(attr.xy)),progressivePoint(0u,1u,gid.xy,47u).x);
       var frames = 0.0;
       var total = 0.0;
@@ -93,7 +95,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
         frames += past.weights[i] * f32(shown.z >> 24u);
         total += past.weights[i];
       }
-      if (total > 0.0) { lightAge = min(u32(round(frames/total)) + 1u, params.historyLimit); }
+      if (total > 0.0) { lightAge = min(u32(round(frames/total)) + 1u, params.historyLimit); }` : ""}
       let q = historyPixel(px,size,velocity);
       let prev = textureLoad(oldGuide, q, 0);
       let normal = decodeOct(unpack2x16snorm(prev.y));
@@ -122,7 +124,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
   }
   ${adaptive && bounce ? `// Diffuse rays light the widest lobe too. Without them it needs its own.
   if (params.diffuseRays > 0u && (row.skipReflection${guide ? " || (surface.z >= 0.0 && surface.w < 0.0)" : ""})) { flags |= SKIP_REFLECTION; }` : ""}
-  textureStore(lightPastOut, px, vec4u(lightPast | (lightAge << 4u)));
+  ${light ? "textureStore(lightPastOut, px, vec4u(lightPast | (lightAge << 4u)));" : ""}
   textureStore(newGuide, px, vec4u(bitcast<u32>(z), pack2x16snorm(attr.xy), id | (lightAge << 24u), age${guide ? " | tag" : ""}));
   textureStore(velocityOut, px, vec4f(velocity, markedAge(age,ray), ${adaptive ? "f32(flags)" : "z"}));
 }
@@ -312,6 +314,9 @@ export class TemporalFilter {
     return { previousMask: this.shadows.last(graph, mask), lastLightSlots: this.lightSlots.last(graph, slots) };
   }
 
+  /** Where the lights of this frame's `slots` go for the next one, if its shadows add up. */
+  keptSlots(graph: RenderGraph, slots: Handle<GPUTexture>): Resources { return { lightSlotsKept: this.lightSlots.next(graph, slots) }; }
+
   /** The diffuse light of the last frame. Without any the shader does not read this. */
   previousDiffuse(graph: RenderGraph, { velocity }: Reprojection) {
     return this.diffuse.texture ? graph.import("last diffuse light", this.diffuse.texture) : velocity;
@@ -323,15 +328,16 @@ export class TemporalFilter {
   }
 
   /** For what this frame alone has of the signals with a past here, before `accumulate` puts it into the outputs. */
-  targets(graph: RenderGraph, outputs: readonly Handle<GPUTexture>[], { shadows, diffuse }: SignalPlan, denoised: boolean) {
+  targets(graph: RenderGraph, outputs: readonly Handle<GPUTexture>[], { shadows, diffuse, reflections }: SignalPlan, denoised: boolean) {
     if (!denoised) {
       this.noisy?.destroy();
       this.noisy = undefined;
     }
-    if (!kept(shadows) && !kept(diffuse)) return outputs;
+    const indirect = kept(diffuse) || kept(reflections);
+    if (!kept(shadows) && !indirect) return outputs;
     return outputs.map((output, i) => {
-      // The reflections also wait for the light of the probes.
-      if (!kept(i ? diffuse : shadows)) return output;
+      // The filters of the reflections read the roughness beside the diffuse light, and may wait for the light of the probes.
+      if (!(i ? indirect : kept(shadows))) return output;
       const { name, resource, shape } = output, { width, height, layers, format } = shape;
       return denoised && i === 1
         ? graph.import("new " + name, this.noisy ??= this.texture(resource!, format, GPUTextureUsage.STORAGE_BINDING))
@@ -349,7 +355,7 @@ export class TemporalFilter {
     if (batch.accumulateShadows) {
       const lastLightSlots = slots && this.lightSlots.last(graph, slots);
       this.shadows.accumulate(graph, batch.accumulateShadows, { ...shared, lastLightSlots }, targets[0], outputs[0]);
-      if (slots) this.lightSlots.keep(graph, slots);
+      if (slots) this.lightSlots.turn();
     }
     // The history of the diffuse light also keeps the errors of the reflections, which come first for that reason.
     const errors = graph.createTexture({ name: "reflection errors", width, height, format: "r32uint" });
@@ -357,7 +363,7 @@ export class TemporalFilter {
     if (gloss) this.gloss.accumulate(graph, batch.accumulateGloss!, shared, targets[1], gloss);
     if (batch.accumulateReflections) this.reflections.record(graph, batch, {
       ...shared, diffuseIn: targets[1], specularIn: targets[2], glossIn: gloss, reflectionErrorOut: errors,
-      previousDiffuse: this.diffuse.last(graph, outputs[1]),
+      previousDiffuse: batch.accumulateDiffuse && this.diffuse.last(graph, outputs[1]),
     }, surfaces, outputs[2]);
     else if (batch.mixReflections) graph.addDispatch(batch.mixReflections, {
       ...shared, previousSpecular: targets[2], diffuseIn: targets[1], glossIn: gloss, specularOut: outputs[2],

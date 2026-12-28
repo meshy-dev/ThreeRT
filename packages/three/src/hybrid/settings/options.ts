@@ -15,8 +15,12 @@ export interface HybridOptions {
   retainedPrepass?: boolean;
   /** Find each view's visible triangles with one camera ray per pixel and draw only
    * those. The image is the same. Worth it where triangles cost more than rays: a
-   * scene of millions of triangles on a mobile GPU. Off by default. */
-  visibleTriangles?: boolean;
+   * scene of millions of triangles on a mobile GPU. Off by default.
+   *
+   * With "covered" a compute pass asks each triangle by itself, and only those are drawn that get a sample of the picture:
+   * not the ones seen from behind, out of the frame or between the samples. This needs no rays. It is for scenes whose
+   * meshes are not those that the rays meet (`userData.threeRTTraced`), or change their triangles as they are drawn. */
+  visibleTriangles?: boolean | "covered";
   /** Trace static opaque meshes that share a place in the scene as chunks of space, instead of one acceleration
    * structure for each. Much faster where many large meshes overlap, such as a city exported by material. Costs four
    * bytes of memory for each triangle, and a rebuild when one of the meshes changes. Not yet used together with
@@ -48,10 +52,25 @@ export interface HybridOptions {
    * `renderer.shadowMap.transmitted` is on, which costs more memory and filtering. False lets the light through
    * unchanged, and cutoutPass work. Default true. */
   tintedShadows?: boolean;
+  /** With fewer rays than pixels, how many cells of rays around its own a pixel takes its light from: 2 looks at 25 cells,
+   * and 1 at 9. That is 2.8 times less work in every pixel, for shadows and reflections with more noise before the
+   * history averages it out. Default 2. */
+  raySpread?: 1 | 2;
+  /** Surfaces from this roughness on send no rays for their reflections, and no pass filters what they would have found.
+   * They keep the environment there, or what `softRadiance` in the context of the pass says is around them. The light of a
+   * lobe that wide hardly depends on where it looks. Between 0 and 1; left out, every surface has rays. */
+  reflectionRoughness?: number;
+  /** The fragments of the camera pass work out their velocity, normal and view direction from what the vertices hand to them
+   * anyway, instead of having each from the vertices. The image is the same. Worth it where triangles are about as many as
+   * pixels, above all on a GPU that draws in tiles. On by default with visibleTriangles only. */
+  leanVaryings?: boolean;
   /** Test cut-out materials (alphaTest, maskNode, discard) in a pass of their own, only where a shadow ray meets one.
    * The shadows are the same, and four to five times as fast on an Adreno 740. Occlusion rays skip cut-outs. Not used
-   * together with indirect light, reflections or tinted shadows. Default false. */
+   * together with tinted shadows. Default false. */
   cutoutPass?: boolean;
+  /** Reflections and indirect light show solid surfaces only: their rays pass cut-outs, glass and particles. The code that tests those is in
+   * the way of every ray on a mobile GPU, even of those that never meet one. Default false. */
+  solidReflections?: boolean;
   /** From this many metres on, refit the acceleration structure of a deforming mesh every second frame, and from three
    * times as far every fourth. The camera still draws its current pose; the shadows it casts are up to three frames
    * late. Saves GPU time with a crowd of skinned meshes. Default: always refit. */
@@ -61,6 +80,10 @@ export interface HybridOptions {
    * shadows, occlusion, indirect light and reflections. Default 0: only simplified meshlets are corrected, for shadows
    * and occlusion, within a pixel. */
   proxyTolerance?: number;
+  /** With `proxyTolerance`: that geometry is closed and has its front on the outside, as what `StillScene.traced` makes. A shadow ray that
+   * starts inside of it then passes the back that it leaves by, and does not have to look for the way out first: one ray instead
+   * of up to four. Default false. */
+  closedProxies?: boolean;
   /** Triangles that rays will meet at once in a scene that streams. Room for their records, 48 bytes each, is made with
    * the first of them. Without it the records are moved to a larger buffer, all at once, whenever they outgrow theirs,
    * and that frame is late. Default 0. */
@@ -89,6 +112,10 @@ export interface HybridOptions {
    * pixels wide: with samples, short rays shade that. */
   aoSamples?: number;
   aoStrength?: number;
+  /** For a prepared scene (`@threert/three/still`), whose light is known but for what moves through it. Its occlusion rays
+   * look for nothing else: how much of the sky it hides, and how much of the lamps that `StillAir.light` was given. The
+   * scene's own light takes both off. Two lights at a pixel have a traced shadow then. Default false. */
+  stillOcclusion?: boolean;
   /** Trace the occlusion of a quarter of the ray grid in each frame, and leave the rest to the filters. A quarter of
    * the cost of the same aoSamples. Needs the built-in temporal filter, so it rests while a joint denoiser runs. Default
    * false. */
@@ -266,7 +293,7 @@ export interface HybridStats {
   prepassBundleBuilds: number;
   /** Draws replayed from a previous frame's G-buffer bundles. */
   prepassReusedDraws: number;
-  /** The view drew only triangles a camera ray had met. */
+  /** The view drew only triangles a camera ray had met, or that get a sample of the picture. */
   visibleTriangles: boolean;
   /** Chunks standing in for static meshes in the ray scene. */
   rayChunks: number;
@@ -492,9 +519,15 @@ export function checkHybridOptions(options: RayTracingOptions) {
     throw new RangeError("distantRefits must be a nonnegative number");
   if (options.proxyTolerance !== undefined && !(options.proxyTolerance >= 0 && options.proxyTolerance < Infinity))
     throw new RangeError("proxyTolerance must be a finite nonnegative number");
+  if (options.visibleTriangles !== undefined && typeof options.visibleTriangles !== "boolean" && options.visibleTriangles !== "covered")
+    throw new TypeError('visibleTriangles must be a boolean or "covered"');
+  if (options.raySpread !== undefined && options.raySpread !== 1 && options.raySpread !== 2)
+    throw new RangeError("raySpread must be 1 or 2");
+  if (options.reflectionRoughness !== undefined && !(options.reflectionRoughness > 0 && options.reflectionRoughness <= 1))
+    throw new RangeError("reflectionRoughness must be above 0 and at most 1");
   if (options.reserveTriangles !== undefined && !(Number.isInteger(options.reserveTriangles) && options.reserveTriangles >= 0))
     throw new RangeError("reserveTriangles must be a nonnegative integer");
-  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "materialBinning", "retainedPrepass", "visibleTriangles", "rayChunks", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass"] as const) {
+  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "materialBinning", "stillOcclusion", "retainedPrepass", "rayChunks", "nearLights", "leanVaryings", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass", "solidReflections", "closedProxies"] as const) {
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new TypeError(name + " must be a boolean");
   }
@@ -571,7 +604,7 @@ export function planSampling(options: HybridOptions) {
     motion: reuse || accumulate || upscale !== "off",
     validateColor: reuse || adaptive,
     bounces,
-    interleavedAO: !!options.interleavedAO && accumulate,
+    interleavedAO: !!options.interleavedAO && !options.stillOcclusion && accumulate,
     interleavedGI: !!options.interleavedGI && !diffuse && !reflections && accumulate,
     classifyReflections: adaptive && reflections,
     // Velocity and previous HDR use two sampled slots together. Adaptive

@@ -6,10 +6,12 @@ import { fit, type Room } from "../src/prepare/fit.ts";
 import { describe, prepare, type Prepared } from "../src/prepare/prepare.ts";
 import { reduce } from "../src/prepare/reduce.ts";
 import { STANDS } from "../src/prepare/sight.ts";
-import { collect } from "../src/prepare/scene.ts";
+import { collect, faced, samples } from "../src/prepare/scene.ts";
 import { decide, GROUP, linksOf, NONE, RUN } from "../src/prepare/runs.ts";
-import { between, StillLight } from "../src/prepare/still-light.ts";
+import { between, price, StillLight } from "../src/prepare/still-light.ts";
 import { gaps } from "../src/prepare/gap.ts";
+import { means } from "../src/prepare/mean.ts";
+import { directions, FRONT, straight } from "../src/prepare/light.ts";
 import { tracer, tree } from "../src/prepare/trace.ts";
 import { shown } from "../src/prepare/shown.ts";
 import { shares, under } from "../src/prepare/under.ts";
@@ -166,6 +168,28 @@ test("what is seen from behind alone is turned, and only what is seen from both 
   assert.equal((await alone(corners, () => 0)).index.length, 0);
 });
 
+test("a sheet that is seen from both sides is two, back to back", async () => {
+  const corners = soup(new T.PlaneGeometry(4, 4, 8, 8)), n = corners.length / 11;
+  const s = await reduce({
+    surfaces: [{ soup: shared(corners), corner: 0, importance: 1, crowd: false, thin: false, part: "sheets" }], ids: shared(new Uint32Array(n)), behind: shared(new Uint32Array(n).fill(1)), seen: shared(new Uint8Array(n / 3).fill(7)),
+    open: shared(new Float32Array(2).fill(2)), light: shared(Uint8Array.of(200, 40)), channels: 1, weights: [0.04], tree: standing(corners), world: new T.Matrix4().elements, eye: 1.6,
+  })(0), area = [0, 0];
+  assert(s.sides.every((side) => side === 1));
+  const index = drawn(s, [0, 0, 3], 1e-5);
+  for (let t = 0; t < index.length; t += 3) {
+    const [a, b, c] = [0, 1, 2].map((k) => new T.Vector3().fromArray(s.position, 3 * index[t + k])), z = a.z, twice = b.sub(a).cross(c.sub(a)).z, back = Number(twice < 0);
+    area[back] += Math.abs(twice) / 2;
+    assert(Math.abs(z + 0.001 * back) < 1e-6, String(z));
+    for (let k = 0; k < 3; k++) assert.equal(s.light[index[t + k]], back ? 40 : 200);
+  }
+  assert(area.every((a) => Math.abs(a - 16) < 1e-3), String(area));
+  // Another job has all the rest.
+  assert.equal((await reduce({
+    surfaces: [{ soup: shared(corners), corner: 0, importance: 1, crowd: false, thin: false, part: "solid" }], ids: shared(new Uint32Array(n)), seen: shared(new Uint8Array(n / 3).fill(7)),
+    open: shared(new Float32Array(1).fill(2)), light: shared(new Uint8Array(1)), channels: 1, weights: [0.04], tree: standing(corners), world: new T.Matrix4().elements, eye: 1.6,
+  })(0)).index.length, 0);
+});
+
 /** A yard: ground, a wall right through it, a box and a thing full of detail on this side, and one box behind the wall. */
 function yard(more: { wall?: boolean } = {}) {
   const root = new T.Group(), add = (name: string, g: T.BufferGeometry, x: number, y: number, z: number, m: Partial<T.MeshStandardMaterialParameters> = {}) => {
@@ -181,11 +205,12 @@ function yard(more: { wall?: boolean } = {}) {
   add("hidden", new T.BoxGeometry(1, 1, 1), 0, 0.5, -10);
   add("box", new T.BoxGeometry(2, 2, 2), 4, 1, 0);
   add("knot", new T.TorusKnotGeometry(0.8, 0.25, 200, 24), -4, 1.6, 0);
+  add("flag", new T.PlaneGeometry(1.5, 1, 6, 4).rotateY(Math.PI / 2), 0, 2, 3);
   const sun = new T.DirectionalLight(0xffffff, 3), lamp = new T.PointLight(0xffaa66, 20, 12), camera = new T.PerspectiveCamera();
   describe(sun, { moves: { at: [12], towards: () => ({ x: 0, y: 1, z: 0 }) }, sky: { all: () => 1 } });
   describe(lamp, { changes: "power", group: "lamps" });
   lamp.position.set(4, 3, 3);
-  describe(camera, { within: { area: [-9, -3, 9, 9], floor: () => 0, eyes: [1.5, 1.8] } });
+  describe(camera, { within: { area: [-9, -3, 9, 9], floor: (x, z) => (Math.abs(x - 4) < 1.1 && Math.abs(z) < 1.1 ? undefined : 0), eyes: [1.5, 2.6] } });
   root.add(sun, lamp, camera);
   return root;
 }
@@ -199,6 +224,88 @@ function lit(plan: Plan, data: ArrayBuffer, key: string, kind: string, where: (x
   assert(most >= 0, `no vertex of ${key} there`);
   return most;
 }
+
+test("a coarse corner has the mean of what is around it and faces as it does", () => {
+  // A step: a floor of black and white stripes 5 cm wide, and a red riser at its end.
+  const position: number[] = [], normal: number[] = [], shade: number[][] = [], quad = (p: number[][], n: number[], c: number[]) => { for (const k of [0, 1, 2, 0, 2, 3]) { position.push(...p[k]); normal.push(...n); shade.push(c); } };
+  for (let i = 0; i < 40; i++) for (let j = 0; j < 40; j++) quad([[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([x, y]) => [x / 20, y / 20, 0]), [0, 0, 1], i % 2 ? [1, 1, 1] : [0, 0, 0]);
+  for (let j = 0; j < 40; j++) quad([[2, j / 20, 0], [2, (j + 1) / 20, 0], [2, (j + 1) / 20, -0.2], [2, j / 20, -0.2]], [1, 0, 0], [1, 0, 0]);
+  const mean = means(Float32Array.from(position), Float32Array.from(normal), Uint32Array.from({ length: shade.length }, (_, i) => i), 3, (v, w, to, at) => { for (let a = 0; a < 3; a++) to[at + a] += w * shade[v][a]; }), out = new Float64Array(3);
+  assert(mean.at(1, 1, 0, 0, 0, 1, 0.4, out));
+  assert([...out].every((c) => Math.abs(c - 0.5) < 0.06), String(out));
+  assert(mean.at(2, 1, 0, 0, 0, 1, 0.4, out) && out[1] > 0.4, String(out));
+  assert(mean.at(2, 1, 0, 1, 0, 0, 0.4, out));
+  assert.deepEqual([...out].map((c) => Math.round(1e4 * c) / 1e4), [1, 0, 0]);
+  assert(!mean.at(1, 1, 3, 0, 0, 1, 0.4, out) && !mean.at(1, 1, 0, 0, 0, -1, 0.4, out));
+});
+
+test("light is looked for right before the side that is seen", () => {
+  // A cloth in soft folds, far from the origin, where a small turn of a normal is a long way.
+  const cloth = new T.PlaneGeometry(2, 1, 80, 20), p = cloth.attributes.position, fold = (x: number) => 0.06 * Math.sin(5 * x);
+  for (let i = 0; i < p.count; i++) p.setXYZ(i, p.getX(i) + 60, p.getY(i) + 8, fold(p.getX(i)) + 40);
+  cloth.computeVertexNormals();
+  const root = Object.assign(new T.Group(), { static: true }).add(new T.Mesh(cloth, new T.MeshStandardMaterial()), describe(new T.PerspectiveCamera(), { within: { area: [50, 30, 70, 50], floor: () => 0, eyes: [1.5, 1.8] } }));
+  const sampled = samples(collect(root));
+  for (const [code, sides] of [[1, [1]], [2, [-1]], [7, [1, -1]]] as const) {
+    const { places, ways } = faced(sampled, new Uint8Array(sampled.pale.length).fill(code), new Float32Array(2 * sampled.pale.length).fill(1 / 3)), count = ways.length / sides.length;
+    sides.forEach((side, n) => {
+      for (let s = n * count; s < (n + 1) * count; s++) {
+        // Where the sample looks to is `ways`, along its normal or against it.
+        const [x, , z, , , nz] = places.subarray(6 * s, 6 * s + 6), off = side * (z - 40 - fold(x - 60));
+        assert.equal(Math.sign(ways[s] === 2 ? -nz : nz), side);
+        assert(off > -0.002 && off < 0.02, `${off} m before side ${side}, seen ${code}`);
+      }
+    });
+  }
+});
+
+test("what lies right under a cover has the light of the cover", () => {
+  // Three beds of a metre: one behind a panel 6 mm before it, one in a block half a metre thick, one in the open.
+  const solid: number[] = [], seen: number[] = [], quad = (x: number, z: number, wide: number, up: 1 | -1, code: number) => {
+    const c = [[x - wide, 0], [x + wide, 0], [x + wide, 1], [x - wide, 1]].map(([u, v]) => [u, 2 * wide * (v - 0.5), z]);
+    for (const k of up > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2]) solid.push(...c[k]);
+    seen.push(code, code);
+  };
+  for (const x of [0, 10, 20]) quad(x, 0, 0.5, 1, 1);
+  quad(0, 0.006, 0.6, 1, 1);
+  // The underside of the block is seen by nobody.
+  quad(10, 0.006, 0.6, -1, 0);
+  quad(10, 0.5, 0.6, 1, 1);
+  const places = [0, 10, 20].flatMap((x) => [x, 0, 0, 0, 0, 1]), light = new SharedArrayBuffer(4 * 3);
+  const at = straight({
+    tree: tree(Float32Array.from(solid), Uint32Array.from({ length: seen.length }, (_, i) => i)), sky: [new Float32Array(directions.length).fill(1)], lamps: [], groups: 0, suns: [],
+    at: shared(Float32Array.from(places)), solid: shared(Float32Array.from(solid)), seen: shared(Uint8Array.from(seen)), ways: shared(Uint8Array.of(1, 1, 1)), homes: shared(Uint32Array.of(0, 6, 12)), spots: shared(new Float32Array(2 * seen.length).fill(1 / 3)),
+    side: new SharedArrayBuffer(3), hits: new SharedArrayBuffer(4 * 3 * FRONT), light, bulbs: new SharedArrayBuffer(0), open: new SharedArrayBuffer(4 * 3),
+  } as unknown as Parameters<typeof straight>[0]);
+  for (const s of [0, 1, 2]) at(s);
+  const [covered, buried, open] = new Float32Array(light);
+  assert.equal(open, 1);
+  assert.equal(covered, 1);
+  assert(buried < 0.05, String(buried));
+});
+
+test("the side of a stone that goes on under the mortar gets the light of what is seen of it", () => {
+  // A joint a centimetre wide between two sides eight high, with mortar two below their tops. Light is asked for at the lower
+  // edge of one side: once with nothing known of where it is seen, once with the middle of the part above the mortar.
+  const solid: number[] = [], quad = (...c: number[][]) => { for (const k of [0, 1, 2, 0, 2, 3]) solid.push(...c[k]); };
+  quad([0, 0, 1], [0, 0, -1], [0, 0.08, -1], [0, 0.08, 1]);
+  quad([0.01, 0, -1], [0.01, 0, 1], [0.01, 0.08, 1], [0.01, 0.08, -1]);
+  for (const y of [0.06, 0]) quad([-1, y, 1], [1, y, 1], [1, y, -1], [-1, y, -1]);
+  const lit = (spot: number[]) => {
+    const light = new SharedArrayBuffer(4), triangles = solid.length / 9, spots = Float32Array.from({ length: 2 * triangles }, (_, i) => spot[i % 2]);
+    straight({
+      tree: tree(Float32Array.from(solid), Uint32Array.from({ length: triangles }, (_, i) => i)), sky: [new Float32Array(directions.length).fill(1)], lamps: [], groups: 0, suns: [],
+      at: shared(Float32Array.of(0, 0.03, 0.2, 1, 0, 0)), solid: shared(Float32Array.from(solid)), seen: shared(new Uint8Array(triangles).fill(1)), ways: shared(Uint8Array.of(1)), homes: shared(Uint32Array.of(0)), spots: shared(spots),
+      side: new SharedArrayBuffer(1), hits: new SharedArrayBuffer(4 * FRONT), light, bulbs: new SharedArrayBuffer(0), open: new SharedArrayBuffer(4),
+    } as unknown as Parameters<typeof straight>[0])(0);
+    return new Float32Array(light)[0];
+  };
+  const dark = lit([-1, -1]);
+  assert(dark < 0.03, String(dark));
+  const got = lit([0.05, 0.9]);
+  // At the mouth of the joint half of the sky is before it, and no more.
+  assert(got > 0.3 && got < 0.6, String(got));
+});
 
 test("copies of one geometry come out as if each were a mesh of its own", () => {
   const box = new T.BoxGeometry(1, 2, 3), material = new T.MeshStandardMaterial({ name: "box" }), places = [new T.Matrix4().makeTranslation(3, 1, 0), new T.Matrix4().makeRotationY(0.4).setPosition(-2, 1, 1), new T.Matrix4().makeScale(-1, 1, 1).setPosition(0, 1, 5)];
@@ -247,12 +354,41 @@ test("a scene is prepared from its objects and what is said of them", async (t) 
     assert(lit(plan, data, "box", "lamps", top) > 10 * lit(plan, data, "wall", "lamps", (x) => x < -15));
   });
 
+  await t.test("a flag has two sides, each in its own light", () => {
+    assert(!plan.surfaces.some((s) => s.key === "flag" && !s.sheets));
+    const s = plan.surfaces.find((s) => s.key === "flag")!, C = plan.channels.length, c = plan.channels.findIndex((c) => c.kind === "lamps"), { position, index } = shapeOf(data, s), light = view<Uint8Array>(data, s.light), normal = view<Int16Array>(data, s.normal);
+    const sides = [1, -1].map((way) => Array.from({ length: s.vertices }, (_, v) => v).filter((v) => Math.sign(normal[2 * v]) === way)), bright = sides.map((list) => list.reduce((n, v) => n + (light[C * v + c] / 255) ** 2 * plan.channels[c].full, 0) / list.length);
+    assert(bright[0] > 10 * bright[1], `${bright} of the lamp in front of it`);
+    // Back to back: whoever draws no backs sees one of them from either side.
+    for (let t = 0; t < index.length; t += 3) {
+      const [a, b, d] = [0, 1, 2].map((k) => new T.Vector3().fromArray(position, 3 * index[t + k])), way = Math.sign(b.sub(a).cross(d.sub(a)).x);
+      for (let k = 0; k < 3; k++) { assert.equal(Math.sign(normal[2 * index[t + k]]), way); assert(Math.abs(position[3 * index[t + k]] - (way > 0 ? 0 : -0.001)) < 1e-6); }
+    }
+  });
+  await t.test("light has the colour of what sent it on", () => {
+    // All is grey here.
+    assert.deepEqual(plan.sent!.colour, [1, 1, 1]);
+    const [most, less] = plan.sent!.sky;
+    assert(most > 0.1 && most < 1 && less > 0, String(plan.sent!.sky));
+    const worth = [0, 1, 2].map(() => new T.Vector4()), sent = { colour: [1.2, 1, 0.5] as [number, number, number], sky: [1, 1] as [number, number] };
+    price({ sky: ["all"], groups: ["lamps"], sent }, [{ kind: "sky", of: 0, full: 1 }, { kind: "sun-sent", of: 0, full: 0.5 }, { kind: "lamps", of: 0, full: 2 }], { at: 12, sky: { all: new T.Color(1, 1, 1) }, sun: new T.Color(2, 2, 2), lamps: { lamps: new T.Color(3, 3, 3) } }, [1], worth);
+    assert.deepEqual(worth.map((v) => v.toArray()), [[1, 1.2, 6, 0], [1, 1, 6, 0], [1, 0.5, 6, 0]]);
+  });
+  await t.test("the air has the light of each side", () => {
+    const { size: [wide, deep], from, square, channels, data: ref } = plan.air!, bytes = view<Uint8Array>(data, ref), step = bytes.length / (wide * deep), C = channels.length;
+    // In front of the wall at z = -5.8, and near the lamp.
+    const at = (x: number, z: number, face: number, c: number) => (bytes[(Math.floor((x - from[0]) / square) + wide * Math.floor((z - from[1]) / square)) * step + face * C + c] / 255) ** 2 * channels[c].full, sky = channels.findIndex((c) => c.kind === "sky");
+    assert.equal(step, 6 * C + plan.lamps.length);
+    assert(at(8, -2.5, 5, sky) < 0.7 * at(8, -2.5, 4, sky), "towards the wall and away from it");
+    assert(at(8, 8, 2, sky) > 1.5 * at(8, 8, 0, sky) && at(8, 8, 0, sky) > 1.2 * at(8, 8, 3, sky), [0, 1, 2, 3, 4, 5].map((f) => at(8, 8, f, sky)).join());
+  });
+
   const room = (geometry: number): Room => ({ geometry, vertex: 26, index: 2, radians: 0.0005, light: ["sun", "sky"] });
   await t.test("a device's share draws what the whole would, from any place and with a pixel no smaller than its own", () => {
     const some = fit(plan, data, room(1e9)), part = dataOf(some);
     assert.deepEqual(some.plan.channels.map((c) => c.kind), ["sun", "sky"]);
     for (const s of plan.surfaces) {
-      const a = shapeOf(data, s), b = shapeOf(part, some.plan.surfaces.find((o) => o.key === s.key)!);
+      const a = shapeOf(data, s), b = shapeOf(part, some.plan.surfaces.find((o) => o.key === s.key && o.sheets === s.sheets)!);
       for (const eye of [[0, 1.6, 8], [-4, 1.6, 3], [8, 1.7, -2]]) for (const radians of [0.0005, 0.004, 0.03]) {
         const at = eye.map((x) => x), key = ({ position }: Shape, index: number[]) => index.map((v) => position.subarray(3 * v, 3 * v + 3).join()).sort().join(";");
         assert.equal(key(b, drawn(b, at, radians)), key(a, drawn(a, at, radians)), `${s.key} from ${eye} at ${radians}`);

@@ -1508,6 +1508,20 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// This `CommandEncoder` must be in the "closed" state.
     unsafe fn begin_encoding(&mut self, label: Label) -> Result<(), DeviceError>;
 
+    /// Say that the encoding just begun runs right after `last`.
+    ///
+    /// A backend may then record both into one native command buffer. The default does nothing.
+    ///
+    /// # Safety
+    ///
+    /// - This `CommandEncoder` must be in the "recording" state, with nothing recorded since [`begin_encoding`].
+    /// - `last` must come from this `CommandEncoder`, and must not have been submitted.
+    /// - The two must be submitted together. What stands between them in that submission must hold no commands other than
+    ///   transitions and resets of queries.
+    ///
+    /// [`begin_encoding`]: CommandEncoder::begin_encoding
+    unsafe fn continue_encoding(&mut self, _last: &<Self::A as Api>::CommandBuffer) {}
+
     /// Discard the command list under construction.
     ///
     /// If an error has occurred while recording commands, this

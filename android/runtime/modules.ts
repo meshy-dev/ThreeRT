@@ -37,6 +37,10 @@ export function applyPlan(source:string, plan:ModulePlan) {
   return segments.join('');
 }
 
+/** The body of the function a module is evaluated as: `new Function(...PARAMETERS, body)`. */
+export const PARAMETERS = ['__trtMeta','__trtDeps','__trtNS','__trtLoad'];
+export const moduleBody = (source:string, plan:ModulePlan) => '"use strict";\n'+applyPlan(source,plan);
+
 const AsyncFunction = Object.getPrototypeOf(async()=>{}).constructor;
 type Namespace = Record<string,unknown>;
 interface Linked {
@@ -77,8 +81,12 @@ export function moduleLoader(baseUrl:string, plans:Modules,
   async function prepare(record:Linked) {
     const {url,plan,path}=record;
     const source=await verifiedRead(url,plan.sha256);
-    const code='"use strict";\n'+applyPlan(source,plan)+'\n//# sourceURL='+url;
-    const args=['__trtMeta','__trtDeps','__trtNS','__trtLoad',code];
+    const body=moduleBody(source,plan);
+    // A host whose page was compiled before (tools/tsn/build.ts) has the function already. It throws for a body that is
+    // not part of its build.
+    const compiled=(globalThis as any).__native?.sys?.compiled;
+    if(compiled){record.evaluate=compiled(body,path);return;}
+    const args=[...PARAMETERS,body+'\n//# sourceURL='+url];
     try {
       // Synchronous modules run to completion in dependency order. A
       // top-level await suspends its own branch without blocking siblings.

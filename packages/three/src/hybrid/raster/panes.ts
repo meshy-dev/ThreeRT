@@ -26,8 +26,8 @@ export class PaneReflections implements Feature {
   static readonly stays = "running";
 
   /** The reflections of the last picture know only the solid surfaces. */
-  static create({ plan, diffuse, reflections }: FeatureSetup) {
-    return diffuse && reflections && !plan.reuseMode ? new PaneReflections() : undefined;
+  static create({ plan, reflections }: FeatureSetup) {
+    return reflections && !plan.reuseMode ? new PaneReflections() : undefined;
   }
 
   // The filter makes the roughness of the glass, also without a denoiser.

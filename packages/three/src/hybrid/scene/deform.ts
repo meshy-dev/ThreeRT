@@ -111,8 +111,9 @@ fn packed(v: vec3f) -> u32 {
 `;
 /** What the material's own program reads. */
 const motion = (slots:number) => struct("Motion", { params: array(vec4f,slots), clock: f32 });
-/** Vertices of one copy, and those that the buffers have room for. The objects of a batch have `count` together. */
-const Dimensions = struct("Dimensions", { count: u32, copies: u32, capacity: u32 });
+/** Vertices of one copy, and those that the buffers have room for. The objects of a batch have `count` together. What is
+ *  worked out are the vertices from `first` up to `end`. */
+const Dimensions = struct("Dimensions", { count: u32, copies: u32, capacity: u32, first: u32, end: u32 });
 /** Bits of a number that make a finite one if they are read as a float. */
 const TAG = 0x40000000;
 /** The object of a batch that a vertex is of: the last one that begins there or before (`ObjectLayout.blocks`). */
@@ -159,11 +160,11 @@ fn position(i: VertIn) -> vec3f {
 ${v.code}
   return p;
 }
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
-  ${objects ? `if (id.x >= shape.count) { return; }
-  let copy = objectOf(id.x);
-  let k = id.x - objectStart(copy,0u) + objectStart(copy,1u);` : `if (id.x >= shape.count*shape.copies) { return; }
-  let k = ${placed ? "id.x % shape.count" : "id.x"};
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) call: vec3u) {
+  let id = vec3u(call.x + shape.first, 0, 0);
+  if (id.x >= shape.end) { return; }
+  ${objects ? `let copy = objectOf(id.x);
+  let k = id.x - objectStart(copy,0u) + objectStart(copy,1u);` : `let k = ${placed ? "id.x % shape.count" : "id.x"};
   let copy = ${placed ? "id.x / shape.count" : "0u"};`}
   ${streams.length ? `var a = source[k];
   ${streams.map(readStream).join("\n  ")}` : "let a = source[k];"}
@@ -222,6 +223,8 @@ ${v.code}
 // shading normals stay authored, just as in Three's position-only override.
 // Recompute tangent frames for all combinations of UV and vertex color.
 const Layout = struct("Layout", {
+  /** From which to which triangle. */
+  first: u32,
   faces: u32,
   /** The first normal of the draw. */
   start: u32,
@@ -295,7 +298,7 @@ fn tangent(at: u32, b: vec3f, c: vec3f) {
   corners[at+1u].z = axis.x | (axis.y << 8u) | (densityCode(q) << 16u) | select(0u,0x40000000u,det<0.0) | (last.z & 0x80000000u);
 }` : ""}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
-  let k = id.x;
+  let k = id.x + info.first;
   if (k >= info.faces) { return; }
   var start = 3u*k;
   var offset = 0u;
@@ -354,6 +357,32 @@ function same<T>(a: readonly T[], b: readonly T[]) {
   return true;
 }
 
+/** A run of corners. */
+type Range = { start: number; count: number };
+/** What a draw reads of a geometry: its corners and its vertices, each from the first up to the end. */
+type Reads = { corners: [number, number]; vertices: [number, number] };
+const read = new WeakMap<T.BufferAttribute, { version: number; runs: Map<string, [number, number]> }>();
+/** The levels of detail of a mesh often lie one after the other in the same buffers, and only one of them is drawn. */
+function readBy(g: T.BufferGeometry, ranges: readonly Range[]): Reads | undefined {
+  const { index } = g, all = (index ?? g.getAttribute("position")).count;
+  let from = Infinity, to = 0;
+  for (const { start, count } of ranges) { from = Math.min(from, start); to = Math.max(to, start + count); }
+  if (!(to > from) || to > all || from % 3 || to % 3 || to - from > 0.8 * all) return;
+  if (!index) return { corners: [from, to], vertices: [from, to] };
+  let known = read.get(index);
+  if (known?.version !== index.version) read.set(index, known = { version: index.version, runs: new Map() });
+  const key = `${from} ${to}`;
+  let vertices = known.runs.get(key);
+  if (!vertices) {
+    let low = Infinity, high = 0;
+    for (let i = from; i < to; i++) { const v = index.getX(i); if (v < low) low = v; if (v > high) high = v; }
+    // An animated range would fill the memory.
+    if (known.runs.size > 64) known.runs.clear();
+    known.runs.set(key, vertices = [low, high + 1]);
+  }
+  return { corners: [from, to], vertices };
+}
+
 /** What a draw needs to know of its vertices before they are computed: in a compile, that is all there is. */
 class DrawnVertices {
   readonly track: boolean;
@@ -393,6 +422,9 @@ class Deformed extends DrawnVertices {
   /** Where the output has the blocks of the objects. */
   readonly table: number;
   private uploaded = 0;
+  private window = "";
+  /** What the draws of this frame read. Undefined: all of it. */
+  reads?: Reads;
   private source?: GPUBuffer;
   private readonly dimensions: GPUBuffer;
   private uniforms?: VertexBindings;
@@ -442,7 +474,9 @@ class Deformed extends DrawnVertices {
     this.geometry.setIndex(instances instanceof ObjectVertices ? instances.corners : g.index);
     const rebound = this.source !== rest.buffer;
     const copies = instances?.count ?? 1, layout = objects?.version ?? copies;
-    const resized = this.uploaded !== layout;
+    const [first, end] = this.reads?.vertices ?? [0, this.total], window = `${first} ${end}`;
+    // What was not worked out before has no place before this one either.
+    const resized = this.uploaded !== layout || this.window !== window;
     const edited = resized || rebound || rest.changed === rest.frame || this.program !== kernel;
     if (rebound || this.program !== kernel || this.uniforms !== bindings || this.bound !== bindings.bound || !same(written, this.written)) {
       this.group = kernel.group(device, kernel.resources<Bindable>({ ...bindings.resources, ...streams, source: rest.buffer,
@@ -459,10 +493,11 @@ class Deformed extends DrawnVertices {
     this.enabled = !resized && this.changed && this.revision > 0 ? 1 : 0;
     if (!this.changed) return 0;
     if (resized) {
-      const shape = Object.assign(Dimensions.create(), { count: objects?.vertices ?? this.count, copies, capacity: this.capacity });
+      const shape = Object.assign(Dimensions.create(), { count: objects?.vertices ?? this.count, copies, capacity: this.capacity, first, end });
       device.queue.writeBuffer(this.dimensions, 0, Dimensions.bytes(shape));
       if (objects) device.queue.writeBuffer(this.buffer, 4*this.table, objects.blocks.slice(0, 2*copies).map(n => n | TAG));
       this.uploaded = layout;
+      this.window = window;
     }
     if (edited) this.sourceRevision++;
     this.uniformRevision = bindings.revision;
@@ -895,7 +930,7 @@ export class DeformationPass {
     return layout;
   }
 
-  add(o: T.Mesh, g: T.BufferGeometry, m: T.Material, vertex: Vertex, shadow = false, sections?: Uint32Array, owner:object=o, pose=false, track=false) {
+  add(o: T.Mesh, g: T.BufferGeometry, m: T.Material, vertex: Vertex, shadow = false, sections?: Uint32Array, owner:object=o, pose=false, track=false, ranges: readonly Range[] = []) {
     const count = g.getAttribute("position").count;
     const objects = o instanceof ObjectCopies && placedVertex(o,vertex) ? o.layout : undefined;
     const limits = this.device.limits as GPUSupportedLimits & { maxBlasGeometryCount?: number; maxBlasPrimitiveCount?: number };
@@ -912,8 +947,8 @@ export class DeformationPass {
     const total = objects?.vertices ?? count * (copies || 1), corners = objects?.corners ?? indices * (copies || 1);
     const stride = 8 + extras.length*4;
     const buffers = 3 + streams.length + (vertex.resources?.filter(r => r.space === "storage,read").length ?? 0);
-    const ranges = copies && !objects && trianglesPerCopy(indices, sections) ? 1 : copies * (sections ? sections.length / 3 : 1);
-    if (buffers > limits.maxStorageBuffersPerShaderStage || ranges > (limits.maxBlasGeometryCount ?? 4096) || corners/3 > (limits.maxBlasPrimitiveCount ?? Infinity) ||
+    const parts = copies && !objects && trianglesPerCopy(indices, sections) ? 1 : copies * (sections ? sections.length / 3 : 1);
+    if (buffers > limits.maxStorageBuffersPerShaderStage || parts > (limits.maxBlasGeometryCount ?? 4096) || corners/3 > (limits.maxBlasPrimitiveCount ?? Infinity) ||
         count*stride*4 > max || corners*4 > max || total*resultWidth*4 > max || words*4 > max ||
         copies*(16+width*4)*4 > max ||
         Math.max(total, corners/3) > 64*limits.maxComputeWorkgroupsPerDimension) return;
@@ -960,6 +995,8 @@ export class DeformationPass {
         this.bytes += bytes;
         if (bytes) d.changed = true;
       }
+      // What has a pose has these buffers to itself. Others may share them, each with a range of its own.
+      d.reads = pose && !copies ? readBy(g, ranges) : undefined;
       const before = this.inputs.bytes;
       const rest = this.inputs.rest(this.device,g,extras);
       const written: unknown[] = [];
@@ -1001,8 +1038,9 @@ export class DeformationPass {
       if (!d.changed) continue;
       encoder ??= this.device.createCommandEncoder();
       pass ??= encoder.beginComputePass();
-      dispatch(pass,this.device,d.program!,d.group!,d.total);
-      this.dispatched += d.total;
+      const [first, end] = d.reads?.vertices ?? [0, d.total];
+      dispatch(pass,this.device,d.program!,d.group!,end-first);
+      this.dispatched += end-first;
     }
     if (encoder && pass) {
       pass.end();
@@ -1038,7 +1076,9 @@ export class DeformationPass {
       }
       const authored = d.ownNormals ? 2 : !g.hasAttribute("normal") ? 0 : d.resultWidth > 3 ? 2 : 1;
       const { faces: layout } = this;
-      layout.faces = n/3;
+      const [first, end] = d.reads?.corners ?? [0, n];
+      layout.first = first/3;
+      layout.faces = end/3;
       layout.start = d.normal.offset;
       layout.authored = authored;
       layout.vertices = d.capacity;
@@ -1071,7 +1111,7 @@ export class DeformationPass {
         d.faceGroup = { kernel, buffers, group: kernel.group(device,buffers) };
       }
       pass ??= encoder.beginComputePass();
-      dispatch(pass,device,kernel,d.faceGroup!.group,n/3);
+      dispatch(pass,device,kernel,d.faceGroup!.group,(end-first)/3);
       d.facesDirty = false;
     }
     pass?.end();

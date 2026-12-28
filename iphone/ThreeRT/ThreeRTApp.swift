@@ -120,7 +120,7 @@ struct SettingsView: View {
                         ForEach(Preferences.caps, id: \.0) { Text($0.1).tag($0.0) }
                     }
                 } header: { Text("Graphics") } footer: {
-                    Text("Resolution: the most pixels a game draws (its height); the screen scales the picture to fit.")
+                    Text("Resolution: the most pixels a game draws (its height); the screen scales the picture to fit. Automatic is 1080p with ray tracing and 720p without.")
                 }
                 Section {
                     Toggle("Meshy Land games", isOn: $settings.meshyLand)

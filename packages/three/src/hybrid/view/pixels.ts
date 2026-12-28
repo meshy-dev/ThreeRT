@@ -1,6 +1,6 @@
 import { depthWGSL } from "./depth.ts";
 import { decodeNormal, reflectionGuide, shownWGSL } from "./guide.ts";
-import { lightWGSL } from "./light.ts";
+import { Light, lightWGSL } from "./light.ts";
 import { decodeMotion } from "./motion.ts";
 import { unpackReceiver } from "./receiver.ts";
 import { groupedPhasesWGSL, interleavedPhaseWGSL, samplingWGSL } from "./sampling.ts";
@@ -18,6 +18,7 @@ fn receiver(p: vec2i) -> vec4f {
   return vec4f(n, lobeWidth(m.w));
 }
 fn receiverUse(p: vec2i) -> u32 { return lightUse(textureLoad(normals, p, 0).w); }
+fn receiverKnown(p: vec2i) -> bool { return lightKnown(textureLoad(normals, p, 0).w); }
 `;
 
 /** What every pass of a view starts from: the pixels of the picture, the surfaces on them, and the grids on which the
@@ -29,7 +30,7 @@ const PI: f32 = 3.14159265358979;
 // Three's minimum width is 0.045. Include its nearest binary16 value.
 const MIRROR_WIDTH = 0.0451;
 ${ViewParams.wgsl}${lightWGSL}@group(0) var<uniform> params: ViewParams;
-@group(0) var depth: texture_depth_2d;
+${Light.loader("shadowLight", "params.lights[i]", "i: u32")}${Light.loader("sunNow", "params.sun")}@group(0) var depth: texture_depth_2d;
 @group(0) var normals: texture_2d<f32>;
 ${library}
 // The ray flag that culls the triangles facing away. The instances say which side is which (facesOf in gather.ts), and

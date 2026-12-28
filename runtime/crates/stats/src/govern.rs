@@ -63,8 +63,12 @@ pub struct Axis {
     /// Until when (µs) the step from i to i + 1 is not worth trying for a stage (down), or the one back up is not.
     down_after: Vec<[u64; 4]>,
     up_after: Vec<u64>,
+    /// The highest rate that was held for a while without the step from i to i + 1.
+    held: Vec<u16>,
     down_wait: u64,
     up_wait: u64,
+    /// When a step came back last. One that has to go again soon came back too early, whatever its trial said.
+    up_at: u64,
 }
 
 impl Axis {
@@ -81,8 +85,10 @@ impl Axis {
             left: vec![[None; 4]; n],
             down_after: vec![[0; 4]; n],
             up_after: vec![0; n],
+            held: vec![0; n],
             down_wait: HOLD,
             up_wait: HOLD,
+            up_at: 0,
         }
     }
     /// The place of the step from each level to the next.
@@ -203,12 +209,19 @@ const FRAMES: u32 = 14;
 /// A step that did nothing is not tried again before this, then twice as long, and so on.
 const HOLD: u64 = 20 * SECOND;
 const HOLD_MAX: u64 = 640 * SECOND;
+/// So many looks in time, one after the other, are a calm while.
+const CALM: u32 = 12;
 /// Share of the budget a stage may take: when stepping down, when the device is hot, and what stepping up may lead to.
 const GOAL: f32 = 0.9;
 const GOAL_HOT: f32 = 0.7;
+/// The share of the work at which a hot device has been spared enough. It lowers its own clocks, and with them every frame
+/// takes as long as before: by their time alone it would lose all there is to lose, and stay hot.
+const SPARED: f32 = 0.78;
 const ROOM: f32 = 0.9;
 /// The same for a higher rate, with a swing it may have.
 const ROOM_RATE: f32 = 0.85;
+/// An even lower rate is better than an uneven higher one, but not than one that is nearly reached: this share of it.
+const NEARLY: f32 = 0.8;
 /// What a step is taken to save before it was ever seen.
 const GUESS: f32 = 0.12;
 pub const RECORD: usize = 24;
@@ -233,8 +246,15 @@ pub struct Governor {
     rate_wait: u64,
     /// When it went up.
     rate_up: u64,
+    /// What the stages took before it went down, and at which levels.
+    fast: Option<(Costs, Vec<usize>)>,
     /// What the stages took at the last two looks, if nothing was changed since.
     last: [Option<Costs>; 2],
+    /// The levels there were when the device got hot. None for one that was hot before the first look.
+    cool: Option<Vec<usize>>,
+    was_cool: bool,
+    /// The last step came back and stayed in time.
+    returning: bool,
     pub record: VecDeque<Decision>,
     /// The last judgement.
     pub verdict: Option<Verdict>,
@@ -265,7 +285,11 @@ impl Governor {
             rate_hold: 0,
             rate_wait: HOLD,
             rate_up: 0,
+            fast: None,
             last: [None; 2],
+            cool: None,
+            was_cool: false,
+            returning: false,
             record: VecDeque::new(),
             verdict: None,
             exhausted: false,
@@ -308,6 +332,11 @@ impl Governor {
     /// The axis with what an earlier run has seen: a share, or it is not one.
     fn known(mut axis: Axis, level: &Value, left: &Value) -> Axis {
         axis.level = (level.num().unwrap_or(0.0).max(0.0) as usize).min(axis.lowest());
+        // The device may be cooler today, or the scene another. That is worth a try, and not many.
+        if axis.level > 0 {
+            axis.held[..axis.level].fill(u16::MAX);
+            axis.up_wait = HOLD_MAX / 4;
+        }
         for (to, from) in axis.left.iter_mut().zip(left.list()) {
             *to = core::array::from_fn(|k| from.list().get(k).and_then(Value::num).filter(|v| (0.05..=1.0).contains(v)));
         }
@@ -318,8 +347,10 @@ impl Governor {
     pub fn save(&self) -> String {
         let mut j = Json::default();
         j.open('{').key("rate").int(self.target() as u64).key("axes").open('{');
-        for a in self.axes.iter().filter(|a| !a.fixed) {
-            j.key(&a.name).open('{').key("level").int(a.level as u64).key("of").int(a.steps.len() as u64);
+        for (i, a) in self.axes.iter().enumerate().filter(|(_, a)| !a.fixed) {
+            // Heat passes. The next start is not made to look like it.
+            let level = self.cool.as_ref().and_then(|cool| cool.get(i)).map_or(a.level, |&was| was.min(a.level));
+            j.key(&a.name).open('{').key("level").int(level as u64).key("of").int(a.steps.len() as u64);
             j.key("left").open('[');
             for left in &a.left {
                 j.open('[');
@@ -430,7 +461,11 @@ impl Governor {
         }
         if less {
             self.rate_hold = self.rate_hold.min(HOLD / 4);
-            self.axes.iter_mut().for_each(|a| a.up_after.fill(0));
+            // Sooner, and still later each time: where the player walks the load comes and goes all the while.
+            for a in &mut self.axes {
+                let soon = now + a.up_wait.saturating_sub(HOLD) / 4;
+                a.up_after.iter_mut().for_each(|at| *at = soon.min(*at));
+            }
             self.last = [None; 2];
         }
         self.last = if self.trial.is_some() { [None; 2] } else { [Some(costs), self.last[0]] };
@@ -450,15 +485,43 @@ impl Governor {
             return changes;
         }
         let late = !matches!(v.limit, Limit::None);
-        let goal = v.budget * if v.hot { GOAL_HOT } else { GOAL };
-        if late || v.hot && v.cost > goal {
+        if !v.hot {
+            (self.cool, self.was_cool) = (None, true);
+        } else if self.was_cool && self.cool.is_none() {
+            self.cool = Some(self.axes.iter().map(|a| a.level).collect());
+        }
+        // What a device that came hot was spared already nobody knows: it is only asked to be in time.
+        let spare = v.hot && self.cool.is_some();
+        let goal = v.budget * if late { GOAL } else { GOAL_HOT };
+        if late || spare && v.cost > goal && self.spared(place(v.stage), None) > SPARED {
             self.clean = 0;
             let limit = if late { v.limit } else { v.stage };
             return self.lower(s, Verdict { limit, ..v }, goal, now);
         }
         self.exhausted = false;
         self.clean += 1;
-        if v.hot { Vec::new() } else { self.raise(s, v, now) }
+        if self.clean >= CALM {
+            let rate = self.target();
+            for a in &mut self.axes {
+                a.held[a.level..].iter_mut().for_each(|held| *held = rate.max(*held));
+                if now >= a.up_at + a.up_wait {
+                    a.up_wait = HOLD;
+                }
+            }
+        }
+        self.raise(s, v, now)
+    }
+
+    /// What the steps since the device got hot have left of a stage's work, with another level of an axis if there is one. A
+    /// step counts for what it was seen to save, and for something in any case: lower clocks hide it.
+    fn spared(&self, k: usize, other: Option<(usize, usize)>) -> f32 {
+        let Some(cool) = self.cool.as_ref().filter(|cool| cool.len() == self.axes.len()) else { return 1.0 };
+        self.axes.iter().zip(cool).enumerate().filter(|(_, (a, _))| a.relieves.covers(STAGES[k])).fold(1.0, |all, (i, (a, &was))| {
+            let level = other.filter(|o| o.0 == i).map_or(a.level, |o| o.1);
+            let part = a.left[level.min(was)..level.max(was)].iter()
+                .fold(1.0, |part, left| part * left[k].map_or(1.0 - GUESS, |left| left.min(1.0 - GUESS)));
+            if level < was { all / part } else { all * part }
+        })
     }
 
     /// Whether the last step did what it was for.
@@ -519,8 +582,8 @@ impl Governor {
             }
             Kind::Raise => {
                 a.learn(to..from, &kept(false, from - to));
-                if matches!(v.limit, Limit::None | Limit::Elsewhere) {
-                    a.up_wait = HOLD;
+                self.returning = matches!(v.limit, Limit::None | Limit::Elsewhere);
+                if self.returning {
                     return None;
                 }
                 a.up_after[to] = now + a.up_wait;
@@ -567,12 +630,14 @@ impl Governor {
             }
         }
         if !moves.is_empty() {
-            self.exhausted = false;
+            (self.exhausted, self.returning) = (false, false);
             return self.apply(Kind::Lower, &moves, v, s, cost, now);
         }
-        // All that may go before it has gone. An even lower rate is better than an uneven higher one.
-        self.exhausted = !slower;
-        if slower && self.waiting(v.limit, keep) {
+        // All that may go before it has gone.
+        let nearly = s.fps >= NEARLY * self.target() as f32;
+        self.exhausted = !slower || nearly;
+        if slower && !nearly && self.waiting(v.limit, keep) {
+            self.fast = Some((costs(s), self.axes.iter().map(|a| a.level).collect()));
             return self.apply(Kind::Lower, &[(Change::RATE, self.rate + 1)], v, s, cost, now);
         }
         Vec::new()
@@ -590,7 +655,7 @@ impl Governor {
         if self.clean < if self.roomy { 1 } else { 3 } {
             return Vec::new();
         }
-        if let Some(moves) = self.faster(s, now) {
+        if let Some(moves) = if v.hot { None } else { self.faster(s, now) } {
             return self.apply(Kind::Raise, &moves, v, s, v.cost, now);
         }
         // The last sacrifice comes back first, and several at once while there is far more room than they need.
@@ -600,10 +665,16 @@ impl Governor {
         let mut moves: Vec<(usize, usize)> = Vec::new();
         let costs = costs(s);
         let mut grown = [1.0; 4];
+        // On the way back to a picture that was in time before nothing has to be waited for.
+        let calm = |held: bool| if held && self.returning { 3 } else { CALM };
         for (_, i, to) in lowered {
             let a = &self.axes[i];
             let at = moves.iter().find(|m| m.0 == i).map_or(a.level, |m| m.1);
             if at != to + 1 || now < a.up_after[to] {
+                continue;
+            }
+            // A hot device gets back what it lost to a load, and not what it is spared.
+            if v.hot && (!moves.is_empty() || self.cool.is_some() && self.spared(place(v.stage), Some((i, to))) > SPARED) {
                 continue;
             }
             let more: [f32; 4] = core::array::from_fn(|k| {
@@ -616,9 +687,12 @@ impl Governor {
                     return cost * (1.5 * more[k] - 0.5) < ROOM * v.budget;
                 }
                 // A processor with little to do slows down and takes longer for the same. So after a calm while a
-                // step is tried although the numbers are close, and taken back if they were right.
-                let most = if a.left[to][k].is_some() { 0.98 } else { 1.1 };
-                cost * more[k] < ROOM * v.budget || self.clean >= 12 && cost * more[k] < most * v.budget
+                // step is tried although the numbers are close, and taken back if they were right. Where the game
+                // has been in time without the step, or has been in time for long, it is tried whatever they say: a
+                // phone's GPU is as busy with fewer pixels as it was with all of them.
+                let held = a.held[to] >= self.target();
+                let most = if held || self.clean >= 3 * CALM { f32::MAX } else if a.left[to][k].is_some() { 0.98 } else { 1.1 };
+                cost * more[k] < ROOM * v.budget || self.clean >= calm(held) && cost * more[k] < most * v.budget
             });
             if fits {
                 grown = more;
@@ -647,10 +721,26 @@ impl Governor {
         }
         // What the steps leave was seen in other conditions. After a calm while, or when the load that took the rate has
         // gone, numbers that are close are worth a try.
-        let room = if self.clean >= 12 || self.rate_hold <= HOLD / 4 { ROOM_RATE + 0.1 } else { ROOM_RATE };
+        let room = if self.clean >= CALM || self.rate_hold <= HOLD / 4 { ROOM_RATE + 0.1 } else { ROOM_RATE };
         let goal = room * 1000.0 / self.rates[self.rate - 1] as f32;
         let keep = self.rate_rank.get(self.rate - 1).copied().unwrap_or(u8::MAX);
+        // What the game would rather have than this rate comes back first. Until it is all there no time is to spare.
+        let missing = |a: &Axis| !a.fixed && STAGES.iter().any(|&stage| a.relieves.covers(stage)) && a.level > 0 && a.rank[a.level - 1] > keep;
+        if self.axes.iter().any(missing) {
+            return None;
+        }
         let mut costs = costs(s);
+        // With time to spare processors slow down, and take longer for the same. What was in time at the higher rate
+        // took no more there than was seen, but for the levels that have come back since.
+        if let Some((fast, levels)) = self.fast.as_ref().filter(|(_, levels)| levels.len() == self.axes.len()) {
+            for k in 0..4 {
+                let back = self.axes.iter().zip(levels).flat_map(|(a, &was)| a.left[a.level.min(was)..was].iter());
+                let then = back.fold(fast[k], |ms, left| ms.map(|ms| ms / left[k].unwrap_or(1.0 - GUESS)));
+                if fast[k].is_some_and(|ms| ms <= goal) {
+                    costs[k] = costs[k].zip(then).map(|(now, then)| now.min(then));
+                }
+            }
+        }
         let mut moves: Vec<(usize, usize)> = Vec::new();
         while let Some(k) = (0..4).find(|&k| costs[k].is_some_and(|ms| ms > goal)) {
             let (_, i, to) = self.axes.iter().enumerate().filter(|(_, a)| !a.fixed && a.relieves.covers(STAGES[k])).filter_map(|(i, a)| {
@@ -696,6 +786,12 @@ impl Governor {
             } else {
                 let a = &mut self.axes[axis];
                 let from = core::mem::replace(&mut a.level, to);
+                if to < from {
+                    a.up_at = now;
+                } else if kind == Kind::Lower && a.up_at > 0 && now < a.up_at + a.up_wait {
+                    a.up_after[from..to].fill(now + a.up_wait);
+                    a.up_wait = (2 * a.up_wait).min(HOLD_MAX);
+                }
                 (from, to, to)
             };
             // Given up for a higher rate, not for being late.
@@ -839,6 +935,69 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_that_is_nearly_reached_is_kept() {
+        // A display that shows a picture whenever it comes, and scripts that need a little too long.
+        let run = |ms: f32| {
+            let mut d = Device::new(&[60, 30], vec![axis("crowd", Relief::SCRIPT, 2)], |_| 4.0, |_| 4.0);
+            for _ in 0..600 {
+                d.now += (ms * 1000.0) as u64;
+                let mut f = Frame::new();
+                f.set(Metric::Interval, ms).set(Metric::Gpu, 4.0).set(Metric::Cpu, ms).set(Metric::Script, ms);
+                d.history.push(f);
+                d.g.frame(&d.history, d.now);
+            }
+            (d.g.target(), d.g.exhausted)
+        };
+        assert_eq!(run(18.5), (60, true), "54 frames a second are more than 30");
+        assert_eq!(run(24.0).0, 30);
+    }
+
+    #[test]
+    fn a_step_that_a_load_took_comes_back_on_a_processor_that_always_looks_busy() {
+        // A phone's GPU is as slow as the frame allows. Its time says nothing about what would fit.
+        let mut d = Device::new(&[60], vec![axis("resolution", Relief::GPU, 3)], |_| 15.0, |_| 5.0);
+        d.run(20.0);
+        d.gpu = |l| 18.0 - 4.0 * l[0] as f32;
+        while d.levels() == [0] {
+            d.run(0.1);
+        }
+        d.run(3.0);
+        d.gpu = |_| 15.0;
+        d.run(20.0);
+        assert_eq!(d.levels(), [0], "{:?} {:?}", d.g.axes[0].left, d.g.record);
+        // The next start begins with what was saved while the load was there.
+        let mut saved = Device::new(&[60], vec![Governor::known(axis("resolution", Relief::GPU, 3), &Value::Num(1.0), &Value::Null)], |_| 15.0, |_| 5.0);
+        saved.g.axes[0].left[0][0] = Some(0.8);
+        saved.run(20.0);
+        assert_eq!(saved.levels(), [0]);
+    }
+
+    #[test]
+    fn a_scene_that_stays_heavier_is_tried_again_less_and_less() {
+        let mut d = Device::new(&[60], vec![axis("resolution", Relief::GPU, 3)], |_| 14.0, |_| 5.0);
+        d.run(20.0);
+        d.gpu = |l| 18.0 - 4.0 * l[0] as f32;
+        let changes = d.run(600.0);
+        assert!(changes.len() <= 13, "{} changes in ten minutes", changes.len());
+    }
+
+    #[test]
+    fn a_processor_that_slowed_down_is_no_reason_to_stay_at_a_lower_rate() {
+        // The scripts take the rate. The GPU was quick, and has no need to be at the lower one: it fills the time.
+        let axes = || vec![axis("resolution", Relief::GPU, 3), axis("crowd", Relief::SCRIPT, 2)];
+        let mut d = Device::new(&[60, 30], axes(), |_| 10.0, |_| 26.0);
+        d.run(8.0);
+        assert_eq!(d.g.target(), 30);
+        d.gpu = |_| 29.0;
+        d.run(6.0);
+        d.cpu = |_| 10.0;
+        while d.g.target() == 30 && d.now < 60 * SECOND {
+            d.run(0.1);
+        }
+        assert!(d.now < 40 * SECOND && d.levels()[0] == 0, "{} s, {:?}", d.now / SECOND, d.levels());
+    }
+
+    #[test]
     fn lowers_nothing_when_the_game_is_not_at_fault() {
         let mut d = Device::new(&[60, 30], vec![axis("resolution", Relief::GPU, 3)], |_| 4.0, |_| 4.0);
         for i in 0..600 {
@@ -890,6 +1049,41 @@ mod tests {
         assert!(first.iter().all(|c| c.axis == Change::RATE || c.level <= 1), "{first:?}");
         d.run(20.0);
         assert_eq!((d.g.verdict.unwrap().limit, d.g.exhausted), (Limit::None, false));
+    }
+
+    #[test]
+    fn the_higher_rate_waits_until_the_picture_is_whole() {
+        // Ray tracing: a traced picture is worth more than its rate, but for a first little step.
+        let axes = || vec![axis("resolution", Relief::GPU, 4).ranked(&[1, 5, 6])];
+        let mut d = Device::new(&[60, 30], axes(), |l| 40.0 - 5.0 * l[0] as f32, |_| 5.0);
+        d.g.rate_rank = vec![3];
+        d.run(20.0);
+        assert_eq!((d.g.target(), d.levels()), (30, vec![2]));
+        // Now the smaller picture would do sixty, and the whole one does not.
+        d.gpu = |l| 20.0 - 4.5 * l[0] as f32;
+        d.run(4.0);
+        assert_eq!(d.g.target(), 30);
+        d.run(60.0);
+        assert!(d.levels()[0] <= 1, "{:?} {:?}", d.levels(), d.g.record);
+        d.gpu = |l| 10.0 - 1.0 * l[0] as f32;
+        d.run(60.0);
+        assert_eq!((d.g.target(), d.levels()), (60, vec![0]));
+    }
+
+    #[test]
+    fn a_view_that_changes_all_the_time_does_not_make_the_picture_swing() {
+        // A walk: every six seconds something large comes by. What fits between fits not for long.
+        let mut d = Device::new(&[30], vec![axis("resolution", Relief::GPU, 4)], |_| 0.0, |_| 5.0);
+        let mut changes = 0;
+        for i in 0..100 {
+            d.gpu = if i % 2 == 0 { |l| 30.0 - 5.0 * l[0] as f32 } else { |l| 40.0 - 6.0 * l[0] as f32 };
+            changes += d.run(6.0).len();
+        }
+        assert!(changes <= 24, "{changes} changes in ten minutes: {:?}", d.g.record);
+        // The large things have gone.
+        d.gpu = |l| 24.0 - 5.0 * l[0] as f32;
+        d.run(90.0);
+        assert_eq!(d.levels(), [0]);
     }
 
     #[test]
@@ -1025,6 +1219,45 @@ mod tests {
         d.run(12.0);
         assert!(d.levels()[0] >= 1);
         assert!(d.g.record.back().unwrap().hot);
+    }
+
+    #[test]
+    fn a_hot_device_that_lowers_its_clocks_keeps_most_of_the_picture() {
+        // Whatever it draws, its GPU is as slow as the frame allows.
+        let axes = || vec![axis("resolution", Relief::GPU, 5), axis("rays", Relief::GPU, 3)];
+        let mut d = Device::new(&[60], axes(), |_| 15.0, |_| 5.0);
+        d.run(20.0);
+        d.thermal = 2.0;
+        d.run(300.0);
+        let spared: usize = d.levels().iter().sum();
+        assert!((1..=2).contains(&spared), "{:?}", d.levels());
+        // One that has become too slow loses more, and gets it back while it is still hot.
+        d.gpu = |l| 24.0 - 3.0 * l[0] as f32 - 2.0 * l[1] as f32;
+        d.run(10.0);
+        let slow: usize = d.levels().iter().sum();
+        assert!(slow > spared, "{:?}", d.levels());
+        d.gpu = |_| 15.0;
+        d.run(200.0);
+        assert_eq!(d.levels().iter().sum::<usize>(), spared, "{:?}", d.levels());
+        d.thermal = 0.0;
+        d.run(200.0);
+        assert_eq!(d.levels(), [0, 0]);
+    }
+
+    #[test]
+    fn a_device_that_starts_hot_and_low_comes_back_to_what_it_can_hold() {
+        // Its clocks follow the work: a frame takes as long as the frame may, until there is too much to do.
+        let mut d = Device::new(&[30], vec![axis("resolution", Relief::GPU, 6), axis("rays", Relief::GPU, 3)], |l| {
+            (44.0 - 4.0 * l[0] as f32 - 3.0 * l[1] as f32).max(30.0)
+        }, |_| 5.0);
+        d.g.restore(r#"{"rate":30,"axes":{"resolution":{"level":5,"of":6,"left":[]},"rays":{"level":2,"of":3,"left":[]}}}"#);
+        d.thermal = 2.0;
+        d.run(90.0);
+        let work = |l: &[usize]| 44 - 4 * l[0] - 3 * l[1];
+        assert!((28..=33).contains(&work(&d.levels())), "{:?}", d.levels());
+        let late = d.history.summary(0);
+        d.run(300.0);
+        assert!((28..=33).contains(&work(&d.levels())), "{:?} {}", d.levels(), late.fps);
     }
 
     #[test]

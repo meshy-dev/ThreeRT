@@ -73,6 +73,7 @@ pub mod image;
 mod js;
 mod memory;
 pub mod overlay;
+pub mod pace;
 mod pipelines;
 #[cfg(feature = "native-raster")]
 #[doc(hidden)]
@@ -658,7 +659,8 @@ pub(crate) fn submit_mode() -> SubmitMode {
             Ok("batch") => SubmitMode::Batch,
             // Keep unmeasured backends opt-in. Tuned and timestamped pages
             // retain their inline paths regardless of the default.
-            Err(_) if cfg!(target_os = "windows") => SubmitMode::Threaded,
+            // On an iPhone 17 Pro it takes a sixth of a page's instructions off its thread.
+            Err(_) if cfg!(any(target_os = "windows", target_os = "ios")) => SubmitMode::Threaded,
             _ => SubmitMode::Batch,
         }
     })
@@ -885,6 +887,27 @@ pub fn wait_present_for(budget: std::time::Duration) -> bool {
     STATE.with(|s| replay::wait_present_for(&mut s.borrow_mut(), Some(budget)))
 }
 
+/// Waiting for a surface image can take most of a frame. The GPU gets what the page has submitted so far first, and
+/// works on it meanwhile. Otherwise it idles in every frame that is late, looks less busy than it is, and a phone takes
+/// that for a reason to keep its clock low.
+pub(crate) fn submit_before_acquire(g: &Gpu) {
+    let waits = WINDOW.with(|w| {
+        let w = w.borrow();
+        w.target.is_none() && w.lazy.as_ref().is_some_and(|l| !l.attempted)
+    });
+    if !waits {
+        return;
+    }
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.replay.pending() {
+            replay::push(&mut st);
+        } else if submit_mode() != SubmitMode::Each && !st.finished.is_empty() {
+            flush_inline(&mut st, g, false);
+        }
+    });
+}
+
 /// If the window canvas handed out a deferred texture id this frame, acquire the
 /// host surface image now (outside any `STATE` borrow) and replace the deferred
 /// slab slots in-place with real `wgpu::Texture` and `wgpu::TextureView` handles.
@@ -904,6 +927,7 @@ pub fn materialize_window_canvas() -> Result<(), String> {
         return Ok(());
     }
     let Some(g) = gpu::get() else { return Ok(()) };
+    submit_before_acquire(g.as_ref());
     let reused = WINDOW.with(|w| {
         let mut w = w.borrow_mut();
         if let Err(e) = w.acquire() {

@@ -637,7 +637,10 @@ pub(super) fn encode_compute_pass(
         .map_pass_err(pass_scope)?;
     let raw_encoder = parent_state
         .raw_encoder
-        .open_pass(base.label.as_deref())
+        .open_pass_after(
+            base.label.as_deref(),
+            parent_state.texture_memory_actions.has_discards(),
+        )
         .map_pass_err(pass_scope)?;
 
     let mut debug_scope_depth = 0;

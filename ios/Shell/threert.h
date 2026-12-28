@@ -12,6 +12,9 @@ char *threert_start(void *metal_layer, int width, int height, float scale, const
 char *threert_eval(const char *code, const char *url);
 char *threert_event(const char *json, const uint8_t *data, size_t length);
 char *threert_frame(bool *presented);
+// How long the page has for a frame from here on, in seconds: it is made on the small cores as far as it can be done
+// there in time. 0: as fast as it can.
+void threert_pace(double seconds);
 // Milliseconds until the page wants threert_frame again; INFINITY when nothing is planned.
 double threert_rest(void);
 // Called from any thread when work done elsewhere is ready for the page. Set once, before the first page.

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Lamplight</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0a0806 }
+    canvas { display: block; touch-action: none }
+    /* What only shows something lets the fingers through to the scene. */
+    #hint { position: fixed; left: 0; right: 0; bottom: 28px; text-align: center; pointer-events: none;
+      font: 500 15px/1.4 system-ui, sans-serif; color: #f1e4cf; opacity: 1; transition: opacity .6s }
+    #hint.gone { opacity: 0 }
+    #rays { position: fixed; top: 20px; right: 24px; height: 44px; padding: 0 18px; border: 0; border-radius: 22px;
+      font: 600 14px system-ui, sans-serif; color: #f1e4cf; background: rgba(20, 16, 11, .72) }
+  </style>
+</head>
+<body>
+  <button id="rays" type="button" hidden></button>
+  <p id="hint">Tap the floor to move the lamp · Drag to look around</p>
+</body>
+</html>

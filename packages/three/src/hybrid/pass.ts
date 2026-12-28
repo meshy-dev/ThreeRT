@@ -8,7 +8,7 @@ import { context, mrt, uniform } from "three/tsl";
 import type { ReflectionDebugView } from "./lighting/reflection-debug.ts";
 import { viewShaders } from "./view-shaders.ts";
 import { Light as SceneLight } from "./view/light.ts";
-import { ViewParams, writeCamera, writeSettings } from "./view/view.ts";
+import { ViewParams, writeCamera, writeSettings, writeStillLamps } from "./view/view.ts";
 import { HitQueue, type QueueFrame, type RayCells } from "./tracing/hit-queue.ts";
 import { probeCells } from "./lighting/probes.ts";
 import { CutoutCells } from "./tracing/cutouts.ts";
@@ -20,6 +20,7 @@ import { CameraLighting, routesShadows, separateShadows } from "./raster/camera-
 import { CameraDraws } from "./view/camera-draws.ts";
 import { Features, featureTables } from "./features.ts";
 import { ShadowMask } from "./lighting/shadow-mask.ts";
+import { sharedSlots } from "./lighting/shadow-slots.ts";
 import { ViewRecording } from "./view/recording.ts";
 import { hasCoat } from "./view/receiver.ts";
 import { fixedLights, slotLimit } from "./view/shadow-channels.ts";
@@ -48,6 +49,7 @@ import { RetainedPrepass, rigidReceiver } from "./raster/retained-prepass.ts";
 import { RayChunks } from "./scene/chunks.ts";
 import { DepthSeed } from "./raster/depth-seed.ts";
 import { VisibleTriangles } from "./raster/visible.ts";
+import { CoveredTriangles } from "./raster/covered.ts";
 import { RenderGraph, type Handle, type Resources } from "./graph/graph.ts";
 import type { Kernel, Shader } from "./graph/shader.ts";
 import { ReflectionPass } from "./tracing/reflections.ts";
@@ -95,6 +97,7 @@ export class VisibilityPass {
   // the ray distribution, exposure, individual light state or specular paths.
   readonly diffuseVisibility = uniform(1);
   readonly specularVisibility = uniform(1);
+  private readonly reflectionLimit = uniform(1);
   private directSpecular = true;
 
   reserveGpuTime(milliseconds: number) {
@@ -172,7 +175,12 @@ export class VisibilityPass {
   inspector?: HybridInspector;
   private readonly shadows: boolean;
   private readonly proxyTolerance: number;
+  private readonly closedProxies: boolean;
+  private readonly raySpread?: number;
+  private readonly reflectionRoughness?: number;
+  private readonly solidPaths: boolean;
   private readonly visible?: VisibleTriangles;
+  private readonly covered?: CoveredTriangles;
   private readonly chunks?: RayChunks;
   private readonly mask: ShadowMask;
   private readonly skyTint = new SkyTint();
@@ -211,10 +219,15 @@ export class VisibilityPass {
     this.backend = backend;
     this.shadows = options.shadows ?? true;
     this.proxyTolerance = options.proxyTolerance ?? 0;
+    this.closedProxies = !!options.closedProxies && !!rays.supportsSides;
+    this.raySpread = options.raySpread;
+    this.reflectionRoughness = options.reflectionRoughness;
     const { maxShadowLights = 7 } = options;
     if (!Number.isInteger(maxShadowLights) || maxShadowLights < 1 || maxShadowLights > slotLimit)
       throw new RangeError("maxShadowLights must be an integer from 1 to " + slotLimit);
-    this.mask = new ShadowMask(maxShadowLights);
+    // The third channel is for the lamps that are in the light of the scene already.
+    const lightsAtOnce = options.stillOcclusion ? Math.min(2, maxShadowLights) : maxShadowLights;
+    this.mask = new ShadowMask(lightsAtOnce);
     const plan = planSampling(options);
     this.samplingPlan = plan;
     this.directPlan = directPlan(plan.rays.own);
@@ -271,6 +284,8 @@ export class VisibilityPass {
       occlusion: params.occlusionSamples > 0,
     });
     const { parts } = this.features;
+    // The other effects that trace for light meet all there is.
+    this.solidPaths = !!options.solidReflections && !parts.radianceCache && !parts.screenProbes && !parts.lightVolume && !parts.volumetricFog;
     if (parts.interleavedAO?.sky) this.outputs.push(new THREE.StorageTexture());
     for (const texture of [...this.outputs, this.gloss]) {
       texture.type = THREE.HalfFloatType;
@@ -299,14 +314,19 @@ export class VisibilityPass {
       bounce: !!this.bounce,
       diffuse: !!this.diffuseRays,
       occlusion: params.occlusionSamples > 0,
+      stillOcclusion: !!options.stillOcclusion,
       reflectionDenoising: plan.accumulate && options.reflectionDenoising !== false && samples >= 1,
       emitterFeedback: !!this.emitters?.feedback,
       cutouts: !!this.cutouts,
+      solidReflections: this.solidPaths,
     };
     const { lightWriter } = this.hits;
     if (options.nearLights) this.loops = new LightLoops(renderer, this.graph, lightWriter);
     if (options.rayChunks && RayChunks.supported(rays) && !this.bounce) this.chunks = new RayChunks(device, rays);
-    if (options.visibleTriangles) {
+    if (options.visibleTriangles === "covered") {
+      const covered = new CoveredTriangles(renderer, device);
+      if (covered.supported) this.covered = covered;
+    } else if (options.visibleTriangles) {
       const visible = new VisibleTriangles(renderer, device, rays, this.chunks);
       if (visible.supported) this.visible = visible;
     }
@@ -320,9 +340,12 @@ export class VisibilityPass {
       deformations: this.deformations,
       motion: this.temporal?.motion,
       shadows: this.shadows,
-      fixedLights: Math.min(fixedLights, maxShadowLights),
+      fixedLights: Math.min(fixedLights, lightsAtOnce),
+      stillOcclusion: options.stillOcclusion,
       effects: effects === "reflections" && !params.reflectionRays ? "marked" : effects,
       bounce: !!this.bounce,
+      solidPaths: this.solidPaths,
+      closedProxies: this.closedProxies,
       occlusion: params.occlusionSamples > 0 || plan.interleavedGI,
       tintedShadows: options.tintedShadows,
       distantRefits: options.distantRefits,
@@ -346,9 +369,11 @@ export class VisibilityPass {
       textures: this.textureBias,
       shadows: this.shadows,
       occlusion: params.occlusionSamples > 0 || !!this.bounce,
+      stillOcclusion: params.occlusionSamples > 0 && !!options.stillOcclusion,
       diffuse: !!this.diffuseRays,
       specular: params.reflectionRays > 0,
-      lean: !!this.visible,
+      lean: options.leanVaryings ?? !!(this.visible ?? this.covered),
+      reflectionLimit: options.reflectionRoughness ? this.reflectionLimit : undefined,
       diffuseVisibility: this.diffuseVisibility,
       specularVisibility: this.specularVisibility,
       receives: (object, material) => this.receives(object, material),
@@ -417,6 +442,9 @@ export class VisibilityPass {
       bounces: Math.max(1, this.samplingPlan.bounces),
       motion: !!this.temporal,
       proxyTolerance: this.proxyTolerance,
+      closedProxies: this.closedProxies,
+      raySpread: this.raySpread,
+      reflectionRoughness: this.reflectionRoughness,
       coverage: hits.coverage,
       paths: hits.paths,
       counters: this.probe,
@@ -822,7 +850,8 @@ export class VisibilityPass {
       this.temporal?.resize(size.x,size.y,plan.resize);
     }
     if (on.thinReflections) this.features.parts.thinReflections!.resize(size.x, size.y);
-    stats.visibleTriangles = !this.projected && !this.inspector?.visual && !!this.visible?.run(this.graph, camera, size.x, size.y);
+    stats.visibleTriangles = !this.projected && !this.inspector?.visual &&
+      !!(this.visible?.run(this.graph, camera, size.x, size.y) ?? this.covered?.run(this.draws.camera.receivers, this.deformations, camera, size.x, size.y));
   }
 
   private prepass(scene: THREE.Scene, camera: THREE.Camera, view: CameraView) {
@@ -859,7 +888,7 @@ export class VisibilityPass {
         renderer.drawingPipeline = this.projected;
         renderer.render(scene, camera);
       } else this.drawScene(view, this.early.normals, scene, camera, this.drawNormals, retained && (draw =>
-        retained.render(draw, stats, () => renderer.render(scene, camera), this.visible)));
+        retained.render(draw, stats, () => renderer.render(scene, camera), this.visible ?? this.covered)));
       if (view.on.thinReflections) {
         if (this.projected) renderer.drawingPipeline = drawingPipeline;
         this.features.parts.thinReflections!.draw(renderer, this.draws.camera, this.deformations,
@@ -889,6 +918,7 @@ export class VisibilityPass {
     params.clock = this.draws.frame;
     params.textureBias = plan.textureBias;
     params.lightCount = stats.lights;
+    if (variant.stillOcclusion) writeStillLamps(params, this.draws.stillLamps, hits.lightWriter.lampRadius);
     // Keep the shadow budget independent from a large world-space camera.
     const far = (camera as THREE.PerspectiveCamera).far;
     params.secondaryDistance = this.secondaryDistance ?? (Number.isFinite(far) ? clamp(far, 1000, 1e8) : 1000);
@@ -896,8 +926,11 @@ export class VisibilityPass {
     const { shadow, diffuse, reflection } = plan.rays.spread;
     params.diffuseRays = variant.screenProbes ? 0 : raysOf(this.diffuseRays, rayShare * diffuse);
     params.reflectionRays = raysOf(most.reflectionRays, rayShare * reflection);
+    // Less than one ray for each receiver: the roughest have none, whose reflections are missed the least.
+    const wanted = Math.min(1, most.reflectionRays * rayShare * reflection);
+    params.reflectionLimit = this.reflectionLimit.value = (this.reflectionRoughness ?? 1) * wanted ** 0.42;
     params.shadowSamples = raysOf(most.shadowSamples, rayShare * shadow);
-    params.occlusionSamples = raysOf(most.occlusionSamples, shadow);
+    params.occlusionSamples = raysOf(most.occlusionSamples, rayShare * shadow);
     params.exposure = Math.max(renderer.toneMappingExposure, 1e-5);
     // Shadows-only views have no list for the rays. Include all candidates
     // even when the view budget selects a different subset this frame.
@@ -914,6 +947,7 @@ export class VisibilityPass {
       changed || hits.materialLightsChanged, this.surfaceContext.standard ? this.sky : undefined, plan.jitter
     ) ?? 0;
     if (this.temporal?.lighting.jumped) this.features.lightJumped();
+    params.fewLights = variant.lightSlots ? sharedSlots(params) : 0;
     stats.localMotionRegions = params.regionCount;
   }
 
@@ -979,6 +1013,7 @@ export class VisibilityPass {
     const lightSlots = batch.pickLights && this.mask.recordSlots(view);
     if (lightSlots) view.dispatch(batch.pickLights!, {
       ...surfaces, velocity: motion?.velocity, lightSlotsOut: lightSlots,
+      ...batch.accumulateShadows && temporal!.keptSlots(graph, lightSlots),
       ...stats.raySampling === "adaptive" && temporal?.previousShadows(graph, outputs[0], lightSlots),
     }, width, height);
     if (reflections?.reuse) Object.assign(surfaces, reflections.record(graph, surfaces.depth as Handle<GPUTexture>, motion!.velocity, stats.reflectionHistory));
@@ -1008,7 +1043,7 @@ export class VisibilityPass {
     };
 
     // The shadows take the occlusion of the same cells along, which has rays of its own.
-    const open = batch.traceOcclusion && graph.createTexture({ name: "traced occlusion", width: rayWidth, height: rayHeight, format: "r32float" });
+    const open = batch.traceOcclusion && graph.createTexture({ name: "traced occlusion", width: rayWidth, height: rayHeight, format: variant.stillOcclusion ? "rgba8unorm" : "r32float" });
     const direct = { ...rays, occlusionOut: open, occlusionIn: open };
     if (batch.traceOcclusion) view.dispatch(batch.traceOcclusion, direct, rayWidth, rayHeight);
     view.dispatch(batch.traceShadows, direct, rayWidth, rayHeight);
@@ -1281,7 +1316,10 @@ export class VisibilityPass {
       // The shaders of a compile are built later, as if it still drew.
       this.lighting.state.drawing = !!view.collect;
       scene.backgroundNode = backgroundNode;
-      if (view.trace) this.visible?.end();
+      if (view.trace) {
+        this.visible?.end();
+        this.covered?.end();
+      }
       if (isolate) renderer.setMRT(null);
       if (renderer.drawingPipeline !== drawingPipeline) renderer.drawingPipeline = drawingPipeline;
       renderer.setRenderObjectFunction(null);
@@ -1364,6 +1402,7 @@ export class VisibilityPass {
     this.particles.dispose();
     this.draws.dispose();
     this.visible?.dispose();
+    this.covered?.dispose();
     this.chunks?.dispose();
     this.rays.destroy();
     this.gbuffer.dispose();

@@ -162,14 +162,17 @@ export function samples(scene: Scene) {
   const ids = new Uint32Array(corners), solid = new Float32Array(3 * corners), pale = new Float32Array(corners / 3), glow = new Float32Array(corners / 3), group = new Uint8Array(corners / 3), thin = new Uint8Array(corners / 3);
   let size = 1 << 22, used = 0;
   while (size < corners) size *= 2;
-  const table = new Int32Array(size).fill(-1), keys = new Int32Array(4 * corners), sums = new Float32Array(8 * corners);
+  const table = new Int32Array(size).fill(-1), keys = new Int32Array(4 * corners), sums = new Float32Array(7 * corners);
   let at = 0;
   for (const { soup, pale: bright, glow: own, group: with_, thin: clear } of scene.surfaces) for (let t = 0; t < soup.length; t += 3 * CORNER) {
     const middle = [0, 1, 2].map((a) => (soup[t + a] + soup[t + CORNER + a] + soup[t + 2 * CORNER + a]) / 3), n0 = t / CORNER / 3;
+    const u = [0, 1, 2].map((a) => soup[t + CORNER + a] - soup[t + a]), v = [0, 1, 2].map((a) => soup[t + 2 * CORNER + a] - soup[t + a]);
+    // A large face says more of where light is looked for than the slivers along its edge.
+    const much = Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]) + 1e-9;
     for (let k = 0; k < 3; k++, at++) {
       const o = t + CORNER * k, x = soup[o], y = soup[o + 1], z = soup[o + 2], nx = soup[o + 3], ny = soup[o + 4], nz = soup[o + 5];
       for (let a = 0; a < 3; a++) solid[3 * at + a] = e[a] * x + e[4 + a] * y + e[8 + a] * z + e[12 + a];
-      const grid = away(x, y, z) < 12 ? 14 : 2;
+      const grid = away(x, y, z) < 12 ? 28 : 2;
       const a = Math.round(x * grid), b = Math.round(y * grid), c = Math.round(z * grid), way = (Math.round(nx * 1.4) + 2) * 25 + (Math.round(ny * 1.4) + 2) * 5 + Math.round(nz * 1.4) + 2;
       let slot = (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791) ^ Math.imul(way, 2654435)) >>> 0;
       for (slot &= size - 1; table[slot] >= 0; slot = (slot + 1) & (size - 1)) {
@@ -177,32 +180,78 @@ export function samples(scene: Scene) {
         if (keys[id] === a && keys[id + 1] === b && keys[id + 2] === c && keys[id + 3] === way) break;
       }
       if (table[slot] < 0) { keys.set([a, b, c, way], 4 * used); table[slot] = used++; }
-      const id = table[slot], s = 8 * id, long = Math.hypot(middle[0] - x, middle[1] - y, middle[2] - z), step = Math.min(0.12, 0.4 * long) / (long || 1);
+      const id = table[slot], s = 7 * id, long = Math.hypot(middle[0] - x, middle[1] - y, middle[2] - z), step = Math.min(0.12, 0.4 * long) / (long || 1);
       ids[at] = id;
       // A little into the triangle: right in a corner of a street it is dark, and that is not what a wall gets.
-      sums[s] += x + (middle[0] - x) * step; sums[s + 1] += y + (middle[1] - y) * step; sums[s + 2] += z + (middle[2] - z) * step;
-      sums[s + 3] += nx; sums[s + 4] += ny; sums[s + 5] += nz;
-      const out = x * nx + y * ny + z * nz;
-      sums[s + 7] = sums[s + 6] ? Math.max(sums[s + 7], out) : out;
-      sums[s + 6]++;
+      sums[s] += much * (x + (middle[0] - x) * step); sums[s + 1] += much * (y + (middle[1] - y) * step); sums[s + 2] += much * (z + (middle[2] - z) * step);
+      sums[s + 3] += much * nx; sums[s + 4] += much * ny; sums[s + 5] += much * nz;
+      sums[s + 6] += much;
     }
     pale[at / 3 - 1] = bright[n0];
     glow[at / 3 - 1] = own[n0];
     group[at / 3 - 1] = with_;
     thin[at / 3 - 1] = Number(clear);
   }
-  const places = new Float32Array(6 * used), turn = new T.Matrix3().getNormalMatrix(scene.world).elements;
+  const places = new Float32Array(6 * used), rear = new Float32Array(3 * used), turn = new T.Matrix3().getNormalMatrix(scene.world).elements;
+  for (let s = 0; s < 7 * used; s += 7) {
+    const many = sums[s + 6], long = Math.hypot(sums[s + 3], sums[s + 4], sums[s + 5]) || 1;
+    for (let a = 0; a < 3; a++) { sums[s + a] /= many; sums[s + 3 + a] /= long; }
+  }
+  // How far the corners of each lie before it and behind it, as it faces.
+  const before = new Float32Array(used), after = new Float32Array(used);
+  at = 0;
+  for (const { soup } of scene.surfaces) for (let o = 0; o < soup.length; o += CORNER, at++) {
+    const id = ids[at], s = 7 * id, off = (soup[o] - sums[s]) * sums[s + 3] + (soup[o + 1] - sums[s + 1]) * sums[s + 4] + (soup[o + 2] - sums[s + 2]) * sums[s + 5];
+    before[id] = Math.max(before[id], off);
+    after[id] = Math.min(after[id], off);
+  }
   for (let i = 0; i < used; i++) {
-    const [x, y, z, nx, ny, nz, many, out] = sums.subarray(8 * i, 8 * i + 8), long = Math.hypot(nx, ny, nz) || 1, n = [nx / long, ny / long, nz / long], p = [x / many, y / many, z / many];
-    // As far out as the outermost of them: a joint between two stones gets what the stones get.
-    const deep = T.MathUtils.clamp(out - (p[0] * n[0] + p[1] * n[1] + p[2] * n[2]), 0, 0.1);
-    for (let a = 0; a < 3; a++) p[a] += deep * n[a];
+    const [x, y, z, nx, ny, nz] = sums.subarray(7 * i, 7 * i + 6);
+    // As far out as the outermost of them: a joint between two stones gets what the stones get. For who looks from behind,
+    // out is the other way.
+    const [p, q] = [Math.min(0.1, before[i]), Math.max(-0.1, after[i])].map((far) => [x + far * nx, y + far * ny, z + far * nz]);
     for (let a = 0; a < 3; a++) {
       places[6 * i + a] = e[a] * p[0] + e[4 + a] * p[1] + e[8 + a] * p[2] + e[12 + a];
-      places[6 * i + 3 + a] = turn[a] * n[0] + turn[3 + a] * n[1] + turn[6 + a] * n[2];
+      places[6 * i + 3 + a] = turn[a] * nx + turn[3 + a] * ny + turn[6 + a] * nz;
+      rear[3 * i + a] = e[a] * q[0] + e[4 + a] * q[1] + e[8 + a] * q[2] + e[12 + a];
     }
   }
-  return { ids, solid, pale, glow, group, thin, places };
+  return { ids, solid, pale, glow, group, thin, places, rear };
+}
+
+/** What of the samples is looked at. `ways`: from where its normal points (1) or from behind (2), 0 for those that nobody sees.
+ *  One that is seen from both sides, on a flag, becomes two. `ids`: the sample of each corner for whoever sees a triangle's
+ *  front, `behind`: the one for its back. `homes`: a corner that each sample is at. */
+export function faced({ ids, solid, places: first, rear }: Pick<ReturnType<typeof samples>, "ids" | "solid" | "places" | "rear">, seen: Uint8Array, spots: Float32Array) {
+  const ways: number[] = Array.from({ length: first.length / 6 }, () => 0), front = ids.slice(), behind = ids.slice(), triangles = seen.length;
+  // Not every normal points to where the corners go round against the clock.
+  const along = (t: number, k: number) => {
+    const o = 9 * t, n = 6 * ids[3 * t + k] + 3, u = [0, 1, 2].map((a) => solid[o + 3 + a] - solid[o + a]), v = [0, 1, 2].map((a) => solid[o + 6 + a] - solid[o + a]);
+    return (u[1] * v[2] - u[2] * v[1]) * first[n] + (u[2] * v[0] - u[0] * v[2]) * first[n + 1] + (u[0] * v[1] - u[1] * v[0]) * first[n + 2] >= 0;
+  };
+  const from = (t: number, k: number) => { const s = seen[t]; return s & 4 ? 3 : s === 3 ? 1 : (s === 1) === along(t, k) ? 1 : 2; };
+  for (let t = 0; t < triangles; t++) if (seen[t]) for (let k = 0; k < 3; k++) ways[ids[3 * t + k]] |= from(t, k);
+  const other = new Map<number, number>(), count = ways.length;
+  // The largest triangle that each belongs to, of those that were seen themselves if there are any: where something covers a
+  // corner, light is looked for further into it.
+  const home = new Uint32Array(count).fill(0xffffffff), sizes = new Float32Array(count);
+  for (let t = 0; t < triangles; t++) if (seen[t]) {
+    const o = 9 * t, u = [0, 1, 2].map((a) => solid[o + 3 + a] - solid[o + a]), v = [0, 1, 2].map((a) => solid[o + 6 + a] - solid[o + a]), twice = (spots[2 * t] < 0 ? 1e-6 : 1) * Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+    for (let k = 0; k < 3; k++) { const s = ids[3 * t + k]; if (twice > sizes[s]) { sizes[s] = twice; home[s] = 3 * t + k; } }
+  }
+  for (let s = 0; s < count; s++) if (ways[s] === 3) { ways[s] = 1; other.set(s, ways.push(1) - 1); }
+  const places = new Float32Array(6 * ways.length);
+  places.set(first);
+  for (let s = 0; s < count; s++) if (ways[s] === 2) for (let a = 0; a < 3; a++) places[6 * s + a] = rear[3 * s + a];
+  for (const [s, twin] of other) for (let a = 0; a < 3; a++) { places[6 * twin + a] = rear[3 * s + a]; places[6 * twin + 3 + a] = -first[6 * s + 3 + a]; }
+  for (let t = 0; t < triangles; t++) if (seen[t]) for (let k = 0; k < 3; k++) {
+    const twin = other.get(ids[3 * t + k]);
+    if (twin !== undefined) (along(t, k) ? behind : front)[3 * t + k] = twin;
+  }
+  const homes = new Uint32Array(ways.length);
+  homes.set(home);
+  for (const [s, twin] of other) homes[twin] = home[s];
+  return { ids: front, behind, places, ways: Uint8Array.from(ways), homes };
 }
 
 /** Places of a camera: two in each square of three metres that somebody can stand in. */

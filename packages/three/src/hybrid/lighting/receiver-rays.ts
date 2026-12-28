@@ -159,7 +159,10 @@ ${sampleDirections(view, false)}
 /** One dispatch for all of it, or with a queue one that traces, those of the queue, and one that adds the light up. */
 export function receiverRaysWGSL(view: ViewProgram) {
   const { grid, thinReflections: thin, materialBinning: queued, emitterFeedback, radianceCache, screenProbes: probes, coverage } = view;
+  const candidates = view.solidReflections ? "solid" : !!coverage;
   const counted = !!view.counters?.sampling, adaptive = view.sampling === "adaptive", leaves = leavesProxy(view);
+  // With a queue the ray itself finds out whether it began inside of a stand-in.
+  const later = queued && leaves && !view.origins;
   // The panes need an origin and a direction of their own in each cell. With a queue they have a run of its passes.
   const together = thin && !queued;
   const begin = (name: string) => /* wgsl */ `
@@ -181,12 +184,11 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
     let world = unproject(pixel, size, z);
     let normal = normalize(material.xyz);
     let bias = receiverBias(world, normal, size);
-    let pos = ${leaves ? "rayOrigin(pixel, size, z, world.xyz, normal, bias) - normal * bias" : "world.xyz"};
     let lobe = ${view.guide ? "lobeAt(pixel, material)" : "vec4f(normal,material.w)"};
     let metalness = ${view.motion ? "movementAt(textureLoad(normals,pixel,0)).info.w" : "0.0"};
     ${adaptive ? "let flags = u32(textureLoad(velocity,pixel,0).w);" : ""}
     let mostDiffuse = select(0u, params.diffuseRays, traceDiffuse);
-    let allowed = select(0u, params.reflectionRays, traceReflection);
+    let allowed = select(0u, params.reflectionRays, traceReflection${view.reflectionRoughness ? " && lobe.w < params.reflectionLimit" : ""});
     let mostMirrors = reflectionLimit(allowed, lobe.w);
     let samples = ${rayBudget(view.sampling, "diffuse", "mostDiffuse")};
     let mirrors = ${rayBudget(view.sampling, "reflection", "mostMirrors")};
@@ -198,9 +200,11 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
     ${tally(counted, "reflectionLimit", "mostMirrors")}
     ${tally(counted, "singleReflection", "select(0u,1u,mirrors == 1u)")}
     ${tally(counted, "fullReflection", "select(0u,1u,mirrors > 0u && mirrors == mostMirrors)")}
-    ${queues ? "traceDirections(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true);"
+    ${leaves && !later ? `var pos = world.xyz;
+    if (samples + mirrors > 0u) { pos = rayOrigin(pixel, size, z, pos, normal, bias) - normal * bias; }` : "let pos = world.xyz;"}
+    ${queues ? "if (samples + mirrors > 0u) { traceDirections(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true); }"
       : together ? "query = EyeRay(pos, bias, normal, lobe.xyz, lobe.w, metalness, samples, mirrors);"
-      : "radiance = indirect(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true);"}
+      : "if (samples + mirrors > 0u) { radiance = indirect(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true); }"}
   }
   ${together ? thinTrace : ""}
   ${queues ? "" : `// The unfiltered diffuse alpha also carries the reflection sample weight.
@@ -220,9 +224,9 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
 }
 `;
   return /* wgsl */ `
-${raysWGSL(view.paths!("receivers", queued), shadowQuery(!!coverage, view.shadowTint))}
+${raysWGSL(view.paths!("receivers", queued, view.solidReflections), shadowQuery(candidates, view.solidReflections ? "none" : view.shadowTint))}
 ${pixelsWGSL(view)}
-${leaves ? rayOriginWGSL(true, view.proxyTolerance) : ""}
+${leaves ? rayOriginWGSL(view.origins, view.proxyTolerance) : ""}
 ${view.counters ? counterWGSL : ""}
 ${radianceCache ? radianceWGSL(view) : ""}
 ${probes ? probeLookupWGSL : ""}
@@ -235,7 +239,7 @@ fn emitterPoint(cell: vec2u) -> vec2f {
 ${emitterFeedbackWGSL(emitterFeedback)}
 ${emitterSampling}
 ${glossWeightWGSL}
-${queued ? `${hitQueueWGSL("shadeHits", !!coverage, radianceCache)}
+${queued ? `${hitQueueWGSL("shadeHits", candidates, radianceCache, later ? view.proxyTolerance : 0)}
 fn cellRays() -> u32 { return params.diffuseRays + params.reflectionRays; }
 // Sorting must not change the sample sequence, so it comes from the place of the ray.
 fn startPath(address: u32, mirror: bool, spread: f32, leads: bool) {
@@ -252,7 +256,7 @@ fn finishPath(address: u32, origin: vec3f, light: vec3f, spread: f32, vote: f32)
   placeEmitters(sourcePixel(vec2i(cellOf(address)), size), size);
   learnEmitter(origin, limitLight(light, onScreen(BRIGHTEST_RAY)), vote, sqrt(spread));` : ""}
 }
-fn traceDirections(${sampleArguments}) {
+fn traceDirections(${sampleArguments}) {${later ? "\n  leaving = n;" : ""}
 ${sampleDirections(view, true)}
     ${emitterFeedback ? `// Only the ordinary sequence trains the distribution.
     let vote = select(0.0, glossWeight(gloss, view, d, nv, gv, a, guideF0), mirror && !fromCone && rough > MIRROR_WIDTH);` : "let vote = 0.0;"}

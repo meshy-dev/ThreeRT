@@ -4,6 +4,7 @@
 import * as THREE from "three/webgpu";
 import { compilesDraws, nativeBackend, type Draw } from "./three-compat.ts";
 import { HybridViews, hasBeautyOutput, isRayTracingView } from "./hybrid/views.ts";
+import { readableBuffers } from "./hybrid/raster/covered.ts";
 import { meshletPipeline } from "./hybrid/raster/meshlet.ts";
 import { drawLamps } from "./hybrid/raster/lamps.ts";
 import { retainShadowSources } from "./hybrid/view/source.ts";
@@ -170,6 +171,7 @@ export function enableHybridRayTracing(renderer: THREE.WebGPURenderer, options: 
   if (renderer instanceof HybridRenderer) throw new Error("HybridRenderer already manages its main view");
   const settings = rayTracingOptions(options);
   installed.get(renderer)?.dispose();
+  if (settings.visibleTriangles === "covered") readableBuffers(renderer);
   const releaseSources = retainShadowSources(renderer);
   const original = renderer.render;
   const compile = renderer.compileAsync;
@@ -359,7 +361,11 @@ export class HybridRenderer extends THREE.WebGPURenderer {
     const settings = rayTracingOptions(hybrid);
     super(parameters);
     this.settings = settings;
+    if (settings.visibleTriangles === "covered") readableBuffers(this);
   }
+
+  /** What the traced view is drawn with: the options it was given, resolved. */
+  get hybridSettings(): Readonly<HybridOptions> { return this.settings; }
 
   /** Last main-view result. Inspect active separately from hardware support. */
   get hybridStats() { return this.pass?.stats ?? this.fallback ?? null; }
@@ -380,7 +386,8 @@ export class HybridRenderer extends THREE.WebGPURenderer {
     this.ensurePass()?.setViewScale(share);
   }
 
-  /** Traces a share of the shadow, diffuse and reflection rays the options ask for, at least one of each. */
+  /** Traces a share of the shadow, occlusion, diffuse and reflection rays the options ask for, at least one of each. With
+   * `reflectionRoughness` a share too small for one of reflection takes the rest from the roughest surfaces. */
   setRayShare(share: number) {
     this.ensurePass()?.setRayShare(part(share));
   }

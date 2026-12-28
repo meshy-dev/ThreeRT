@@ -28,6 +28,8 @@ export interface VisibilityVariant extends FeatureSwitches {
   /** Takes out the noise of the rays. */
   denoiser: Denoiser;
   sampling: RaySampling;
+  /** Rays of the receivers bring diffuse light. */
+  diffuseRays: boolean;
   /** Without probes, the history blurs the new diffuse light over its neighbours. */
   filterIrradiance: boolean;
   /** Reflections have a history of their own. */
@@ -49,10 +51,14 @@ export interface VisibilityVariant extends FeatureSwitches {
   deformed: boolean;
   /** Ambient occlusion with rays in every shadow cell. */
   occlusion: boolean;
+  /** Those rays look for what moves through a scene whose light is known. The third channel has its share of the lamps. */
+  stillOcclusion: boolean;
   /** The interleaved ray also brings light back. */
   interleavedGI: boolean;
   /** Cut-outs are tested in a second dispatch. */
   cutoutPass: boolean;
+  /** Reflections show solid surfaces only. */
+  solidReflections: boolean;
 }
 
 /** Whose light a path brings, which decides what it asks of the radiance cache. */
@@ -72,10 +78,16 @@ export interface ViewProgram extends VisibilityVariant {
   motion: boolean;
   /** Metres that traced geometry can enclose the drawn surface by. */
   proxyTolerance?: number;
+  /** That geometry is closed and shows its front to the outside, so shadow rays pass its backs. */
+  closedProxies?: boolean;
+  /** How many cells around its own a pixel takes the light of the rays from. */
+  raySpread?: number;
+  /** From this roughness on a surface has no rays for its reflections. */
+  reflectionRoughness?: number;
   /** The test of cut-outs and layers in the way of a ray, or nothing where all is solid. */
   coverage: string;
   /** The same test and the shading of what a ray hits, where there is indirect light. */
-  paths?: (use: PathUse, queued?: boolean) => string;
+  paths?: (use: PathUse, queued?: boolean, solid?: boolean) => string;
   counters?: Pick<RayProbe, "sampling">;
 }
 

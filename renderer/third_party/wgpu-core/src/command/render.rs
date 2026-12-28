@@ -2280,6 +2280,16 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
+    // Commands that this pass needs before it: clears, checks of indirect draws, and multi-draws taken apart.
+    let checks = device.indirect_validation.is_some();
+    let prepared = parent_state.texture_memory_actions.has_discards()
+        || base.commands.iter().any(|command| match *command {
+            ArcRenderCommand::DrawIndirect { count, .. } => checks || count != 1,
+            ArcRenderCommand::MultiDrawIndirectCount { .. } => true,
+            ArcRenderCommand::ExecuteBundle(_) => checks,
+            _ => false,
+        });
+
     // We automatically keep extending command buffers over time, and because
     // we want to insert a command buffer _before_ what we're about to record,
     // we need to make sure to close the previous one.
@@ -2289,7 +2299,7 @@ pub(super) fn encode_render_pass(
         .map_pass_err(pass_scope)?;
     let raw_encoder = parent_state
         .raw_encoder
-        .open_pass(base.label.as_deref())
+        .open_pass_after(base.label.as_deref(), prepared)
         .map_pass_err(pass_scope)?;
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {

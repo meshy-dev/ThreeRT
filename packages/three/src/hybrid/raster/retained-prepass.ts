@@ -6,7 +6,7 @@ import type { HybridStats } from "../settings/options.ts";
 import type { Draw } from "../../three-compat.ts";
 import { packReceiver } from "../view/receiver.ts";
 import type { MotionTable } from "../view/motion.ts";
-import type { VisibleTriangles } from "./visible.ts";
+import type { ListedTriangles } from "./listed.ts";
 import { cutout } from "../scene/sections.ts";
 
 type Params = { vertexCount: number; instanceCount: number; firstVertex: number };
@@ -150,7 +150,7 @@ export class RetainedPrepass {
   private state?: State;
   private stats?: HybridStats;
   private readonly cameraGroups = new Set<GPUBindGroup>();
-  private source?: VisibleTriangles;
+  private source?: ListedTriangles;
   private revision = 0;
 
   constructor(renderer: T.WebGPURenderer) {
@@ -159,7 +159,7 @@ export class RetainedPrepass {
 
   // A list boundary must flush the last run before Three ends the pass.
   // This hook surrounds only this renderer's private G-buffer render.
-  render(callback: Draw, stats: HybridStats, render: () => void, visible?: VisibleTriangles) {
+  render(callback: Draw, stats: HybridStats, render: () => void, visible?: ListedTriangles) {
     if (this.source !== visible || this.revision !== (visible?.revision ?? 0)) {
       this.source = visible;
       this.revision = visible?.revision ?? 0;

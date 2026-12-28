@@ -502,29 +502,34 @@ static_assertions::assert_impl_all!(Adapter: Send, Sync);
 
 /// ThreeRT: how long the GPU has worked for this process, by its own clock (PATCH.md).
 pub mod busy {
-    use objc2::runtime::ProtocolObject;
+    use objc2::{rc::Retained, runtime::ProtocolObject};
     use objc2_metal::MTLCommandBuffer;
 
     /// When the last command buffer ended, and the nanoseconds so far.
     static DONE: std::sync::Mutex<(f64, u64)> = std::sync::Mutex::new((0.0, 0));
 
-    pub(super) fn watch(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+    /// Counts the command buffers of one submission when the last of them ends: one call back, not one for each.
+    pub(super) fn watch(buffers: &[Retained<ProtocolObject<dyn MTLCommandBuffer>>]) {
+        let Some(last) = buffers.last() else {
+            return;
+        };
+        let all = buffers.to_vec();
         let block = block2::RcBlock::new(
-            |buffer: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                // SAFETY: Metal hands over the completed buffer for the time of the call.
-                let buffer = unsafe { buffer.as_ref() };
-                let (start, end) = (buffer.GPUStartTime(), buffer.GPUEndTime());
+            move |_: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-                // Buffers overlap: the next one's vertices are drawn beside the last one's fragments. A moment counts once.
-                let from = start.max(done.0);
-                if start > 0.0 && end > from {
-                    done.1 += ((end - from) * 1e9) as u64;
-                    done.0 = end;
+                for buffer in &all {
+                    let (start, end) = (buffer.GPUStartTime(), buffer.GPUEndTime());
+                    // Buffers overlap: the next one's vertices are drawn beside the last one's fragments. A moment counts once.
+                    let from = start.max(done.0);
+                    if start > 0.0 && end > from {
+                        done.1 += ((end - from) * 1e9) as u64;
+                        done.0 = end;
+                    }
                 }
             },
         );
         // SAFETY: the block takes what the signature says and is copied by Metal.
-        unsafe { buffer.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+        unsafe { last.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
     }
 
     /// Nanoseconds of GPU work since the process began, of all command buffers that have completed.
@@ -769,6 +774,13 @@ impl crate::Queue for Queue {
             icb.release_idle();
         }
         autoreleasepool(|_| {
+            // Those without commands have no command buffer, and some share that of an earlier one.
+            let recorded: Vec<_> = command_buffers
+                .iter()
+                .filter(|c| !c.continued)
+                .filter_map(|c| c.raw.clone())
+                .collect();
+
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -827,8 +839,8 @@ impl crate::Queue for Queue {
                     fence_sync.1.notify_all();
                 });
 
-                let raw = match command_buffers.last() {
-                    Some(&cmd_buf) => cmd_buf.raw.clone(),
+                let raw = match recorded.last() {
+                    Some(raw) => raw.clone(),
                     None => {
                         // We do not bother adjusting `command_buffer_created_not_submitted`
                         // because we immediately commit this buffer.
@@ -839,6 +851,7 @@ impl crate::Queue for Queue {
                     }
                 };
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
+                busy::watch(&recorded);
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 
                 if let Some(shared_event) = &signal_fence.shared_event {
@@ -855,23 +868,24 @@ impl crate::Queue for Queue {
                 }
 
                 // only return an extra one if it's extra
-                match command_buffers.last() {
+                match recorded.last() {
                     Some(_) => None,
                     None => Some(raw),
                 }
             };
 
-            for cmd_buffer in command_buffers {
-                busy::watch(&cmd_buffer.raw);
-                cmd_buffer.raw.commit();
-                // One command buffer per `end_encoding` call moves from the
-                // "created but not yet submitted" bucket into the submitted
-                // set, so update the counter.
+            let count = recorded.len();
+            for raw in &recorded {
+                raw.commit();
+            }
+            if count > 0 {
+                // They move from the "created but not yet submitted" bucket
+                // into the submitted set, so update the counter.
                 let previous = self
                     .shared
                     .command_buffer_created_not_submitted
-                    .fetch_sub(1, atomic::Ordering::AcqRel);
-                debug_assert!(previous > 0);
+                    .fetch_sub(count, atomic::Ordering::AcqRel);
+                debug_assert!(previous >= count);
             }
 
             if let Some(raw) = extra_command_buffer {
@@ -1490,7 +1504,14 @@ struct CommandState {
 pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
+    /// Between `begin_encoding` and `end_encoding`.
+    recording: bool,
+    /// The name that the command buffer gets.
+    label: Option<String>,
+    /// Made with the first command: see [`CommandEncoder::command_buffer`].
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// `raw_cmd_buf` is that of an earlier encoding: see [`continue_encoding`](crate::CommandEncoder::continue_encoding).
+    continued: bool,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,
@@ -1521,7 +1542,10 @@ unsafe impl Sync for CommandEncoder {}
 
 #[derive(Debug)]
 pub struct CommandBuffer {
-    raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// `None` when nothing was recorded.
+    raw: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// `raw` is that of an earlier `CommandBuffer`, which stands for both.
+    continued: bool,
     queue_shared: Arc<QueueShared>,
     /// Keeps ICBs and their argument buffers alive for the lifetime of this
     /// command buffer even when Metal is not retaining encoded references.

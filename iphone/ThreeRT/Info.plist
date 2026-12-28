@@ -14,6 +14,9 @@
   <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>LSRequiresIPhoneOS</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+  <!-- Less work in the background while a game runs, and steadier clocks. The second key is for iOS before 18.6. -->
+  <key>LSSupportsGameMode</key><true/>
+  <key>GCSupportsGameMode</key><true/>
   <key>UILaunchScreen</key><dict><key>UIColorName</key><string>LaunchBackground</string></dict>
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
   <key>UIRequiresFullScreen</key><true/>

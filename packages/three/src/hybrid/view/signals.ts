@@ -37,7 +37,7 @@ export interface SignalPlan {
 
 /** The one place that decides it. The shaders, the passes and the histories follow. */
 export function planSignals(variant: VisibilityVariant, indirect: boolean): SignalPlan {
-  const { denoiser, screenProbes, occlusion, interleavedAO, interleavedGI, lightSlots } = variant;
+  const { denoiser, sampling, screenProbes, diffuseRays, occlusion, interleavedAO, interleavedGI, lightSlots } = variant;
   const rays = (source: string): Signal => ({ source, denoiser });
   // Probes average rays of their own, which no provider knows of.
   const probes: Signal | undefined = indirect && screenProbes ? { source: "probes", denoiser: "temporal" } : undefined;
@@ -45,7 +45,9 @@ export function planSignals(variant: VisibilityVariant, indirect: boolean): Sign
     shadows: rays(`${lightSlots} slots`),
     // With the light, these rays see how open the sky is, and not only what is near.
     occlusion: interleavedGI ? rays("sky") : interleavedAO ? rays("sparse rays") : occlusion ? rays("rays") : undefined,
-    diffuse: interleavedGI ? rays("sparse rays") : probes ?? (indirect ? rays("rays") : undefined),
+    diffuse: interleavedGI ? rays("sparse rays") : probes ??
+      // Adaptive sampling keeps the errors of the reflections in this history.
+      (indirect && (diffuseRays || sampling === "adaptive") ? rays("rays") : undefined),
     gloss: probes,
     // They leave out what the probes bring.
     reflections: indirect ? rays(probes ? "rays beside probes" : "rays") : undefined,

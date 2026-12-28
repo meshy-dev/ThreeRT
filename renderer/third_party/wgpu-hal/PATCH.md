@@ -80,6 +80,19 @@ overlaps once, from a completion handler on each. Timestamp queries on Metal onl
 time for a whole frame (`webgpu/src/timing.rs`). ThreeRT's statistics (docs/STATS.md) read the difference between two
 frames. Where other programs use the GPU as well, a buffer's time has in it what they took in between.
 
+One callback counts all command buffers of a submission, when the last of them ends.
+
+## Fewer command buffers on Metal
+
+wgpu-core opens an encoding for the transitions before each pass and one for the pass. Metal has no transitions, so half
+of the command buffers of a frame were empty, and each costs the processor time at `commit` and in callbacks.
+
+- A command buffer is made with the first command that is recorded (`src/metal/command.rs` `command_buffer`). An encoding
+  without commands has none, and `CommandBuffer::raw` is `None`.
+- `CommandEncoder::continue_encoding` (`src/lib.rs`, `src/dynamic/command.rs`) says that an encoding runs right after an
+  earlier one of the same encoder. Metal then goes on in the same command buffer. The later `CommandBuffer` is marked
+  `continued`: it is not committed again and not counted. Other backends do nothing.
+
 ## Large upload buffers stay out of the card's memory
 
 gpu-allocator's `CpuToGpu` takes memory that is the card's own and that the processor can write to, wherever there is some.

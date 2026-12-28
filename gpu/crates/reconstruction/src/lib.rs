@@ -275,6 +275,9 @@ pub trait UpscaleProvider: Send {
         false
     }
 
+    /// No frame follows for a while: let go of the textures of the last one.
+    fn unbind(&mut self) {}
+
     /// Display name reported by the selected runtime, when available.
     fn version(&self) -> Option<&str> {
         None

@@ -58,6 +58,11 @@ impl CommandBufferTextureMemoryActions {
         self.init_actions.drain(..)
     }
 
+    /// A pass that is recorded now may have to clear surfaces before it.
+    pub(crate) fn has_discards(&self) -> bool {
+        !self.discards.is_empty()
+    }
+
     pub(crate) fn discard(&mut self, discard: TextureSurfaceDiscard) {
         self.discards.push(discard);
     }

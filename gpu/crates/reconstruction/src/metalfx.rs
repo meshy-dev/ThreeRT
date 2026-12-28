@@ -316,6 +316,11 @@ impl UpscaleProvider for MetalFx {
         self.scaler = None;
         self.key = None;
     }
+    fn unbind(&mut self) {
+        if let Some(scaler) = &self.scaler {
+            unsafe { threert_fx_bind(scaler.0.as_ptr(), self.denoise, [std::ptr::null(); 11].as_ptr(), std::ptr::null()) };
+        }
+    }
 }
 
 impl JointProvider for MetalFx {

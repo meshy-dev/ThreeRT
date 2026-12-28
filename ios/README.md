@@ -2,7 +2,8 @@
 
 `ios/` turns one game project into an iOS app. It is the iOS half of [threert](../cli/README.md); the Android half
 is the ThreeRT player built with `--app` ([android/README.md](../android/README.md)). Both run the same native page,
-so a game behaves the same on a handheld and an iPhone.
+so a game behaves the same on a handheld and an iPhone. A ray traced game (`"renderer": "hybrid"`) has
+[another shell](../iphone/README.md#one-game-as-its-own-app).
 
 ```sh
 threert build ios                      # build/ios/<Name>-dev.app for the simulator

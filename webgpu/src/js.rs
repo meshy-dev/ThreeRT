@@ -22,11 +22,11 @@ use crate::{STATE, State, WINDOW, completions, flush_writes_now, token};
 type F = fn(Ctx, &[Value]) -> NativeResult;
 
 fn arg(a: &[Value], i: usize) -> Value {
-    #[cfg(feature = "v8")]
+    #[cfg(any(feature = "v8", feature = "tsn"))]
     {
         a.get(i).copied().unwrap_or_else(Value::none)
     }
-    #[cfg(not(feature = "v8"))]
+    #[cfg(not(any(feature = "v8", feature = "tsn")))]
     {
         a.get(i).copied().unwrap_or(Value(std::ptr::null()))
     }
@@ -1007,6 +1007,7 @@ fn write_buffer_core(
     src_off: usize,
     requested: Option<usize>,
 ) -> u32 {
+    crate::pace::check();
     let size = requested.unwrap_or_else(|| bytes.len().saturating_sub(src_off));
     if src_off > bytes.len() || size > bytes.len() - src_off {
         return 2;
@@ -1098,6 +1099,7 @@ fn write_buffers_core(
     data_bytes: &[u8],
     data_len: u32,
 ) -> u32 {
+    crate::pace::check();
     let op_count = op_count as usize;
     let data_len = data_len as usize;
     let Some(meta_need) = op_count.checked_mul(12) else {
@@ -1793,6 +1795,7 @@ fn ids(c: Ctx, v: Value, n: usize) -> Vec<u32> {
 }
 
 fn submit_one_core(id: u32) -> u32 {
+    crate::pace::check();
     let Some(g) = gpu::get() else {
         gpu::validation("no GPU device");
         return gpu::has_uncaptured() as u32;
@@ -1880,6 +1883,7 @@ extern "C" fn submit_one_fast(
 /// submit(ids, n): replay the command buffers into an encoder of their own, after the writes
 /// queued before them; the frame's command buffers reach the queue together at the next flush.
 fn submit(c: Ctx, a: &[Value]) -> NativeResult {
+    crate::pace::check();
     let g = gpu()?;
     let t0 = Instant::now();
     let list = ids(c, arg(a, 0), u(c, a, 1) as usize);
@@ -2446,6 +2450,9 @@ fn canvas_texture_core(id: u32) -> Result<u32, String> {
             .and_then(Option::as_ref)
             .is_some_and(|cv| cv.window && cv.config.is_some() && cv.width > 0 && cv.height > 0)
     });
+    if need_acquire {
+        crate::submit_before_acquire(g.as_ref());
+    }
     WINDOW.with(|w| {
         let mut w = w.borrow_mut();
         if need_acquire {

@@ -724,6 +724,13 @@ The options below make a traced city fit into 33 ms on an Adreno 740. All are of
 | Option | Effect |
 | --- | --- |
 | `visibleTriangles` | One camera ray per pixel finds the triangles in view, and the raster passes draw only those. The image is the same. |
+| `visibleTriangles: "covered"` | A compute pass asks each triangle by itself and leaves out those seen from behind, out of the frame or between the samples of the picture. It needs no rays, so it also serves meshes that rays do not meet (`userData.threeRTTraced = false`) or that change their triangles from frame to frame, such as those of `StillScene`. |
+| `leanVaryings` | The camera pass works out velocity, normal and view direction in the fragment, from what the vertices hand over anyway. The image is the same. On by default with `visibleTriangles`. |
+| `raySpread: 1` | With fewer rays than pixels, a pixel takes its light from the 9 cells of rays around it instead of 25: 2.8 times less work, with more noise before the history averages it out. |
+| `reflectionRoughness` | Surfaces from this roughness on send no reflection rays, and no pass filters them. They keep the environment, or what `softRadiance` in the context of the pass says is around them. With fewer rays (`setRayShare`) the bound goes down with them: what is left goes to the smooth surfaces, where it is seen. |
+| `solidReflections` | Reflection rays take cut-outs and panes for solid. No candidates are tested, which is most of what a ray costs in a street with trees. |
+| `closedProxies` | Meshes that only rays see (`userData.threeRTTraced = "only"`) are closed: a ray leaves the one it starts in through a back face and does not count that as a hit. So a simplified street beside the drawn one does not shade it. |
+| `stillOcclusion` | For a scene whose light is known from a file ([docs/PREPARE.md](../docs/PREPARE.md)): occlusion rays look only for who moves through it, and find how much of the sky and of the lamps they take. A pixel with nobody near sends none. |
 | `rayChunks` | Static opaque meshes that overlap in space are traced as chunks that lie apart, four times as fast in this scene. Costs four bytes per triangle and a rebuild when one of the meshes changes. Unavailable with reflections or indirect light. |
 | `nearLights` | The camera pass skips point and spot lights out of a pixel's reach. The image is the same. With more than 256 lights it only skips those out of the camera's view. |
 | `tintedShadows: false` | Light passes through transparent surfaces unchanged. Needed for `cutoutPass`. |

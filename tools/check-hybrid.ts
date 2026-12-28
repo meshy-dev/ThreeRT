@@ -1642,6 +1642,23 @@ if (!log.includes("hardware ray queries: true")) {
     }
   }
   console.log("[hybrid] Native bundle and direct G-buffer images match for", prepassFrames, "frames");
+
+  // The floor that rays meet lies over the one that is drawn. Rays that know of it begin on its outside, and the picture is
+  // the one of a floor that rays meet where it is. Without, all of the floor lies in its own shadow.
+  for (const materialBinning of [false, true]) {
+    const drawn = async (name: string, off: number, proxyTolerance: number) => {
+      const source = join(out, "test", name + ".js");
+      const defaults = { ...exact, materialBinning, proxyTolerance, denoiser: "off" as const, globalIllumination: false, shadowSamples: 1, reflectionSamples: 4, renderScale: 1 };
+      writeFileSync(source, `globalThis.STAND_IN=${off};\n` + await bundleHybridEntry(join(root, "webgpu/tests/entries/stand-in.ts"), { defaults }));
+      assert.ok(readings(run(["--script", source, "--frames", "2", "--shot", file(name)], true)).every(s => s.active));
+      return PNG.sync.read(readFileSync(file(name))).data;
+    };
+    const there = await drawn("stand-in-there", 0, 0), left = await drawn("stand-in-left", 0.03, 0.1), inside = await drawn("stand-in-inside", 0.03, 0);
+    const differs = (image: Buffer) => { let n = 0; for (let i = 0; i < image.length; i += 4) if ([0, 1, 2].some(c => Math.abs(image[i + c] - there[i + c]) > 12)) n++; return n / (image.length / 4); };
+    console.log("[hybrid] a stand-in above its surface, share of the picture that differs", { materialBinning, left: differs(left), inside: differs(inside) });
+    assert.ok(differs(left) < 0.02);
+    assert.ok(differs(inside) > 0.2);
+  }
   assert.match(run(["--script", adapted, "--frames", "4", "--shot", file("auto")], true), /entry .*"active":true/);
   compare("original", "auto");
   run(["--script", script], false);

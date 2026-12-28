@@ -739,7 +739,7 @@ export class MotionTable {
 export const decodeMotion = /* wgsl */ `
 struct PackedMovement { x: vec4f, y: vec4f, z: vec4f, info: vec4f }
 @group(0) var<storage,read> movement: array<PackedMovement>;
-struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool, lightUse: u32 }
+struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool, lightUse: u32, lightKnown: bool }
 ${unpackReceiver}
 
 // Neighbour checks need a distinct address even for copies sharing a row.
@@ -753,11 +753,12 @@ fn movementAt(val: vec4f) -> Movement {
   let row = movement[slot];
   let copy = select(0u, id % ${COPIES_PER_ROW}u, packed);
   let info = vec4f(abs(row.info.x) + f32(copy), lobeWidth(row.info.y), row.info.zw);
-  return Movement(row.x, row.y, row.z, info, row.info.x < 0.0, lightUse(row.info.y));
+  return Movement(row.x, row.y, row.z, info, row.info.x < 0.0, lightUse(row.info.y), lightKnown(row.info.y));
 }
 fn receiver(p: vec2i) -> vec4f {
   let val = textureLoad(normals,p,0);
   return vec4f(decodeOct(val.xy), movementAt(val).info.y);
 }
 fn receiverUse(p: vec2i) -> u32 { return movementAt(textureLoad(normals,p,0)).lightUse; }
+fn receiverKnown(p: vec2i) -> bool { return movementAt(textureLoad(normals,p,0)).lightKnown; }
 `;

@@ -466,7 +466,7 @@ fn main() {
     let mut next_frame = rt::page_now();
     let mut frames = 0u32;
     #[cfg(feature = "hybrid")]
-    let mut costs = Vec::new();
+    let (mut costs, mut gpu_costs, mut gpu_busy) = (Vec::new(), Vec::new(), None);
     #[cfg(feature = "hybrid")]
     if o.demo.profile {
         // Metal timestamps are full 64-bit device ticks; Vulkan reports its queue's valid bits.
@@ -539,6 +539,12 @@ fn main() {
             if o.demo.bench {
                 let elapsed = frame_start.elapsed();
                 costs.push(elapsed.as_micros());
+                // The GPU is idle here, so what it has counted since the last frame is this one.
+                if let Some(total) = webgpu::timing::busy_ns() {
+                    if let Some(before) = gpu_busy.replace(total) {
+                        gpu_costs.push((total - before) / 1000);
+                    }
+                }
                 if let Some(before) = first_pipelines {
                     // Includes descriptor decoding and synchronous driver work.
                     // Asynchronous work deferred until submission is separate.
@@ -581,6 +587,9 @@ fn main() {
     #[cfg(feature = "hybrid")]
     if o.demo.bench {
         eprintln!("[frame-us] {costs:?}");
+        if !gpu_costs.is_empty() {
+            eprintln!("[gpu-us] {gpu_costs:?}");
+        }
     }
     if let Some(out) = &o.shot {
         if !shot_written {

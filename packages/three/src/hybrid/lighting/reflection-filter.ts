@@ -84,10 +84,11 @@ fn holdPast(past: vec3f, near: Surroundings, unit: f32) -> vec3f {
 }
 `;
 
-// Filter only the displayed estimate. The input is the temporal result
-// copied into history before this dispatch, so the footprint cannot grow
+// Filter only the displayed estimate. The input is the temporal result as
+// the next frame finds it, so the footprint cannot grow
 // through feedback. The guide and moments now refer to the current frame.
-export const reflectionSpatial = (guide: boolean, probes = false) => {
+export const reflectionSpatial = (guide: boolean, probes = false, limited = false) => {
+  const bare = (rough: string) => limited ? `${rough} >= params.reflectionLimit` : "";
   const shown = (value: string) => probes ? `withGloss(p,${value},rough)` : value;
   return /* wgsl */ `
 @compute @workgroup_size(8,8)
@@ -107,7 +108,7 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
   let unsure = max(1.0/max(state.frames,1.0),noise);
   let strength = broad*unsure;
   let compression = params.exposure*mix(0.1,10.0,cold);
-  if (${probes ? "rough >= 0.4 || " : ""}strength < 0.02 || state.frames == 0.0 || (center.w <= 0.0 && rough < 0.2)) {
+  if (${probes ? "rough >= 0.4 || " : ""}${limited ? `${bare("rough")} || ` : ""}strength < 0.02 || state.frames == 0.0 || (center.w <= 0.0 && rough < 0.2)) {
     textureStore(specularOut,p,${shown("center")});
     return;
   }
@@ -137,14 +138,15 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
     let delta = unproject(q,size,bitcast<f32>(other.x)).xyz-pos.xyz;
     if (dot(n,face) < bend || max(abs(dot(n,delta)),abs(dot(face,delta))) > tolerance) { continue; }
     let c = textureLoad(previousSpecular,q,0);
-    let gap = abs(rough-textureLoad(diffuseIn,q,0).a);
+    let there = textureLoad(diffuseIn,q,0).a;
+    let gap = abs(rough-there);
     // A broad lobe often alternates between hits and misses. A binary
     // gate here makes the whole filter shimmer. Preserve a true depth
     // boundary when both taps hit and fade in miss support with width.
     let bothHit = min(center.w,c.w) > 0.0;
     let hitGap = select(0.0,abs(center.w-c.w)/max(0.01,max(center.w,c.w)),bothHit);
     // The rays of a broad lobe end at many distances on the same surface.
-    if (gap > 0.08 || (hitGap > 0.3 && broad < 1.0)) { continue; }
+    if (${limited ? `${bare("there")} || ` : ""}gap > 0.08 || (hitGap > 0.3 && broad < 1.0)) { continue; }
     let support = select(smoothstep(0.20,0.34,rough),1.0,bothHit);
     // Measure chromatic contrast in the signed signal. Never clamp away
     // negative corrections to the environment, or smooth away a hard edge.
@@ -162,7 +164,7 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
 
 /** The passes that blend the reflections with their history and, with `reflectionDenoising`, filter what the picture shows of it. */
 export function reflectionFilterWGSL(view: ViewProgram) {
-  const { deformed, guide, screenProbes: probes, reflectionDenoising: denoised } = view;
+  const { deformed, guide, screenProbes: probes, reflectionDenoising: denoised, reflectionRoughness } = view, limited = !!reflectionRoughness;
   const adaptive = view.sampling === "adaptive";
   return /* wgsl */ `
 ${pixelsWGSL(view)}
@@ -193,34 +195,58 @@ ${errorWGSL}
 fn reflectionRisk(s: ReflectionState, confidence: f32) -> f32 {
   return smoothstep(0.0,2.0,s.mean)*max(smoothstep(0.15,1.0,sqrt(s.variance)),1.0-confidence);
 }` : ""}
+// The light of a group of pixels and of the two around it, compressed, with whether it is a reflection at all. All of its
+// pixels look at their neighbours, and most of those are the same ones: reading each once is a tenth of the reads.
+const AROUND = 12;
+var<workgroup> around: array<vec4f, AROUND*AROUND>;
+var<workgroup> looksAround: atomic<u32>;
+fn readAround(first: vec2i, index: i32, size: vec2i, strength: f32) {
+  for (var i = index; i < AROUND*AROUND; i += 64) {
+    let q = first+vec2i(i%AROUND,i/AROUND)-2;
+    var seen = vec4f(0);
+    if (all(q >= vec2i(0)) && all(q < size)) {
+      let rough = textureLoad(diffuseIn,q,0).a;
+      if (rough >= 0.0${limited ? " && rough < params.reflectionLimit" : ""} && textureLoad(depth,q,0) < 1.0) {
+        seen = vec4f(toLumaChroma(compressLight(textureLoad(specularIn,q,0).rgb,strength)),1.0);
+      }
+    }
+    around[i] = seen;
+  }
+}
 // Without the corners of five by five.
-fn surroundings(p: vec2i, size: vec2i, strength: f32) -> Surroundings {
-  var sum = vec3f(0);
+fn surroundings(at: vec2i) -> Surroundings {
+  var sum = vec4f(0);
   var squares = vec3f(0);
-  var count = 0.0;
   for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
-    let q = p+vec2i(x,y);
-    if (abs(x*y) == 4 || any(q < vec2i(0)) || any(q >= size) ||
-        textureLoad(diffuseIn,q,0).a < 0.0 || textureLoad(depth,q,0) >= 1.0) { continue; }
-    let c = toLumaChroma(compressLight(textureLoad(specularIn,q,0).rgb,strength));
+    if (abs(x*y) == 4) { continue; }
+    let c = around[(at.y+y+2)*AROUND+at.x+x+2];
     sum += c;
-    squares += c*c;
-    count += 1.0;
+    squares += c.xyz*c.xyz;
   } }
-  let mean = sum/max(count,1.0);
-  return Surroundings(mean,sqrt(max(squares/max(count,1.0)-mean*mean,vec3f(0))));
+  let count = max(sum.w,1.0);
+  let mean = sum.xyz/count;
+  return Surroundings(mean,sqrt(max(squares/count-mean*mean,vec3f(0))));
 }
 
 @compute @workgroup_size(8,8)
-fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
+fn accumulateReflections(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) index: u32) {
   let size = textureDimensions(velocity);
-  if (any(id.xy >= size)) { return; }
   let p = vec2i(id.xy);
+  let inside = all(id.xy < size);
+  // Nothing past the edge is read: such a pixel has the width of one without reflections.
+  var rough = -1.0;
+  if (inside) { rough = textureLoad(diffuseIn,p,0).a; }
+  let hasPast = params.reflectionAge >= 2.0 && params.accumulates != 0u;
+  if (hasPast && rough >= 0.0${limited ? " && rough < params.reflectionLimit" : ""}) { atomicStore(&looksAround,1u); }
+  if (workgroupUniformLoad(&looksAround) != 0u) {
+    readAround(p-vec2i(local.xy),i32(index),vec2i(size),0.1*params.exposure);
+    workgroupBarrier();
+  }
+  if (!inside) { return; }
   let value = textureLoad(specularIn,p,0);
-  let rough = textureLoad(diffuseIn,p,0).a;
   // Resolve clears all four channels for unlit objects as well as sky.
   // Zero roughness alone also occurs on valid custom mirrors.
-  if (rough < 0.0 || (rough == 0.0 && (textureLoad(depth,p,0) >= 1.0 || receiver(p).w < 0.0))) {
+  if (${limited ? "rough >= params.reflectionLimit || " : ""}rough < 0.0 || (rough == 0.0 && (textureLoad(depth,p,0) >= 1.0 || receiver(p).w < 0.0))) {
     textureStore(newState,p,vec4u(0));
     textureStore(specularOut,p,value);
     ${adaptive ? "textureStore(reflectionErrorOut,p,vec4u(0));" : ""}
@@ -233,7 +259,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
   var state = ReflectionState(energy,0.0,1.0);
   ${adaptive ? "var last = value.rgb;\n  var confidence = 0.0;" : ""}
   ${view.grid.reflection === 2 ? "let stays = staysAsItWas(motion.z);" : "const stays = false;"}
-  if ((stays || motion.z >= 2.0) && params.reflectionAge >= 2.0 && params.accumulates != 0u) {
+  if ((stays || motion.z >= 2.0) && hasPast) {
     // There are two pasts: that of the surface, and that of the place where the last frame showed the same image in it.
     let surface = previousReflection(vec2f(p)+motion.xy+params.jitter-params.previousJitter,q,textureLoad(previousSpecular,q,0));
     let old = unpackState(textureLoad(oldState,q,0).x);
@@ -252,7 +278,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
       let strength = 0.1*params.exposure;
       let unit = 1.0/params.exposure;
       let own = all(p == gridPixel(p/reflectionStride,size,reflectionStride));
-      var near = surroundings(p,vec2i(size),strength);
+      var near = surroundings(vec2i(local.xy));
       // A pixel without a ray of its own has its light from its neighbours, so they say less about it.
       near.extent *= select(2.0,1.0,own);
       let a = toLumaChroma(compressLight(surface.rgb,strength));
@@ -280,7 +306,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
   // Reprojection needs the current hit distance, never a trail of old depths.
   textureStore(specularOut,p,vec4f(light,value.w));
 }
-${denoised ? reflectionSpatial(guide, probes) : probes ? `@compute @workgroup_size(8,8)
+${denoised ? reflectionSpatial(guide, probes, limited) : probes ? `@compute @workgroup_size(8,8)
 fn mixReflections(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= textureDimensions(previousSpecular))) { return; }
   let p = vec2i(id.xy);
@@ -307,14 +333,16 @@ export class ReflectionHistory extends SignalHistory {
     for (const i of [0, 1]) this.states[i] ??= this.device.createTexture({
       size: [width, height], format: "r32uint", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
-    const previousSpecular = this.last(graph, output), oldState = graph.import("last reflection state", this.states[0]);
+    const previousSpecular = this.last(graph, output), kept = this.next(graph, output), oldState = graph.import("last reflection state", this.states[0]);
     const newState = graph.import("reflection state", this.states[1]);
     this.states.reverse();
-    const table: Resources = { ...resources, previousSpecular, specularOut: output };
-    graph.addDispatch(accumulateReflections!, { ...table, oldState, newState }, x, y);
-    graph.addTextureCopy(output, previousSpecular);
+    graph.addDispatch(accumulateReflections!, { ...resources, previousSpecular, specularOut: kept, oldState, newState }, x, y);
+    // What the next frame finds is what has added up, before a filter that only the picture shows.
+    const table: Resources = { ...resources, previousSpecular: kept, specularOut: output };
     if (filterReflections) graph.addDispatch(filterReflections, { ...table, oldGuide: surfaces, oldState: newState }, x, y);
-    if (mixReflections) graph.addDispatch(mixReflections, table, x, y);
+    else if (mixReflections) graph.addDispatch(mixReflections, table, x, y);
+    else graph.addTextureCopy(kept, output);
+    this.turn();
   }
 
   /** Goes on from a state that was resampled to a new size. */

@@ -22,12 +22,16 @@
 //                              explainer (e.g. `off+notice`)
 //   THREERT_STATS='{…}'        the rendering statistics' boot field (docs/STATS.md): {"shown":true} opens the panel,
 //                              {"levels":{"resolution":2}} starts an axis elsewhere, {"adaptive":false} holds them all
+//   THREERT_TRACING='{…}'      on an iPhone, settings of the rays that take the place of the game's: {"renderScale":0.75}
 //   THREERT_STATS_LOG=<path>   appends every answer to {"type":"stats","read":true} there, one JSON line each
 //   THREERT_SHOTS=<folder>     {"type":"stats","film":{"name":"a","rate":10,"seconds":5,"shrink":2}} writes the pictures
 //                              as the display gets them, with the panel: a-0001.png… (no seconds: one picture)
 //   THREERT_DATA=<folder>      keeps the library, downloads, game saves and caches there
 //                              (a fresh download without touching the person's own); settings are read from UserDefaults
 //                              but no change is saved: set them for a run with launch arguments, e.g. `--args -rayTracing NO`
+//                              These paths may be relative to the app's home (on an iPhone, its container)
+//
+// An app with one game (iphone/Game) has no library: there the first two do nothing.
 //
 // Shared with ThreeRT for iPhone (iphone/): there the variables come from `simctl launch` (SIMCTL_CHILD_THREERT_…) or
 // `devicectl device process launch --environment-variables`.
@@ -39,7 +43,7 @@ import AppKit
 /// The statistics a run asked for (THREERT_STATS_LOG), one JSON line per answer.
 enum StatsLog {
     private static let file: FileHandle? = {
-        guard let path = ProcessInfo.processInfo.environment["THREERT_STATS_LOG"], !path.isEmpty else { return nil }
+        guard let path = Paths.given("THREERT_STATS_LOG") else { return nil }
         FileManager.default.createFile(atPath: path, contents: nil)
         return FileHandle(forWritingAtPath: path)
     }()
@@ -56,6 +60,7 @@ enum Hooks {
 
     static func start() {
         let env = ProcessInfo.processInfo.environment
+        #if !THREERT_GAME
         if let open = env["THREERT_OPEN"], !open.isEmpty {
             if Library.shared.titles.contains(where: { $0.id == open }) { AppState.shared.play(open) }
             else if installedOnly, let repo = Library.repo(from: open) {
@@ -76,13 +81,14 @@ enum Hooks {
                 }
             }
         }
+        #endif
         NotificationCenter.default.addObserver(forName: .pagePresented, object: nil, queue: .main) { _ in
             Task { @MainActor in presented() }
         }
         if let forced = env["THREERT_RAY_STATE"], !forced.isEmpty {
             Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in Task { @MainActor in hold(forced) } }
         }
-        if let path = env["THREERT_STATE"] {
+        if let path = Paths.given("THREERT_STATE") {
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in Task { @MainActor in write(path) } }
         }
     }
@@ -104,7 +110,7 @@ enum Hooks {
                         case "fail": Page.shared.fail(event["message"] as? String ?? "Test failure")
                         case "report":
                             Page.shared.state.rayReport(enabled: event["enabled"] as? Bool ?? false, available: event["available"] as? Bool ?? true, reason: event["reason"] as? String)
-                        #if os(iOS)
+                        #if os(iOS) && !THREERT_GAME
                         case "settings": AppState.shared.settingsShown = true
                         #endif
                         #if os(macOS)
@@ -112,8 +118,10 @@ enum Hooks {
                         case "click": click(event)
                         #endif
                         case "compatibilityReport": Page.shared.state.reportShown = event["shown"] as? Bool ?? true
+                        #if !THREERT_GAME
                         case "back": AppState.shared.stop()
                         case "open": if let id = event["id"] as? String { AppState.shared.play(id) }
+                        #endif
                         default: Page.shared.send(event)
                         }
                     }
@@ -187,27 +195,34 @@ enum Hooks {
 
     private static func write(_ path: String) {
         let s = Page.shared.state
+        #if THREERT_GAME
+        let screen = "player", library: [String: Any] = [:]
+        #else
         var screen = "library"
         switch AppState.shared.screen {
         case .library: break
         case .detail(let id): screen = "detail:" + id
         case .player(let id): screen = "player:" + id
         }
-        var now: [String: Any] = [
-            "screen": screen, "stage": s.stage, "presented": s.presented, "failure": s.failure ?? NSNull(),
-            "rayTracing": s.rayTracing.map { $0 as Any } ?? NSNull(), "rayTracingAvailable": s.rayTracingAvailable,
-            "locked": s.locked, "received": s.received, "notice": AppState.shared.notice ?? NSNull(),
-            "drawn": s.drawn, "served": s.served, "expected": s.expected, "wire": HTTP.shared.wire,
+        var library: [String: Any] = [
             "installs": Library.shared.installs.mapValues { ["done": $0.done, "total": $0.total, "exact": $0.exact, "failure": $0.failure ?? ""] },
             "sizes": Dictionary(uniqueKeysWithValues: Library.shared.projects.compactMap { p in
                 p.size.map { (p.id, ["transfer": $0.transfer, "disk": $0.disk, "exact": $0.exact] as [String: Any]) }
             }),
         ]
         // docs/CONTENT-UPDATES.md: the picture each project shows and how its package stands.
-        now["listing"] = Dictionary(uniqueKeysWithValues: Library.shared.projects.map { p in
+        library["listing"] = Dictionary(uniqueKeysWithValues: Library.shared.projects.map { p in
             (p.id, ["picture": Library.shared.pictures[p.id] ?? "", "version": p.version ?? "", "installed": p.installed ?? "", "installedVersion": p.installedVersion ?? "",
                     "published": p.published?.digest ?? "", "updates": p.updates, "problem": p.problem ?? ""] as [String: Any])
         })
+        #endif
+        var now: [String: Any] = [
+            "screen": screen, "stage": s.stage, "presented": s.presented, "failure": s.failure ?? NSNull(),
+            "rayTracing": s.rayTracing.map { $0 as Any } ?? NSNull(), "rayTracingAvailable": s.rayTracingAvailable,
+            "locked": s.locked, "received": s.received, "notice": AppState.shared.notice ?? NSNull(),
+            "drawn": s.drawn, "served": s.served, "expected": s.expected, "wire": HTTP.shared.wire,
+        ]
+        now.merge(library) { $1 }
         now["ray"] = s.raySwitch(preference: Preferences.shared.rayTracing)?.name ?? NSNull()
         now["rayNotice"] = s.rayNotice?.text ?? NSNull()
         now["rayReason"] = s.rayReason ?? NSNull()

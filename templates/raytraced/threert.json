@@ -1,0 +1,20 @@
+{
+  "name": "Lamplight",
+  "id": "com.example.lamplight",
+  "version": "1.0.0",
+  "build": 1,
+  "entry": "src/main.ts",
+  "html": "page.html",
+  "assets": "assets",
+  "icon": "icon.png",
+  "renderer": "hybrid",
+  "hybrid": {
+    "quality": "medium",
+    "effects": "world",
+    "targetFps": 60
+  },
+  "resolution": 720,
+  "input": {
+    "touch": { "needs": ["input.touch"], "controls": "direct" }
+  }
+}

@@ -63,7 +63,7 @@ adb -s SERIAL shell "am start -S -n dev.threert.play/.MainActivity --es game git
 adb -s SERIAL exec-out run-as dev.threert.play cat files/trace.jsonl > trace.jsonl
 ```
 
-`--ez offline true` opens the package on the device and never asks for the published one. `--es hybrid '{…}'` is merged into the project's `hybrid` block after the handheld's own, and `--es rtHeight 720` sets the drawable's height. `--es boot '{…}'` replaces any field of the launch, whole: `tracing` needs all the options that should stay on ([HybridProfile.java](../app/src/dev/threert/play/HybridProfile.java)).
+`--ez offline true` opens the package on the device and never asks for the published one. `--es hybrid '{…}'` is merged into the project's `hybrid` block after the handheld's own, and `--es rtHeight 720` sets the drawable's height. `--es boot '{…}'` replaces any field of the launch, whole: `watts` is what the device can cool away, for the axes that ask (`needs` and `watts`, [docs/STATS.md](../../docs/STATS.md)). `tracing` needs all the options that should stay on ([HybridProfile.java](../app/src/dev/threert/play/HybridProfile.java)).
 
 | Boot field | Effect |
 | --- | --- |

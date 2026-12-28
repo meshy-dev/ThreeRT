@@ -162,7 +162,7 @@ export interface RayScene extends ReconstructionAPI {
     mask: number,
     world: ArrayLike<number>,
     sections?: Uint32Array,
-    deforming?: boolean
+    deforming?: boolean | "skin"
   ): number;
   addRowMajor?(
     key: number,
@@ -177,7 +177,7 @@ export interface RayScene extends ReconstructionAPI {
     world3x4: Float32Array,
     offset: number,
     sections?: Uint32Array,
-    deforming?: boolean
+    deforming?: boolean | "skin"
   ): number;
   build(): number;
   destroy(): void;
@@ -318,6 +318,8 @@ export type LightingHooks = {
   ambientOcclusion?: T.Node<"float">;
   indirectDiffuse?: T.Node<"vec4">;
   indirectSpecular?: T.Node<"vec4">;
+  /** What a surface that is too rough to have rays reflects. `environment` is what it would, if nothing stood in front. */
+  softRadiance?(builder: Builder, environment: T.Node<"vec3">): T.Node<"vec3">;
   /** Of the material being built, with the environment and the light map it brings along. */
   lightingModel?: T.LightingModel;
   materialLightings?: T.Node[];

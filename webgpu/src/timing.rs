@@ -588,12 +588,16 @@ impl Timer {
                 u64::from_ne_bytes(bytes[start..start + 8].try_into().unwrap())
             };
             let elapsed = |i| elapsed_ns(tick(i), tick(i + 1), self.bits, self.period);
+            // Passes overlap on a GPU that works on their vertices, their pixels and on compute at once. When each began
+            // tells what the frame waited for.
+            let first = self.passes.iter().map(|p| tick(p.begin)).min().unwrap_or(0);
             let passes = self
                 .passes
                 .drain(..)
                 .map(|p| {
                     json!({
                         "kind": p.kind, "labels": p.labels,
+                        "at": elapsed_ns(first, tick(p.begin), self.bits, self.period).unwrap_or(0),
                         "ns": elapsed(p.begin), "draws": p.draws, "vertices": p.vertices,
                         "indirect": p.indirect, "colors": p.colors, "depth": p.depth
                     })

@@ -8,7 +8,7 @@ final class Preferences: ObservableObject {
     static let shared = Preferences()
     static let saves = ProcessInfo.processInfo.environment["THREERT_DATA"].map { $0.isEmpty } ?? true
 
-    /// The most pixels (height) a page draws: 720, 1080, 1440, or 0 for the display's own.
+    /// The most pixels (height) a page draws: 720, 1080, 1440, 0 for the display's own, or `automatic`.
     @Published var resolutionCap: Int { didSet { save(resolutionCap, "resolutionCap") } }
     /// Ray tracing in hybrid projects, where the GPU has ray queries (Settings › Graphics › Ray tracing, and the player's
     /// switch, which writes it): one preference for every hybrid project (docs/RAY-TRACING-SWITCH.md).
@@ -37,18 +37,20 @@ final class Preferences: ObservableObject {
         if Preferences.saves { UserDefaults.standard.set(value, forKey: key) }
     }
 
-    /// The drawable height for a title: its own resolution and the setting, whichever is less.
-    func resolution(for launch: Launch) -> Int {
-        let cap = resolutionCap > 0 ? resolutionCap : 4320
+    /// The drawable height for a title: its own resolution and the setting, whichever is less. Whoever switches ray
+    /// tracing on wants to see what it does, so `automatic` gives a traced picture more pixels, at whatever rate they take.
+    func resolution(for launch: Launch, traced: Bool = false) -> Int {
+        let cap = resolutionCap == Preferences.automatic ? (traced ? 1080 : 720) : resolutionCap > 0 ? resolutionCap : 4320
         return max(360, min(cap, launch.resolution > 0 ? launch.resolution : cap))
     }
 
+    static let automatic = -1
     #if os(macOS)
     static let defaultCap = 1080
     static let caps: [(Int, String)] = [(720, "720p"), (1080, "1080p"), (1440, "1440p"), (0, "Display")]
     #else
-    // A phone's screen is small and its GPU shares the battery: 720p unless the person asks for more.
-    static let defaultCap = 720
-    static let caps: [(Int, String)] = [(540, "540p"), (720, "720p"), (1080, "1080p"), (0, "Display")]
+    // A phone's screen is small and its GPU shares the battery: 720p without rays, unless the person asks for more.
+    static let defaultCap = automatic
+    static let caps: [(Int, String)] = [(automatic, "Automatic"), (540, "540p"), (720, "720p"), (1080, "1080p"), (0, "Display")]
     #endif
 }

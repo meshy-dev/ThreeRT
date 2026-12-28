@@ -61,7 +61,8 @@ async function main(){
     GPUDevice.prototype.createComputePipelineAsync=native;
   }
   const compileMS=performance.now()-start;
-  check(entries.join(",")==="traceShadows,resolve,reproject,accumulateShadows,accumulateDiffuse,accumulateReflections,filterReflections,resolveRadiance,chooseCells,gatherLight,shareRows,shareColumns,hitOffsets,groupHits,traceHits,shadeHits,indirectLight","device entries "+entries);
+  // No accumulateDiffuse: no rays are asked for that it would keep anything of.
+  check(entries.join(",")==="traceShadows,resolve,reproject,accumulateShadows,accumulateReflections,filterReflections,resolveRadiance,chooseCells,gatherLight,shareRows,shareColumns,hitOffsets,groupHits,traceHits,shadeHits,indirectLight","device entries "+entries);
   console.log("compile timings",JSON.stringify({submit:submit.reduce((a,b)=>a+b,0),max:Math.max(...submit),
     ready:ready-scheduled,total:compileMS}));
   check(reported>0 && reported===total && callbacks===1 && r.initialized,"init or progress "+JSON.stringify([reported,total,callbacks]));

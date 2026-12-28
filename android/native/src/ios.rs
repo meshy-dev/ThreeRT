@@ -70,6 +70,8 @@ impl Swapchain {
             return Ok(Some(frame.texture.clone()));
         }
         let asked = std::time::Instant::now();
+        // The last picture has to be on its way before the next one is taken.
+        webgpu::wait_present();
         let got = crate::acquire::frame(
             &mut self.reconfigure_next,
             |reconfigure| {
@@ -171,6 +173,7 @@ impl MetalWindow {
         }
         // A script can acquire outside the frame. Flush and present that image first.
         webgpu::end_window_frame();
+        webgpu::wait_present();
         let mut s = self.0.borrow_mut();
         if let Some(frame) = s.current.take() {
             webgpu::queue().present(frame);
@@ -186,6 +189,11 @@ impl MetalWindow {
 
     /// Ends the page's frame, draws the overlay and presents. True when an image went to the screen.
     fn finish(&self, guest: &mut Guest) -> Result<bool, String> {
+        // A page whose commands go through the worker doesn't wait for it: the worker presents, too.
+        if cfg!(not(windows)) && matches!(guest, Guest::Script(_)) {
+            let shown = webgpu::present_from_worker(&mut self.0.borrow_mut().current, || {});
+            if let Some(out) = shown { return Ok(out.drew); }
+        }
         let out = webgpu::end_window_frame();
         let mut s = self.0.borrow_mut();
         if out.drew && s.current.is_none() {
@@ -208,6 +216,7 @@ impl MetalWindow {
 impl Drop for MetalWindow {
     fn drop(&mut self) {
         webgpu::clear_window_target();
+        webgpu::wait_present();
         if let Some(frame) = self.0.borrow_mut().current.take() {
             webgpu::queue().present(frame);
         }
@@ -218,6 +227,8 @@ struct Page {
     window: Option<MetalWindow>,
     guest: Guest,
     last: f64,
+    /// How long a frame may take, where the host has said that the page need not be done sooner.
+    pace: Option<std::time::Duration>,
     /// The GPU's out-of-memory count after the last frame, and how many frames in a row ran out.
     oom: (u64, u32),
 }
@@ -304,7 +315,7 @@ pub extern "C" fn threert_start(
         let config = view.boot(serde_json::from_str(unsafe { text(boot)? }).map_err(|e| format!("Boot JSON: {e}"))?)?;
         let window = MetalWindow::new(layer, view, config["clear"] == true)?;
         let guest = Guest::new(view, window.format(), config, unsafe { text(runtime)? }.to_owned(), "", &[])?;
-        PAGE.set(Some(Page { window: Some(window), guest, last: 0.0, oom: (webgpu::gpu::out_of_memory().0, 0) }));
+        PAGE.set(Some(Page { window: Some(window), guest, last: 0.0, pace: None, oom: (webgpu::gpu::out_of_memory().0, 0) }));
         Ok(())
     })
 }
@@ -343,6 +354,7 @@ pub extern "C" fn threert_frame(presented: *mut bool) -> *mut c_char {
             let Some(window) = &page.window else { return Ok(()) };
             page.last = rt::page_now().max(page.last);
             let start = std::time::Instant::now();
+            if let Some(time) = page.pace { webgpu::pace::begin(time); }
             window.0.borrow_mut().waited = Default::default();
             crate::stats::before();
             advance(page.guest.ctx()?, page.last)?;
@@ -351,6 +363,7 @@ pub extern "C" fn threert_frame(presented: *mut bool) -> *mut c_char {
             crate::stats::drawn();
             let drew = window.finish(&mut page.guest)?;
             webgpu::poll();
+            if page.pace.is_some() { webgpu::pace::end(window.0.borrow().waited); }
             let measured = {
                 let s = window.0.borrow();
                 crate::stats::Measured {
@@ -373,6 +386,15 @@ pub extern "C" fn threert_frame(presented: *mut bool) -> *mut c_char {
             Ok(())
         })
     })
+}
+
+/// How long the page has for a frame from here on, in seconds: it is made on the small cores as far as it can be done there
+/// in time. 0: as fast as it can.
+#[unsafe(no_mangle)]
+pub extern "C" fn threert_pace(seconds: f64) {
+    PAGE.with_borrow_mut(|page| {
+        if let Some(page) = page { page.pace = (seconds > 0.0).then(|| std::time::Duration::from_secs_f64(seconds.min(1.0))); }
+    });
 }
 
 /// How long the page can be left alone, in milliseconds: 0 when it wants to run now, a timer's time, or infinity when

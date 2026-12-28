@@ -42,7 +42,8 @@ export function init(dir: string, opts: { name?: string; id?: string; template?:
   cd ${where}
   npm install                # types for the editor; the runtime brings three.js
 ${kind === "widget" ? `  threert run macos          # builds it and puts it on the desktop
-  threert check              # the hosts it fits` : `  threert dev android        # or ios: the game from a dev server, reloaded on save
+  threert check              # the hosts it fits` : kind === "raytraced" ? `  threert run ios --team <your Apple team's id>          # on the connected iPhone
+  threert build ios --team … --archive                   # for TestFlight and the App Store` : `  threert dev android        # or ios: the game from a dev server, reloaded on save
   threert build android --release`}
 
 Edit threert.json to change the name, id, icon or input. threert doctor checks this machine.`);

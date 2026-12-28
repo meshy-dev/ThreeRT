@@ -773,7 +773,7 @@ ${probeLookupWGSL}
 ${worldWGSL(surfaceWorld)}
 ${worldTraceWGSL(surfaceWorld)}
 ${passesWGSL}
-${leavesProxy(view) ? rayOriginWGSL(true, view.proxyTolerance) : ""}
+${leavesProxy(view) ? rayOriginWGSL(view.origins, view.proxyTolerance) : ""}
 ${traceWGSL(leavesProxy(view))}
 ${view.materialBinning ? queuedWGSL(view) : inlineWGSL}
 `;

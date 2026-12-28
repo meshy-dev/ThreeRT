@@ -210,7 +210,7 @@ export class BounceMaterials {
   /** What a ray needs to test the cut-outs and layers in its way, or nothing. */
   coverage = "";
   /** The same with the shading of what it hits. Shadows and occlusion alone have none. */
-  paths?: (use: PathUse, queued?: boolean) => string;
+  paths?: (use: PathUse, queued?: boolean, solid?: boolean) => string;
   shaderKey = "";
   /** Rays that miss everything meet an environment. */
   seesSky = false;
@@ -1130,7 +1130,9 @@ export class BounceMaterials {
       finiteLightSpecular: this.lightWriter.finiteLightSpecular, sharesRadiance: this.sharesRadiance, bounces: diffuseBounces, reflected,
     };
     const surfaces = tables + inputs(Array.from(functions.programs)) + test;
-    this.paths = (use, queued) => surfaces + pathsWGSL(path, use, queued);
+    this.paths = (use, queued, solid) => solid
+      ? tables + inputs(Array.from(functions.programs)) + pathsWGSL({ ...path, candidates: "solid", layers: false, decals: false, soft: false }, use, queued)
+      : surfaces + pathsWGSL(path, use, queued);
   }
 
   /** For a view that does not compile. Finds the programs to blame and assembles it without them. */

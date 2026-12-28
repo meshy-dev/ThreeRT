@@ -7,7 +7,7 @@
 //   (opcodes below mirror webgpu/src/cmd.rs); `finish()` is the only native call of an
 //   encoder. A finished render bundle owns native commands and replays by id.
 // * Creation dictionaries are passed as JSON with GPU objects replaced by their ids.
-import { RayUpdates } from "./ray-updates.ts";
+import { RayUpdates, type Deforming } from "./ray-updates.ts";
 import { installThreeRTCapabilities } from "../../runtime/js/core/capabilities.ts";
 import { Event, EventTarget } from "../../runtime/js/core/events.ts";
 import { surfaces, type CanvasHost } from "../../runtime/js/shared/surfaces.ts";
@@ -252,16 +252,16 @@ class GPURayScene extends GPUObjectBase {
 
   add(key: number, position: GPUBuffer, vertices: number, positionVersion: number,
       index: GPUBuffer | null, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming = false) {
+      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming: Deforming = false) {
     return this.updates.add(key, position._id, vertices, positionVersion,
-      index?._id ?? 0, indices, indexSize, indexVersion, mask, world, sections, deforming && !!N.rayRefit);
+      index?._id ?? 0, indices, indexSize, indexVersion, mask, world, sections, !!N.rayRefit && deforming);
   }
 
   addRowMajor(key: number, position: GPUBuffer, vertices: number, positionVersion: number,
       index: GPUBuffer | null, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming = false) {
+      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming: Deforming = false) {
     return this.updates.addRowMajor(key, position._id, vertices, positionVersion,
-      index?._id ?? 0, indices, indexSize, indexVersion, mask, world3x4, offset, sections, deforming && !!N.rayRefit);
+      index?._id ?? 0, indices, indexSize, indexVersion, mask, world3x4, offset, sections, !!N.rayRefit && deforming);
   }
 
   /** Regroups the triangles of static meshes in space, natively (webgpu/src/ray/chunks.rs). */

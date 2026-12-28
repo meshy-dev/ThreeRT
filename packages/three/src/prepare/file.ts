@@ -21,10 +21,16 @@ export type Channel = {
   /** A byte is 255 times the square root of the share of this. */
   full: number;
 };
+/** The ways that a surface in the air can face. */
+export const FACES = 6;
 /** What the three.js material says, for renderers that do not run the app: they have shaders of their own for it. */
 export type Look = { color: Vec3; emissive: Vec3; intensity: number; roughness: number; metalness: number; opacity: number; map?: string };
 export type SurfaceRecord = {
-  key: string; look: Look; thin: boolean; textured: boolean; meshes: string[];
+  key: string;
+  /** What is seen from both sides, a flag: two layers of triangles, back to back, each in the light of its side. Backs of
+   *  these must not be drawn. */
+  sheets?: true;
+  look: Look; thin: boolean; textured: boolean; meshes: string[];
   /** Before and after what no camera sees was left out. */
   before: number; triangles: number;
   vertices: number;
@@ -53,6 +59,9 @@ export type Plan = {
   /** Place in the world, candela, reach in metres, group. */
   lamps: number[][];
   channels: Channel[];
+  /** The colour that light has once a surface has sent it on, with a luminance of 1, on average. The channels have none. And how
+   *  much of the light of the sky has been sent on: the first number less the second times all that there is of it. */
+  sent?: { colour: Vec3; sky: [number, number] };
   surfaces: SurfaceRecord[];
   runs: number;
   within: { area: [number, number, number, number]; eyes: [number, number] };
@@ -61,7 +70,7 @@ export type Plan = {
    *  `ground`: how high the ground is in each row's square, in the world. `eyes`: places a camera can be at in each, as many
    *  for all (STANDS in sight.ts). Files from before have none. */
   sight: { square: number; from: [number, number]; size: [number, number]; smallest: number; table: ArrayRef; codes: ArrayRef; ground: ArrayRef; eyes?: ArrayRef };
-  /** The light over the ground, at breast height: for each square, facing up and facing down, all channels but the sun
+  /** The light over the ground, at breast height: for each square, facing +x, -x, +y, -y, +z and -z, all channels but the sun
    *  itself and single lamps; then the lamps that can be seen. */
   air?: { square: number; from: [number, number]; size: [number, number]; height: number; channels: Channel[]; data: ArrayRef };
 };

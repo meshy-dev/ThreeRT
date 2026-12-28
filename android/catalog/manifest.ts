@@ -299,6 +299,13 @@ export interface ThreeRTManifest extends HostFields {
   package?: string;
   /** An SPDX expression ("MIT", "CC-BY-4.0"). */
   license?: string;
+  /** What a device must have to read some of the files of `assets`, by their path in the project; `*` stands for any part of
+   *  a name. An app for devices that never have it leaves those files out. */
+  needs?: Record<string, FileNeeds>;
+}
+export interface FileNeeds {
+  /** The power that the level with these files takes, as the game's quality plan says it (docs/STATS.md). */
+  watts: number;
 }
 
 const ID_RE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
@@ -312,7 +319,7 @@ export const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "version", "build", "entry", "assets", "icon", "cover", "splash", "resolution", "origin",
   "input", "limits", "controls", "guide", "companion", "quality", "trial", "pgo",
   "description", "root", "html", "renderer", "rendererRequirements", "hybrid", "poster", "web", "package",
-  "license", "hosts", "viewport", "hud", "requires", "enhances", "contents",
+  "license", "hosts", "viewport", "hud", "requires", "enhances", "contents", "needs",
 ]);
 
 /** A renderer object is shorthand for rendererRequirements. Keep the project's
@@ -526,6 +533,13 @@ export function validateManifestSchema(raw: unknown, opts: ManifestCheck = {}): 
     problems.push("license must be an SPDX expression such as MIT or CC-BY-4.0");
   }
   problems.push(...validateHostFields(m));
+  if (m.needs !== undefined) {
+    if (!isRecord(m.needs)) problems.push("needs must be an object of paths and what a device needs to read them");
+    else for (const [path, need] of Object.entries(m.needs)) {
+      if (!path || path.startsWith("/") || path.split("/").includes("..")) problems.push(`needs: ${path || "an empty name"} is not a path inside the project`);
+      if (!isRecord(need) || Object.keys(need).join() !== "watts" || !(typeof need.watts === "number" && need.watts > 0)) problems.push(`needs["${path}"] must be { "watts": a number above 0 }`);
+    }
+  }
   if (m.description !== undefined && (typeof m.description !== "string" || !m.description.trim() || m.description.length > 400)) {
     problems.push("description must be 1 to 400 characters");
   }

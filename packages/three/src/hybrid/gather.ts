@@ -3,10 +3,11 @@
 // Previews stop after selection. Only a live draw can advance instance and
 // motion history or submit acceleration-structure inputs.
 import * as THREE from "three/webgpu";
+import { writeMovers } from "./scene/movers.ts";
 import type { VisibleTriangles } from "./raster/visible.ts";
 import type { RayChunks } from "./scene/chunks.ts";
-import type { MeshletView, MeshletVelocity } from "./raster/meshlet.ts";
 import { cutoutMask } from "./tracing/cutouts.ts";
+import type { MeshletView, MeshletVelocity } from "./raster/meshlet.ts";
 import { mirrorMask } from "./materials/alpha.ts";
 import { attributeBuffer, geometryManagers, rendererTime, type RayScene } from "../three-compat.ts";
 import type { TemporalFilter } from "./lighting/temporal.ts";
@@ -235,11 +236,17 @@ interface SceneInput {
   /** The rays that meet effects without a `threeRTEffect`. */
   effects: NonNullable<HybridOptions["effects"]>;
   bounce: boolean;
+  /** The paths meet nothing but solid surfaces. */
+  solidPaths?: boolean;
+  /** Rays may pass the backs of geometry that stands in for another one, and meet both sides of everything else. */
+  closedProxies?: boolean;
   /** False: transparent surfaces leave the light alone. */
   tintedShadows?: boolean;
   /** Metres from which a figure's acceleration structure can lag behind its pose. */
   distantRefits?: number;
   occlusion: boolean;
+  /** Occlusion rays meet only what is not of a scene whose light is known. */
+  stillOcclusion?: boolean;
   reflections?: ReflectionPass;
   emitters?: ReflectionEmitters;
   traceReflections?: boolean;
@@ -471,6 +478,7 @@ export class SceneDraws {
       if (!preview && o instanceof THREE.LOD && o.autoUpdate) o.update(camera);
       if (this.input.bounce && o.userData.threeRTVolume) hits.media.add(o, o.userData.threeRTVolume, params);
       if (this.input.bounce && o instanceof THREE.Light) hits.sceneLight(o);
+      if ((o as { isStillAir?: boolean }).isStillAir) this.stillLamps = (o as unknown as { lamps: THREE.PointLight[] }).lamps;
       if (isDirectLight(o)) {
         if ((this.input.shadows || this.input.bounce) && castsShadow(o)) lights.push(o);
         if (isDistant(o)) sun = sunOf(sun, o);
@@ -1038,20 +1046,22 @@ export class SceneDraws {
         meshes.set(drawn, receivers);
       }
     }
+    // The light of a prepared scene has its own shade in it.
+    const still = !!this.input.stillOcclusion && (o.userData.threeRTStill === true || (parts[0].material as THREE.Material).userData.stillLit === true);
     // Bit 2 identifies solid occluders for both AO and a soft particle's
     // depth query. It must work with AO disabled and omit other emitters.
     let mask =
       (((opaque && o.castShadow) || tinted) && (this.input.shadows || this.input.bounce) ? 1 : 0) |
-      (opaque && (this.input.occlusion || this.input.bounce) ? 2 : 0) |
+      (opaque && !still && (this.input.occlusion || this.input.bounce) ? 2 : 0) |
       ((opaque || glass || layers) && this.input.bounce ? 4 : 0) |
       (decals ? 8 : 0);
     // Pre-filter whole instances after either path budget runs out.
     // Both exhausted selects the existing solid mask. Only mixed draws
     // still need to reject individual candidate sections.
-    if (this.input.bounce && (opaque || layers)) mask |= 16;
+    if (this.input.bounce && !this.input.solidPaths && (opaque || layers)) mask |= 16;
     if (this.input.bounce && (opaque || glass)) mask |= 32;
     if (mirrored) mask = (mask & 1) | (this.input.bounce ? mirrorMask : 0);
-    if (masked && mask & 1 && !this.input.bounce) mask |= cutoutMask;
+    if (masked && mask & 1 && (!this.input.bounce || this.input.solidPaths)) mask |= cutoutMask;
     // On a layer the camera does not draw: a shadow, or all that rays meet of something drawn from other meshes.
     if (shadowOnly) {
       if (!onlyTraced(o)) mask &= 1;
@@ -1097,7 +1107,8 @@ export class SceneDraws {
         sections,
         owner,
         pose,
-        track
+        track,
+        parts
       );
       if (!deformed) {
         stats.skippedMeshes++;
@@ -1148,7 +1159,7 @@ export class SceneDraws {
         }
       }
       const caster = !preview && shadowVertex
-        ? this.input.deformations.add(o, source, first, shadowVertex, true, sections, owner, pose)
+        ? this.input.deformations.add(o, source, first, shadowVertex, true, sections, owner, pose, false, parts)
         : undefined;
       for (const part of parts) {
         const row = part.diagnostic;
@@ -1265,7 +1276,9 @@ export class SceneDraws {
     if (effect) stats.effectInstances += batch?.count ?? (o as THREE.InstancedMesh).count;
     if (batch) stats.particleBatches++;
     const solid = opaque && !(layers || glass || decals || masked || tinted || effect || batch || shadowOnly);
-    const faces = mask & 2 && rays.supportsSides ? facesOf(parts, parts.length > 1 || !!deformed?.instances) : 0;
+    // Shadow rays that cull pass the backs of the proxies only: what moves among them may be open below, as a car is.
+    const culled = this.input.closedProxies ? o.userData.threeRTTraced === "only" : mask & 2 || still;
+    const faces = mask && culled && rays.supportsSides ? facesOf(parts, parts.length > 1 || !!deformed?.instances) : 0;
     if (parts[0].side === THREE.BackSide) this.backs.push(visible.length);
     visible.push({ o, owner, geometry, mask, faces, parts, sections, triangles, deformed, batch, batched, shadowOnly, solid });
     if (
@@ -1374,6 +1387,8 @@ export class SceneDraws {
     return { groups, slots };
   }
 
+  /** Those in the light of a prepared scene. */
+  stillLamps: readonly THREE.PointLight[] = [];
   private readonly poses = new WeakMap<THREE.Mesh, { geometry: THREE.BufferGeometry; revision: number }>();
   /** The revision of a figure's positions to trace: the latest near the camera, else that of a recent frame. */
   private pose(o: THREE.Mesh, geometry: THREE.BufferGeometry, revision: number, camera: THREE.Camera, near: number) {
@@ -1394,6 +1409,7 @@ export class SceneDraws {
     const { matrix, local, visible } = this;
     const { hits, inspector, stats, particles, pending } = view;
     const emitters = this.input.emitters;
+    if (this.input.stillOcclusion) writeMovers(view.params, visible);
     emitters?.begin();
     const waiting = pending && new Set<THREE.Mesh>();
     const chunks = view.projection || inspector ? undefined : this.input.chunks;
@@ -1452,7 +1468,8 @@ export class SceneDraws {
       // Its vertices are finite, so the triangles stay the same ones. The
       // native side separately checks topology and indices.
       // The shapes that the objects of a batch share are like those of any other geometry.
-      const deforming = !!deformed && (!batched || !!placed);
+      const deforming = !!deformed && (!batched || !!placed) &&
+        (o instanceof THREE.SkinnedMesh && !placed && !parts[0].vertex && !o.morphTargetInfluences?.length ? "skin" : true);
       const idx = placed?.index ?? geometry.index;
       if (mask) this.geometry.track(o.geometry, deformed ? undefined : p, idx);
       const positions = mask ? (deformed?.buffer ?? attributeBuffer(renderer, p, 1)) : null;

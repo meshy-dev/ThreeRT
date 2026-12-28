@@ -14,6 +14,7 @@ import type { RayChunks } from "../scene/chunks.ts";
 import type { RenderGraph } from "../graph/graph.ts";
 import { Shader } from "../graph/shader.ts";
 import { f32, struct, u32, vec2u, vec3f } from "../graph/struct.ts";
+import { ListedTriangles } from "./listed.ts";
 
 /** Triangles are marked and drawn in groups that follow each other in the index. */
 const GROUP = 1;
@@ -211,15 +212,7 @@ type Entry = {
   frame: number;
 };
 
-type Pass = {
-  drawIndexed(...args: number[]): void;
-  draw(...args: number[]): void;
-};
-type Sets = { index: unknown };
-type RenderObject = { object: T.Object3D; group: unknown; geometry: T.BufferGeometry; camera: T.Camera };
-type Backend = { _draw?(ro: RenderObject, ...rest: unknown[]): void };
-
-export class VisibleTriangles {
+export class VisibleTriangles extends ListedTriangles {
   private readonly renderer: T.WebGPURenderer;
   private readonly device: GPUDevice;
   private readonly rays: RayScene;
@@ -239,31 +232,14 @@ export class VisibleTriangles {
   private size = [0, 0];
   private readonly view = View.create();
   private camera?: T.Camera;
-  private readonly passes = new WeakMap<object, Pass>();
-  private offset = 0;
-  private sets?: Sets;
 
   constructor(renderer: T.WebGPURenderer, device: GPUDevice, rays: RayScene, chunks?: RayChunks) {
+    super(renderer);
     this.renderer = renderer;
     this.device = device;
     this.rays = rays;
     this.chunks = chunks;
-    // The one place where r188 turns a render object into a draw call.
-    const backend = renderer.backend as unknown as Backend, draw = backend._draw;
-    if (typeof draw !== "function") return;
-    backend._draw = (ro, ...rest) => {
-      const id = ro.group ? undefined : this.drawn(ro.object, ro.geometry, ro.camera);
-      if (id === undefined) return draw.call(backend, ro, ...rest);
-      // info, context data, pipeline, bindings, vertex buffers, parameters, pass, state
-      this.offset = this.drawOffset(id);
-      this.sets = rest[7] as Sets;
-      rest[6] = this.indirect(rest[6] as Pass);
-      draw.call(backend, ro, ...rest);
-    };
-    this.supported = true;
   }
-
-  readonly supported: boolean = false;
 
   // --- The scene, while the renderer collects its ray instances.
 
@@ -400,7 +376,6 @@ export class VisibleTriangles {
 
   end() { this.camera = undefined; }
 
-  /** The number of a mesh whose visible triangles this view has, or undefined. */
   drawn(o: T.Object3D, geometry: T.BufferGeometry, camera: T.Camera) {
     if (camera !== this.camera) return;
     const e = this.entries.get(o);
@@ -411,26 +386,7 @@ export class VisibleTriangles {
   get indexBuffer() { return this.buffers.indices!; }
   get drawBuffer() { return this.buffers.draws!; }
 
-  private indirect(pass: Pass) {
-    let p = this.passes.get(pass);
-    if (!p) {
-      const target = pass as unknown as GPURenderPassEncoder;
-      const draw = () => {
-        target.setIndexBuffer(this.buffers.indices!, "uint32");
-        target.drawIndexedIndirect(this.buffers.draws!, this.offset);
-        this.sets!.index = null;
-      };
-      p = Object.create(pass) as Pass;
-      p.draw = p.drawIndexed = draw;
-      this.passes.set(pass, p);
-    }
-    return p;
-  }
-
   private capacity = 0;
-
-  /** Changes with the buffers a recorded draw refers to. */
-  revision = 0;
 
   private storage(name: string, size: number, extra = 0) {
     this.buffers[name]?.destroy();

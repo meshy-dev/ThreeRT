@@ -2,7 +2,7 @@
 // there and then. The others wait and are shaded in the order of their materials, with the full path behind them. A
 // material program selects a bin, never a shader or a resource address. Collisions affect coherence only, including
 // slots beyond the fixed histogram.
-import { mirrorMask, traceQuery } from "../materials/alpha.ts";
+import { mirrorMask, traceQuery, type Candidates } from "../materials/alpha.ts";
 
 const bins = 256;
 export const headerBytes = 16 + bins * 8;
@@ -78,10 +78,12 @@ struct SurfaceIntersection {
  * - `startPath(address, mirror, spread, leads)`: puts a ray in the state that its path begins with
  * - `missLight(d)`: the light and the distance of a ray that meets nothing
  * - `pathSegments(mirror)`: how far its path goes
- * - `finishPath(address, origin, light, spread, vote)`: hears of the light that it brought */
-export function hitQueueWGSL(shade: string, candidates: boolean, sharesRadiance: boolean) {
+ * - `finishPath(address, origin, light, spread, vote)`: hears of the light that it brought
+ * With `leaves` a ray may begin that many metres inside of the stand-in for a surface whose normal is `leaving`. */
+export function hitQueueWGSL(shade: string, candidates: Candidates, sharesRadiance: boolean, leaves = 0) {
   return /* wgsl */ `
-${queueWGSL}
+${queueWGSL}${leaves ? `
+var<private> leaving: vec3f;` : ""}
 struct ObjectFrame {
   model: mat3x4f, inverse: mat3x4f, present: atomic<u32>,
 }
@@ -161,7 +163,14 @@ fn traceHit(origin: vec3f, direction: vec3f, address: u32, mirror: bool, spread:
   // A new path has its complete crossing and layer budgets. Candidate
   // coverage is identical to the inline query, including alpha discards.
   var q: ray_query;
-  ${traceQuery("q", candidates ? `select(4u,${4 | mirrorMask}u,isSharp(mirror,spread))` : "4u", sharesRadiance ? "pathEnd()" : "params.secondaryDistance", "d", candidates, false, false, "4u", "rayStart", "pixelFrom(origin,d) * pixelGrowth(distance(params.eye,origin) + c.t)", "DRAWN_SIDES")}
+  ${leaves ? `// A back so close to the surface is the inside of what stands for it. The ray goes on behind that.
+  rayStart = 0.0;
+  for (var layer = 0u; layer < 4u; layer++) {` : ""}
+  ${traceQuery("q", candidates === true ? `select(4u,${4 | mirrorMask}u,isSharp(mirror,spread))` : "4u", sharesRadiance ? "pathEnd()" : "params.secondaryDistance", "d", candidates, false, false, "4u", "rayStart", "pixelFrom(origin,d) * pixelGrowth(distance(params.eye,origin) + c.t)", "DRAWN_SIDES")}
+  ${leaves ? `let met = rayQueryGetCommittedIntersection(&q);
+    if (met.kind == 0u || met.front_face || met.t * dot(d, leaving) > ${leaves.toFixed(6)}) { break; }
+    rayStart = met.t + 1e-4;
+  }` : ""}
   let hit = rayQueryGetCommittedIntersection(&q);
   if (hit.kind == 0u) {
     // A path includes the distant light even without a surface to queue.
