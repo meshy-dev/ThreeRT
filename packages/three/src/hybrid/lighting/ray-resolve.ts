@@ -5,6 +5,7 @@ import { rayCellsWGSL } from "./ray-cells.ts";
 import { lightRangeWGSL } from "./reflection-filter.ts";
 import { slotsWGSL } from "../view/shadow-channels.ts";
 import type { ViewProgram } from "../view/program.ts";
+import { sharpGloss } from "../view/receiver.ts";
 import { filteredHere } from "../view/signals.ts";
 
 /** Expands the rays of a grid to the pixels, along the surfaces they were traced on. */
@@ -57,14 +58,17 @@ export function resolveWGSL(view: ViewProgram) {
     // At full rate every pixel has a ray of its own.
     const besides = (away: string) => step === 2 ? ` + otherSurface(${away})` : "";
     const sums = gi && !filterIrradiance;
-    // Without diffuse light there is nothing to look for around a surface that has no rays.
-    const gate = spec && !gi && !!view.reflectionRoughness;
+    // Without diffuse light, a surface that sent no reflection rays has nothing to look for around it.
+    const specularCutoff = [probes && `rough < ${sharpGloss}`, view.reflectionRoughness && "reflects"].filter(Boolean).join(" && ");
+    const skipLoop = spec && !mask && !gi && !!specularCutoff;
+    const gate = spec && !gi && !skipLoop && !!specularCutoff;
     // Some drivers mix up the numbers of a structure that is copied as a whole.
     const near = step === 2 ? "(*near)" : "near";
     return /* wgsl */ `${sums ? `
   var total = 0.0;` : ""}${mask && lightSlots ? `
   var others = 0u;` : ""}
-  const radius${step} = ${radius(step)}i;
+  const radius${step} = ${radius(step)}i;${skipLoop ? `
+  if (${specularCutoff}) {` : ""}
   for (var y = -radius${step}; y <= radius${step}; y++) {
     for (var x = -radius${step}; x <= radius${step}; x++) {
       let logical = p / ${step}i + vec2i(x,y);
@@ -90,7 +94,7 @@ export function resolveWGSL(view: ViewProgram) {
         peak = max(peak,level);
         diffuse += vec4f(energy,w);
       }` : `diffuse += ${near}.diffuse * w;` : ""}
-      ${spec ? `${gate ? "if (reflects) {\n      " : ""}let sample = ${near}.specular;
+      ${spec ? `${gate ? `if (${specularCutoff}) {\n      ` : ""}let sample = ${near}.specular;
       let gap = rough - ${near}.lobe.w;
       ${guide ? `// Limit cross-edge reuse by either normal, without counting a smooth geometric normal twice.
       let alignment = min(similarity, dot(centerLobe.xyz, ${near}.lobe.xyz));` : ""}
@@ -99,7 +103,7 @@ ${filterReflections ? "      specular += vec4f(compressLight(sample.rgb,compress
       specWeight += ws;
       hitWeight += select(0.0,ws,sample.w > 0.0);${gate ? "\n      }" : ""}` : ""}
     }
-  }${mask && lightSlots ? `
+  }${skipLoop ? "\n  }" : ""}${mask && lightSlots ? `
   // On their own, so that the loop above has no branches.
   for (; others != 0u; others &= others - 1u) {
     let i = i32(countTrailingZeros(others));

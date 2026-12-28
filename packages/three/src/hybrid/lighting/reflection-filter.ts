@@ -5,6 +5,7 @@ import { errorWGSL, SignalHistory } from "./history-filter.ts";
 import { pixelsWGSL } from "../view/pixels.ts";
 import { probeShareWGSL } from "./probes.ts";
 import type { ViewProgram, Batch } from "../view/program.ts";
+import { sharpGloss } from "../view/receiver.ts";
 
 // What a mirror shows does not move with its surface, and a glossy lobe is noisier than any other light. So the
 // reflections have a filter of their own, where the other signals share one (lighting/history-filter.ts).
@@ -88,7 +89,8 @@ fn holdPast(past: vec3f, near: Surroundings, unit: f32) -> vec3f {
 // the next frame finds it, so the footprint cannot grow
 // through feedback. The guide and moments now refer to the current frame.
 export const reflectionSpatial = (guide: boolean, probes = false, limited = false) => {
-  const bare = (rough: string) => limited ? `${rough} >= params.reflectionLimit` : "";
+  const bare = (rough: string) =>
+    [probes && `${rough} >= ${sharpGloss}`, limited && `${rough} >= params.reflectionLimit`].filter(Boolean).join(" || ");
   const shown = (value: string) => probes ? `withGloss(p,${value},rough)` : value;
   return /* wgsl */ `
 @compute @workgroup_size(8,8)
@@ -108,7 +110,7 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
   let unsure = max(1.0/max(state.frames,1.0),noise);
   let strength = broad*unsure;
   let compression = params.exposure*mix(0.1,10.0,cold);
-  if (${probes ? "rough >= 0.4 || " : ""}${limited ? `${bare("rough")} || ` : ""}strength < 0.02 || state.frames == 0.0 || (center.w <= 0.0 && rough < 0.2)) {
+  if (${bare("rough") ? `${bare("rough")} || ` : ""}strength < 0.02 || state.frames == 0.0 || (center.w <= 0.0 && rough < 0.2)) {
     textureStore(specularOut,p,${shown("center")});
     return;
   }
@@ -146,7 +148,7 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
     let bothHit = min(center.w,c.w) > 0.0;
     let hitGap = select(0.0,abs(center.w-c.w)/max(0.01,max(center.w,c.w)),bothHit);
     // The rays of a broad lobe end at many distances on the same surface.
-    if (${limited ? `${bare("there")} || ` : ""}gap > 0.08 || (hitGap > 0.3 && broad < 1.0)) { continue; }
+    if (${bare("there") ? `${bare("there")} || ` : ""}gap > 0.08 || (hitGap > 0.3 && broad < 1.0)) { continue; }
     let support = select(smoothstep(0.20,0.34,rough),1.0,bothHit);
     // Measure chromatic contrast in the signed signal. Never clamp away
     // negative corrections to the environment, or smooth away a hard edge.
@@ -166,6 +168,8 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
 export function reflectionFilterWGSL(view: ViewProgram) {
   const { deformed, guide, screenProbes: probes, reflectionDenoising: denoised, reflectionRoughness } = view, limited = !!reflectionRoughness;
   const adaptive = view.sampling === "adaptive";
+  const below = [probes && `rough < ${sharpGloss}`, limited && "rough < params.reflectionLimit"].filter(Boolean).join(" && ");
+  const beyond = [probes && `rough >= ${sharpGloss}`, limited && "rough >= params.reflectionLimit"].filter(Boolean).join(" || ");
   return /* wgsl */ `
 ${pixelsWGSL(view)}
 ${historyCoordinates}
@@ -206,7 +210,7 @@ fn readAround(first: vec2i, index: i32, size: vec2i, strength: f32) {
     var seen = vec4f(0);
     if (all(q >= vec2i(0)) && all(q < size)) {
       let rough = textureLoad(diffuseIn,q,0).a;
-      if (rough >= 0.0${limited ? " && rough < params.reflectionLimit" : ""} && textureLoad(depth,q,0) < 1.0) {
+      if (rough >= 0.0${below ? ` && ${below}` : ""} && textureLoad(depth,q,0) < 1.0) {
         seen = vec4f(toLumaChroma(compressLight(textureLoad(specularIn,q,0).rgb,strength)),1.0);
       }
     }
@@ -237,7 +241,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u, @builtin(loca
   var rough = -1.0;
   if (inside) { rough = textureLoad(diffuseIn,p,0).a; }
   let hasPast = params.reflectionAge >= 2.0 && params.accumulates != 0u;
-  if (hasPast && rough >= 0.0${limited ? " && rough < params.reflectionLimit" : ""}) { atomicStore(&looksAround,1u); }
+  if (hasPast && rough >= 0.0${below ? ` && ${below}` : ""}) { atomicStore(&looksAround,1u); }
   if (workgroupUniformLoad(&looksAround) != 0u) {
     readAround(p-vec2i(local.xy),i32(index),vec2i(size),0.1*params.exposure);
     workgroupBarrier();
@@ -246,7 +250,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u, @builtin(loca
   let value = textureLoad(specularIn,p,0);
   // Resolve clears all four channels for unlit objects as well as sky.
   // Zero roughness alone also occurs on valid custom mirrors.
-  if (${limited ? "rough >= params.reflectionLimit || " : ""}rough < 0.0 || (rough == 0.0 && (textureLoad(depth,p,0) >= 1.0 || receiver(p).w < 0.0))) {
+  if (${beyond ? `${beyond} || ` : ""}rough < 0.0 || (rough == 0.0 && (textureLoad(depth,p,0) >= 1.0 || receiver(p).w < 0.0))) {
     textureStore(newState,p,vec4u(0));
     textureStore(specularOut,p,value);
     ${adaptive ? "textureStore(reflectionErrorOut,p,vec4u(0));" : ""}

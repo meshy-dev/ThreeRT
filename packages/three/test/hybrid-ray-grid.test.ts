@@ -79,3 +79,46 @@ test("the interleaved bounce brings its wide estimate, and nothing else pays for
     assert.ok(!code(true, false).includes(entry) && !code(false, false).includes(entry), entry);
   }
 });
+
+test("a surface too rough for reflection rays skips the resolve gather around it", () => {
+  const split = planRayGrid({ rayScale: 1, reflectionRayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
+  const resolve = (overrides: Record<string, unknown>) =>
+    shadersOf({ grid: split, paths: () => "// secondary lighting", motion: true, radianceCache: true, ...overrides }).resolve;
+  const withProbes = resolve({ screenProbes: true });
+  assert.equal(withProbes.split("if (rough < 0.4) {").length, 2);
+  assert.match(withProbes, /if \(rough < 0\.4\) \{\n  for \(var y = -radius2;/);
+  // Without probes or a roughness cutoff, diffuse rays still feed rough specular lobes.
+  assert.doesNotMatch(resolve({ screenProbes: false }), /rough < 0\.4/);
+  // With reflectionRoughness on a split grid, the reflection loop itself is skipped.
+  const limited = resolve({ screenProbes: false, reflectionRoughness: 0.6 });
+  assert.match(limited, /if \(reflects\) \{\n  for \(var y = -radius2;/);
+  assert.equal(limited.split("if (reflects)").length, 2);
+  const both = resolve({ screenProbes: true, reflectionRoughness: 0.6 });
+  assert.match(both, /if \(rough < 0\.4 && reflects\) \{\n  for \(var y = -radius2;/);
+  // On a shared shadow and reflection grid, shadows still gather and only specular skips rough pixels.
+  const shared = planRayGrid({ shadowRayScale: 0.5, reflectionRayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
+  const sharedCode = resolve({ grid: shared, screenProbes: true });
+  assert.doesNotMatch(sharedCode, /if \(rough < 0\.4\) \{\n  for \(var y = -radius2;/);
+  assert.match(sharedCode, /for \(var y = -radius2;[^]*if \(rough < 0\.4\) \{\n      let sample =/);
+});
+
+test("with screen probes, the reflection filter excludes rough pixels that sent no rays", () => {
+  const split = planRayGrid({ rayScale: 1, reflectionRayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
+  const filterOf = (overrides: Record<string, unknown>) =>
+    shadersOf({
+      grid: split, paths: () => "// secondary lighting", motion: true, radianceCache: true,
+      reflectionDenoising: true, ...overrides,
+    })["reflection history"]!;
+  const withProbes = filterOf({ screenProbes: true });
+  assert.match(withProbes, /if \(rough >= 0\.4 \|\| strength < 0\.02/);
+  assert.match(withProbes, /if \(there >= 0\.4 \|\| gap > 0\.08/);
+  assert.match(withProbes, /if \(rough >= 0\.0 && rough < 0\.4 && textureLoad\(depth,q,0\) < 1\.0\)/);
+  assert.match(withProbes, /if \(hasPast && rough >= 0\.0 && rough < 0\.4\)/);
+  assert.match(withProbes, /if \(rough >= 0\.4 \|\| rough < 0\.0/);
+  const both = filterOf({ screenProbes: true, reflectionRoughness: 0.6 });
+  assert.match(both, /if \(there >= 0\.4 \|\| there >= params\.reflectionLimit \|\| gap > 0\.08/);
+  assert.match(both, /if \(rough >= 0\.0 && rough < 0\.4 && rough < params\.reflectionLimit && textureLoad\(depth,q,0\) < 1\.0\)/);
+  // Without probes or reflectionRoughness, rough pixels remain part of the reflection filter.
+  const plain = filterOf({ screenProbes: false });
+  assert.doesNotMatch(plain, /there >= 0\.4|rough < 0\.4|rough >= 0\.4/);
+});
