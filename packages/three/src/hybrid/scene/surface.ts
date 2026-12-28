@@ -15,26 +15,36 @@ function halfPair(uv: UV, i: number) {
 }
 
 const float = new Float32Array(1), bits = new Uint32Array(float.buffer);
-/** How much of the texture a unit of length has where it changes fastest, in quarters of an octave from 2^-16 on: 1..127.
- * Zero is unknown. `q` is its square. (The exponent of a float has no rounding that another packer could do differently.) */
-function densityCode(q: number) {
-  float[0] = q * q * Math.SQRT2;
-  const k = (bits[0] >>> 23) - 63;
-  return k > 0 && k < 128 ? k : 0;
+/** The exponent of a float has no rounding that another packer could do differently. */
+function octaves(q: number) {
+  float[0] = q * Math.SQRT2;
+  return (bits[0] >>> 23) - 63;
+}
+/** How much of the texture a unit of length has, from the squares of that along u and v. The larger one is in quarters of an
+ * octave from 2^-16 on: 1..127, zero is unknown. Above it v for u is in twelfths of an octave, 64 where they are equal. */
+function densityCode(u: number, v: number) {
+  const k = octaves(Math.max(u, v) ** 2);
+  if (!(k > 0 && k < 128)) return 0;
+  const ratio = Math.min(Math.max(v / u, Math.SQRT1_2 / 1024), Math.SQRT2 * 1024), cube = ratio * ratio * ratio;
+  return k | octaves(cube * cube) << 7;
 }
 
 // 16 bytes per triangle only for textured or UV-driven surfaces: UV0 of the corners as half floats, then the tangent in
-// object space (octahedral, 8 bits each), the density of UV0 along u and v (7 bits each) and bit 30 for mirrored UV islands.
-// The deformation of a posed mesh (deform.ts) and native code (webgpu/src/ray/pack.rs) write the same word.
+// object space (octahedral, 8 bits each), the density of UV0 (14 bits), bit 30 for mirrored UV islands and bit 31 for a mesh
+// with tangents of its own. The deformation of a posed mesh (deform.ts) and native code (webgpu/src/ray/pack.rs) write the
+// same word, apart from the last bit.
 function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: Uint32Array, at: number, step: number,
     records?: HitRecords) {
   const p = g.getAttribute("position");
   const index = g.index?.array;
-  const count = index?.length ?? p.count;
+  const count = index?.length ?? p.count, own = g.hasAttribute("tangent") ? 1 << 31 : 0;
   if (records) {
     const position = floats(p), map = floats(uv), first = base ? floats(base) : null, ids = indices(g);
     if (position && map && first !== undefined && ids !== undefined &&
-        records.uv(...position, ...map, first?.[0] ?? null, first?.[1] ?? 0, first?.[2] ?? 0, ids, count, data, at, step)) return;
+        records.uv(...position, ...map, first?.[0] ?? null, first?.[1] ?? 0, first?.[2] ?? 0, ids, count, data, at, step)) {
+      if (own) for (let i = 0; i < count; i += 3, at += step) data[at + 3] |= own;
+      return;
+    }
   }
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   for (let i = 0; i < count; i += 3) {
@@ -51,7 +61,7 @@ function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: U
       const area = nx*nx + ny*ny + nz*nz;
       const s = base.getX(x), t = base.getY(x);
       const s1 = base.getX(y) - s, s2 = base.getX(z) - s, t1 = base.getY(y) - t, t2 = base.getY(z) - t;
-      density = densityCode((G*s1*s1 - 2*F*s1*s2 + E*s2*s2) / area) << 16 | densityCode((G*t1*t1 - 2*F*t1*t2 + E*t2*t2) / area) << 23;
+      density = densityCode((G*s1*s1 - 2*F*s1*s2 + E*s2*s2) / area, (G*t1*t1 - 2*F*t1*t2 + E*t2*t2) / area) << 16;
     }
     b.multiplyScalar(dz).addScaledVector(c, -dy).multiplyScalar(Math.sign(det));
     const length = Math.abs(b.x) + Math.abs(b.y) + Math.abs(b.z) || 1;
@@ -64,7 +74,7 @@ function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: U
     data[at++] = base ? halfPair(base, x) : 0;
     data[at++] = base ? halfPair(base, y) : 0;
     data[at++] = base ? halfPair(base, z) : 0;
-    data[at++] = Math.round(127 * (ox + 1)) | Math.round(127 * (oy + 1)) << 8 | density | (det < 0 ? 1 << 30 : 0);
+    data[at++] = Math.round(127 * (ox + 1)) | Math.round(127 * (oy + 1)) << 8 | density | (det < 0 ? 1 << 30 : 0) | own;
     at += step - 4;
   }
 }
@@ -180,11 +190,11 @@ export class HitCorners extends TriangleTable<CornerSlot> {
     const p = g.getAttribute("position"), index = g.index;
     const st = texture ? g.getAttribute("uv") : undefined;
     const rgb = tint && !morphed ? g.getAttribute("color") : undefined;
-    // The tangent follows the normal or bump map. Other maps can still read
-    // UV0, including when UV0 is missing and the only source is UV1..3.
+    // Three.js derives tangents from UV0, whatever channel the map reads. Those of the mesh fit the normal map. UV0 can
+    // also be missing, with UV1..3 as the only source.
     const base = st && st.itemSize >= 2 && st.count >= p.count ? st : undefined;
     const map = texture && tangentChannel >= 1 && tangentChannel <= 3 ? g.getAttribute("uv"+tangentChannel) : undefined;
-    const uv = map && map.itemSize === 2 && map.count >= p.count ? map : base;
+    const uv = map && map.itemSize === 2 && map.count >= p.count && (!base || g.hasAttribute("tangent")) ? map : base;
     const color = rgb && rgb.itemSize >= 3 && rgb.count >= p.count &&
       !(rgb instanceof THREE.InstancedBufferAttribute) && !g.morphAttributes.color?.length ? rgb : undefined;
     // Color targets can start from implicit white. The face compute pass

@@ -178,7 +178,10 @@ async function main() {
   geometry.setAttribute("uv1",st);
   geometry.deleteAttribute("uv");
   await render("relief-uv1");
-  geometry.setAttribute("uv",new THREE.Float32BufferAttribute(new Float32Array(2*st.count),2));
+  // The maps still read UV1. The tangents come from UV0, which leads the same way.
+  const half = new THREE.Float32BufferAttribute(new Float32Array(2*st.count),2);
+  for (let v=0;v<st.count;v++) half.setXY(v,st.getX(v)/2,st.getY(v)/2);
+  geometry.setAttribute("uv",half);
   await render("relief-both");
   // colorNode overrides a nonwhite material color, then both tints apply.
   const tint = new THREE.MeshPhysicalNodeMaterial({color:0x2200bb, vertexColors:true, roughness:0.3});

@@ -184,7 +184,7 @@ For a persistent Vulkan pipeline cache across desktop launches, set `THREERT_PIP
 
 ### Materials at ray hits
 
-The camera keeps the Three.js material. Ray hits can use diffuse color, emission, roughness, metalness, normal and bump maps, local cube probes with explicit LOD and the [physical hit model](../packages/three/src/hybrid/materials/physical.ts). The latter includes a separate clearcoat normal, specular color and intensity, sheen, anisotropy, iridescence, rough diffuse and retroreflection, AO, baked light, absorption, thickness, transmission and dispersion. Thin-film color, height slopes and three-band dispersion approximate their camera counterparts. The tangent frame follows the first applicable normal, bump, coat normal or anisotropy map. Layers with different tangent frames share that basis. Supported lit TSL outputs share a single node flow. If a slot needs screen coordinates, a framebuffer, derivatives or another missing input, the compiler retries slots separately and retains the usable ones. `partialMaterials` includes materials with dropped slots, incomplete lighting lists or missing model inputs. `fallbackMaterials` includes unsupported lighting models and failed surface programs. Inspect individual draws for texture details and other approximations. Neither counter measures pixels.
+The camera keeps the Three.js material. Ray hits can use diffuse color, emission, roughness, metalness, normal and bump maps, local cube probes with explicit LOD and the [physical hit model](../packages/three/src/hybrid/materials/physical.ts). The latter includes a separate clearcoat normal, specular color and intensity, sheen, anisotropy, iridescence, rough diffuse and retroreflection, AO, baked light, absorption, thickness, transmission and dispersion. Thin-film color and three-band dispersion approximate their camera counterparts. Normal and bump maps are described [below](#normal-and-bump-maps-at-ray-hits). Supported lit TSL outputs share a single node flow. If a slot needs screen coordinates, a framebuffer, derivatives or another missing input, the compiler retries slots separately and retains the usable ones. `partialMaterials` includes materials with dropped slots, incomplete lighting lists or missing model inputs. `fallbackMaterials` includes unsupported lighting models and failed surface programs. Inspect individual draws for texture details and other approximations. Neither counter measures pixels.
 
 A rough surface is as bright at a hit as it is in front of the camera. Light that bounces between its facets several times is counted, which more than doubles what a white metal with a roughness of 1 reflects. The [check scene](sample/reflected-brightness-test.ts) compares eleven materials at six roughnesses with what a mirror shows of them: under a sun they differ by less than 4%, under an even sky by up to 6%. Thin films differ more, by up to 9%.
 
@@ -367,6 +367,16 @@ How much of `uv` a unit of length of a triangle has stands next to its tangent, 
 The tables for `uv1` to `uv3` have two unused numbers for each vertex. They say where the vertex is, in 21 bits for each axis of the geometry, and the hit works out from the three corners how much of the texture a unit of length has. The places are those without a pose: a skinned or morphed triangle can turn as it likes, but if it also grows, the level is that of its size at rest. A particle has the size of its quad in a word that its record had to spare.
 
 These read level 0: maps on `uv1` to `uv3` of a mesh whose positions are only on the GPU, the packed layers of textures beyond the bindings, and the test of a cutout on a shadow or occlusion ray.
+
+### Normal and bump maps at ray hits
+
+A mirror shows the relief of a surface as the camera sees it, by the rules of three.js:
+
+- **Tangents** follow `uv`, also for a map that reads another channel. Where a texture is stretched along one axis, its normals lean less that way. A mesh with a `tangent` attribute has tangents of equal length, along the channel of its normal map. A mesh with neither `uv` nor tangents takes the channel of the map.
+- **From behind** a smooth surface turns the whole frame, a flat-shaded one turns the scale of the map, and a normal map in object space turns its result.
+- **Bump maps** take how much higher the next pixel is. So they are stronger from afar and weaker in a picture with more pixels, as in the camera's view.
+
+The word next to the tangent keeps how fast `u` changes against `v` in steps of 6%, and how much a unit of length has in steps of 19%. A normal map only needs the first number. The strength of a bump map can be off by up to 9%. The frame takes the two axes as perpendicular, so a sheared texture leans its normals slightly differently.
 
 ### Objects outside the picture
 

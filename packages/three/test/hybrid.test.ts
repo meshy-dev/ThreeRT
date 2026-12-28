@@ -446,12 +446,22 @@ test("a triangle's record has its corners' uv, the tangent, how dense the uv is,
   table.upload(device);
   // (webgpu/src/ray/pack.rs has the same triangles and words.)
   assert.deepEqual([...data], [
-    0x00000000, 0x00003c00, 0x3c000000, 0x20407ffe, 0x00000000, 0x00003800, 0xc8000000, 0x6238fe7f,
-    0x38003400, 0x30004000, 0x3b003a00, 0x1e44ef29, 0x38003800, 0x38003800, 0x38003800, 0x00007f7f,
+    0x00000000, 0x00003c00, 0x3c000000, 0x20407ffe, 0x00000000, 0x00003800, 0xc8000000, 0x7244fe7f,
+    0x38003400, 0x30004000, 0x3b003a00, 0x1444ef29, 0x38003800, 0x38003800, 0x38003800, 0x00007f7f,
     0x00000000, 0x00003c00, 0x3c000000, 0x00007ffe,
   ]);
-  // Quarters of an octave from 2^-16 on: a quarter of the texture for a unit along u, and two of it along v.
-  assert.deepEqual([data[7] >>> 16 & 127, data[7] >>> 23 & 127, data[7] >>> 30], [4 * (16 - 2), 4 * (16 + 1), 1]);
+  // A quarter of the texture for a unit along u, and two of it along v: the larger one in quarters of an octave from 2^-16
+  // on, and three octaves from u to v in twelfths, with 64 in the middle.
+  assert.deepEqual([data[7] >>> 16 & 127, data[7] >>> 23 & 127, data[7] >>> 30], [4 * (16 + 1), 64 + 12 * 3, 1]);
+  // The last bit tells that the mesh has tangents of its own.
+  const words = data.slice();
+  geometry.setAttribute("tangent", new THREE.Float32BufferAttribute(new Float32Array(60), 4));
+  geometry.getAttribute("uv").needsUpdate = true;
+  table.begin();
+  table.add(geometry, true, false);
+  table.layout(4096);
+  table.upload(device);
+  assert.deepEqual([...data], [...words].map((w, i) => i % 4 === 3 ? (w | 1 << 31) >>> 0 : w));
   table.dispose();
 });
 

@@ -120,6 +120,13 @@ fn turned(normal: vec3f, face: vec3f, d: vec3f) -> vec3f {
   return select(-d, faceForward(normal * inverseSqrt(max(l,1e-18)), d, face), l > 1e-18 && l < 1e30);
 }
 fn oriented(face: vec3f, d: vec3f) -> vec3f { return turned(face, face, d); }
+fn flatShaded(row: MaterialRow) -> bool { return row.geometry.y > 0.5 && row.optics.z >= 0.0; }
+fn fromBehind(i: MatIn) -> bool { return dot(object_normal_matrix(i)*rayNormal, i.n) < 0.0; }
+// The normal of a map in tangent space. From behind, Three.js turns the frame of a smooth surface and the scale of a flat one.
+fn mappedNormal(i: MatIn, row: MaterialRow, tn: vec3f) -> vec3f {
+  let xy = tn.xy * select(1.0,-1.0,flatShaded(row) && fromBehind(i));
+  return unitOr(i.t*xy.x + i.b*xy.y + i.n*tn.z, i.n);
+}
 
 ${physicalTypes}
 struct HitMaterial { value: MatOut, coat: vec2f, localEnv: vec4f, fx: PhysicalHit }
@@ -133,9 +140,8 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
   var normal = i.n;
   ${maps & normalMap ? `if (m.detail.z > 0.0 && row.optics.x >= 0.0) {
     let tn = 2.0 * mapAt(m.detail.z, coords, true).rgb - 1.0;
-    normal = select(tangent_normal(i, tn * vec3f(m.detail.xy,1.0)),
-      // As the normal that it replaces.
-      turned(object_normal_matrix(i)*tn, object_normal_matrix(i)*rayNormal, -i.n), m.filmMaps.w > 0.0);
+    normal = select(mappedNormal(i, row, tn * vec3f(m.detail.xy,1.0)),
+      unitOr(object_normal_matrix(i)*tn * select(1.0,-1.0,fromBehind(i)), i.n), m.filmMaps.w > 0.0);
   }` : ""}
   var base = MatOut(row.albedo.xyz * color.rgb, rough, metal, m.detail.w, false,
     row.emission.xyz * select(emissive.rgb, color.rgb, row.geometry.w > 0.5), normal, color.a);
@@ -165,7 +171,7 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   let frame = transpose(rayInverse);
   let face = (frame * unpack(tri.w)).xyz;
   let ng = oriented(face, d);
-  let n = select(turned((frame * interpolated).xyz, face, d), ng, row.geometry.y > 0.5 && row.optics.z >= 0.0);
+  let n = select(turned((frame * interpolated).xyz, face, d), ng, flatShaded(row));
   var i: MatIn;
   i.wp = p;
   i.op = rayModel[3];
@@ -220,18 +226,23 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
     let oct = vec2f((vec2u(attr.w) >> vec2u(0,8)) & vec2u(255)) / 127.0 - 1.0;
     let fold = max(abs(oct.x)+abs(oct.y)-1.0, 0.0);
     let along = normalize(vec3f(oct - select(vec2f(-fold),vec2f(fold),oct >= vec2f(0)), 1.0-abs(oct.x)-abs(oct.y)));
-    let t = rayModel * vec4f(along,0);
-    let orth = t - n * dot(n,t);
-    let det = dot(cross(rayModel[0],rayModel[1]),rayModel[2]);
-    let signUv = select(1.0,-1.0,(attr.w & 0x40000000u) != 0u);
-    i.t = select(basis(n)[0], normalize(orth), dot(orth,orth) > 1e-12);
-    i.b = cross(n,i.t) * signUv * sign(det);
+    let across = cross(normalize(unpack(tri.w)),along) * select(1.0,-1.0,(attr.w & 0x40000000u) != 0u);
+    let density = uvDensity(attr.w);
+    // How fast u and v change in the world.
+    let slopes = mat2x3f((frame*along).xyz*density.x, (frame*across).xyz*density.y);
     // The pixel lies on the surface where the ray takes it, longer at a flat angle. (An edge-on one has an end.)
     let slide = d / min(dot(d,ng),-0.02);
-    let axes = mat2x3f(along, cross(normalize(unpack(tri.w)),along)*signUv);
-    let density = uvDensity(attr.w);
-    uvPixel = mat2x2f((rayInverse*vec4f(rayPixel[0] - slide*dot(ng,rayPixel[0]),0))*axes*density,
-      (rayInverse*vec4f(rayPixel[1] - slide*dot(ng,rayPixel[1]),0))*axes*density);
+    uvPixel = mat2x2f((rayPixel[0] - slide*dot(ng,rayPixel[0]))*slopes, (rayPixel[1] - slide*dot(ng,rayPixel[1]))*slopes);
+    // The frame of Three.js: where a texture is stretched along one axis, its normals lean less that way. The tangents of a
+    // mesh have the same length.
+    let even = (attr.w >> 31u) != 0u || density.x + density.y == 0.0;
+    let u = select(slopes[0], normalize(rayModel*vec4f(along,0)), even);
+    let v = select(slopes[1], normalize(rayModel*vec4f(across,0)), even);
+    let x = u*dot(n,ng) - ng*dot(n,u);
+    let y = v*dot(n,ng) - ng*dot(n,v);
+    let unit = select(1.0,-1.0,dot(face,d) > 0.0 && !flatShaded(row)) * inverseSqrt(max(1e-30,max(dot(x,x),dot(y,y))));
+    i.t = x * unit;
+    i.b = y * unit;
   }` : ""}
   let coords = select(vec2f(0), vec2f(i.uv.x,1.0-i.uv.y), row.optics.x >= 0.0);
   return ShadedHit(i,row,coords);

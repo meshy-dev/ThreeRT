@@ -152,8 +152,9 @@ ${cubeWGSL(cubes)}
 ${fieldsWGSL(own, code)}
 ${uv ? `// How much of uv0 a unit of length of the object has, along u and along v (surface.ts).
 fn uvDensity(word: u32) -> vec2f {
-  let code = (vec2u(word) >> vec2u(16u,23u)) & vec2u(127u);
-  return select(exp2(0.25*vec2f(code)-16.0), vec2f(0), code == vec2u(0u));
+  let code = vec2f((vec2u(word) >> vec2u(16u,23u)) & vec2u(127u));
+  let ratio = exp2((code.y-64.0)/12.0);
+  return select(exp2(0.25*code.x-16.0)*min(vec2f(1),vec2f(1.0/ratio,ratio)), vec2f(0), code.x == 0.0);
 }` : ""}
 // The two sides of a pixel of the view for each unit of the way from the eye, first to this point and from there along d.
 // They turn with the ray, like the picture in a mirror.
@@ -190,10 +191,9 @@ fn ${name}(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
     ${cases}
     default: {}
   }
-  // Generated normalMap nodes and classic tangent maps agree at the
-  // geometric horizon, including degenerate or reversed tangent frames.
-  if (!(dot(o.normal,i.ng) > 0.0)) { o.normal = i.n; }
-  if (!(dot(fx.coatNormal,i.ng) > 0.0)) { fx.coatNormal = i.n; }
+  // (A program can also bring no direction at all.)
+  if (!(dot(o.normal,o.normal) > 0.0)) { o.normal = i.n; }
+  if (!(dot(fx.coatNormal,fx.coatNormal) > 0.0)) { fx.coatNormal = i.n; }
   return HitMaterial(o, saturate(coat), localEnv, fx);` : "return layer;"}
 }`;
 

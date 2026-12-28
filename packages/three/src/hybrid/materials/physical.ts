@@ -38,7 +38,6 @@ export function physicalProperties(m: Surface, p: Float32Array, textures: Maps, 
   const film = m.iridescence ?? 0;
   const glass = m.transmission || used?.includes("transmissionNode");
   const bump = !m.normalMap && !used?.includes("normalNode") ? m.bumpMap : null;
-  const image = bump?.image as { width?: number; height?: number } | undefined;
   storeVec4(p, 56, m.specularColor?.r ?? 1, m.specularColor?.g ?? 1, m.specularColor?.b ?? 1, m.diffuseRoughness ?? 0);
   storeVec4(p, 60,
     mapSlot(textures, used, m.specularIntensityMap, "specularIntensityNode"),
@@ -83,7 +82,7 @@ export function physicalProperties(m: Surface, p: Float32Array, textures: Maps, 
     m.thickness ?? 0,
     m.dispersion ?? 0
   );
-  storeVec4(p, 92, 1 / (image?.width || 1), 1 / (image?.height || 1), m.bumpScale ?? 1,
+  storeVec4(p, 92, 0, 0, m.bumpScale ?? 1,
     // Then twice the side that nobody sees: one for the back, two for the front.
     Number(m.fog === false) + (m.side === THREE.DoubleSide ? 0 : m.side === THREE.BackSide ? 4 : 2));
   return (p[60] || p[61] || p[62] || p[70] || p[71] || p[76] || p[77] || p[78] ? finishMaps : 0) |
@@ -117,8 +116,6 @@ fn unitOr(v: vec3f, fallback: vec3f) -> vec3f {
 }
 `;
 
-// Derivatives in screen space are unavailable at a secondary hit. Estimate
-// the slope of a height map in its local UV frame, over a texel or what a pixel covers.
 export const physicalSurface = (flags: number, fades = false, channels = false) => /* wgsl */ `
   var fx = PhysicalHit(m.model, vec4f(0,0,0,0.1), vec4f(0,0.1,2,10),
     m.spec.rgb, m.spec.w, m.specMaps.w,
@@ -142,15 +139,17 @@ export const physicalSurface = (flags: number, fades = false, channels = false) 
   ${flags & detailMaps ? `
   if (m.relief.z > 0.0) {
     let tn = mapAt(m.relief.z,coords,true).rgb * 2.0 - 1.0;
-    fx.coatNormal = tangent_normal(i, tn * vec3f(m.relief.xy,1.0));
+    fx.coatNormal = mappedNormal(i, row, tn * vec3f(m.relief.xy,1.0));
   }
   if (m.relief.w > 0.0) {
-    ${channels ? `let sides = mapPixel(m.relief.w);
-    let delta = max(m.bump.xy, abs(sides[0]) + abs(sides[1]));` : "let delta = max(m.bump.xy, abs(uvPixel[0]) + abs(uvPixel[1]));"}
+    // Three.js takes how much higher the next pixel is, not the slope of the map.
+    let side = ${channels ? "mapPixel(m.relief.w)" : "uvPixel"};
     let h = mapAt(m.relief.w,coords,true).r;
-    let slope = vec2f(mapGrad(m.relief.w,coords,true,uvPixel,vec2f(delta.x,0)).r-h,
-                      mapGrad(m.relief.w,coords,true,uvPixel,vec2f(0,delta.y)).r-h) / delta;
-    base.normal = tangent_normal(i, vec3f(-slope*m.bump.z, 1.0));
+    let rise = (vec2f(mapGrad(m.relief.w,coords,true,uvPixel,side[0]).r, mapGrad(m.relief.w,coords,true,uvPixel,side[1]).r) - h) * m.bump.z;
+    let x = unitOr(rtPixelDelta(i,0u),vec3f(0));
+    let y = unitOr(rtPixelDelta(i,1u),vec3f(0));
+    let area = dot(x,cross(y,i.n));
+    base.normal = unitOr(abs(area)*i.n - (cross(y,i.n)*rise.x + cross(i.n,x)*rise.y) * sign(area) * select(1.0,-1.0,fromBehind(i)), i.n);
   }
   if (m.baked.x > 0.0) { fx.ao = mix(1.0, mapAt(m.baked.x,coords,true).r, m.baked.y); }
   if (m.baked.z > 0.0) { fx.irradiance = mapAt(m.baked.z,coords,true).rgb * m.baked.w; }` : ""}

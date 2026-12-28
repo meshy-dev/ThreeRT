@@ -269,9 +269,15 @@ fn updateEdges(at: u32, b: vec3f, c: vec3f) {
     pack2x16float(vec2f(b.z,c.z)/scale),(bitcast<u32>(scale) & ~7u) | (corners[at].w & 7u));
 }` : ""}
 ${uv ? `
-fn densityCode(q: f32) -> u32 {
-  let k = i32(bitcast<u32>(q * q * 1.41421356) >> 23u) - 63;
-  return u32(select(0, k, k > 0 && k < 128));
+fn octaves(q: f32) -> i32 { return i32(bitcast<u32>(q * 1.41421356) >> 23u) - 63; }
+fn densityCode(q: vec2f) -> u32 {
+  let peak = max(q.x,q.y);
+  let k = octaves(peak*peak);
+  if (k <= 0 || k > 127) { return 0u; }
+  // (Along u it can be zero.)
+  let ratio = clamp(q.y / max(q.x,1e-4*q.y), 0.000690533966, 1448.15469);
+  let cube = ratio*ratio*ratio;
+  return u32(k) | (u32(octaves(cube*cube)) << 7u);
 }
 // The last word of encodeUV (surface.ts), from the pose.
 fn tangent(at: u32, b: vec3f, c: vec3f) {
@@ -286,8 +292,7 @@ fn tangent(at: u32, b: vec3f, c: vec3f) {
   let axis = vec2u(round(127.0*(oct+1.0)));
   let n = cross(b,c);
   let q = (dot(c,c)*ab*ab - 2.0*dot(b,c)*ab*ac + dot(b,b)*ac*ac) / dot(n,n);
-  corners[at].w = axis.x | (axis.y << 8u) | (densityCode(q.x) << 16u) | (densityCode(q.y) << 23u) |
-    select(0u,0x40000000u,det<0.0);
+  corners[at].w = axis.x | (axis.y << 8u) | (densityCode(q) << 16u) | select(0u,0x40000000u,det<0.0) | (uv.w & 0x80000000u);
 }` : ""}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   let k = id.x;
