@@ -391,13 +391,13 @@ fn billboardUV(triangle: u32, b: vec2f) -> vec2f {
 fn particleDensity(row: MaterialRow, triangle: u32) -> vec2f {
   return unpack2x16float(triangles[placeOf(row.geometry.x) + (triangle/2u)*placeOf(row.inputs.x) + 1u].w);
 }
-fn isBillboard(row: MaterialRow) -> bool { return row.inputs.x < 0.0 && row.inputs.z == 0.0; }
+fn isBillboard(row: MaterialRow) -> bool { return isMarked(row.inputs.x) && row.inputs.z == 0.0; }
 // Whether its hits are the same for a material without the transforms of the instance.
 fn inWorldSpace(row: MaterialRow) -> bool { return isBillboard(row) && (u32(row.inputs.y) & 8u) == 0u; }
 // Whether a ray meets a quad from the side where the camera is not.
 fn billboardBehind(row: MaterialRow, triangle: u32, d: vec3f) -> bool {
   return isBillboard(row) &&
-    dot(unpack(triangles[u32(row.geometry.x) + (triangle/2u)*u32(-row.inputs.x) + 1u].x),d) > 0.0;
+    dot(unpack(triangles[placeOf(row.geometry.x) + (triangle/2u)*placeOf(row.inputs.x) + 1u].x),d) > 0.0;
 }
 `;
 
