@@ -28,11 +28,11 @@ fn readCell${step}(logical: vec2i, size: vec2u) -> Cell${step} {
   cell.position = unproject(q, size, d).xyz;
   cell.width = surface.w;
   cell.normal = surface.xyz;
-  let ray = q / stride;${shadows ? `
-  for (var i = 0u; i < LAYERS; i++) { cell.shadows[i] = textureLoad(raw, ray, i, 0); }${lightSlots ? `
+${shadows ? `
+  for (var i = 0u; i < LAYERS; i++) { cell.shadows[i] = textureLoad(raw, q / stride, i, 0); }${lightSlots ? `
   cell.lights = lightsNow(q);` : ""}` : ""}${indirect || reflections ? `
-  cell.diffuse = textureLoad(diffuseIn, ray, 0);` : ""}${reflections ? `
-  cell.specular = textureLoad(specularIn, ray, 0);
+  cell.diffuse = textureLoad(diffuseIn, q / receiverStride, 0);` : ""}${reflections ? `
+  cell.specular = textureLoad(specularIn, q / receiverStride, 0);
   cell.lobe = lobeAt(q, surface);` : ""}
   return cell;
 }

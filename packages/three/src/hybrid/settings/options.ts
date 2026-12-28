@@ -147,7 +147,8 @@ export interface HybridOptions {
    * Half resolution always uses the depth/normal-aware resolve. While a joint denoiser runs there is a ray for every
    * pixel, and the samples of a cell are spread over its pixels. */
   rayScale?: 1 | 0.5;
-  /** Overrides relative to the primary view. Shadows and AO share one visibility mask. */
+  /** Overrides relative to the primary view. Shadows and AO share one visibility mask, whose scale every quality preset
+   * sets: half for low, and full for the others. Sample counts are for each cell of the grid. */
   shadowRayScale?: 1 | 0.5;
   diffuseRayScale?: 1 | 0.5;
   reflectionRayScale?: 1 | 0.5;
@@ -538,21 +539,24 @@ export function occlusionSamples(options: HybridOptions) {
   return options.aoSamples ?? (traced ? 0 : 8);
 }
 
-// All effects share a dispatch. An inactive signal inherits the finest active
-// grid so that overriding a disabled effect cannot increase the cost.
+const finest = (...strides: (1 | 2 | undefined)[]) => strides.includes(1) ? 1 : strides.includes(2) ? 2 : undefined;
+
+// Shadows and occlusion share a dispatch on the finest grid. The rays for diffuse light and reflections leave together,
+// on the finer of their two. An inactive signal inherits a grid, so that overriding a disabled effect cannot increase the cost.
 export function planRayGrid(options: HybridOptions) {
-  const stride = (scale = options.rayScale) => scale === 0.5 ? 2 : 1;
+  const stride = (scale = options.rayScale): 1 | 2 => scale === 0.5 ? 2 : 1;
   const visible = options.shadows !== false || (occlusionSamples(options) >= 1 && (options.aoRadius ?? 1) > 0);
   const shadow = visible ? stride(options.shadowRayScale) : undefined;
   const diffuse = (options.diffuseSamples ?? 0) >= 1 ? stride(options.diffuseRayScale) : undefined;
   const reflection = (options.reflectionSamples ?? 0) >= 1 ? stride(options.reflectionRayScale) : undefined;
   const active = [shadow, diffuse, reflection];
-  const dispatch = active.includes(1) ? 1 : active.includes(2) ? 2 : stride();
+  const dispatch = finest(...active) ?? stride(), receivers = finest(diffuse, reflection) ?? dispatch;
   return {
     dispatch,
+    receivers,
     shadow: shadow ?? dispatch,
-    diffuse: diffuse ?? dispatch,
-    reflection: reflection ?? dispatch,
+    diffuse: diffuse ?? receivers,
+    reflection: reflection ?? receivers,
     hasHalf: dispatch === 2 || active.includes(2),
     mixed: dispatch === 1 && active.includes(2),
   } as const;

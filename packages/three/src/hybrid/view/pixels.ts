@@ -85,6 +85,7 @@ fn receiverBias(world: vec4f, n: vec3f, size: vec2u) -> f32 {
 
 // The same mapping is used when generating and when filtering the rays.
 const stride = ${grid.dispatch}i;
+const receiverStride = ${grid.receivers}i;
 const shadowStride = ${grid.shadow}i;
 const diffuseStride = ${grid.diffuse}i;
 const reflectionStride = ${grid.reflection}i;

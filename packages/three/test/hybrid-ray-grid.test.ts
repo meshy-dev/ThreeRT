@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planRayGrid, planSampling, rayTracingOptions } from "../src/hybrid/settings/options.ts";
+import { planRayGrid, planSampling, rayTracingOptions, type RayTracingOptions } from "../src/hybrid/settings/options.ts";
 import { shadersOf } from "./view-program.ts";
 
 test("per-effect grids inherit the profile and reject unsupported scales", () => {
@@ -9,14 +9,41 @@ test("per-effect grids inherit the profile and reject unsupported scales", () =>
       assert.throws(() => rayTracingOptions({ [key]: value }), new RegExp(key));
     }
   }
-  const base = rayTracingOptions({ rayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
-  assert.deepEqual(planRayGrid(base), { shadow: 2, diffuse: 2, reflection: 2, dispatch: 2, hasHalf: true, mixed: false });
+  const base = rayTracingOptions({ quality: "low", rayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
+  assert.deepEqual(planRayGrid(base), { shadow: 2, diffuse: 2, reflection: 2, receivers: 2, dispatch: 2, hasHalf: true, mixed: false });
   assert.deepEqual(planRayGrid({ ...base, reflectionRayScale: 1 }),
-    { shadow: 2, diffuse: 2, reflection: 1, dispatch: 1, hasHalf: true, mixed: true });
+    { shadow: 2, diffuse: 2, reflection: 1, receivers: 1, dispatch: 1, hasHalf: true, mixed: true });
+});
+
+test("the shadow rays of a pixel stay its own when a game lowers the common ray scale", () => {
+  for (const quality of ["medium", "high"] as const) {
+    const pixels = { shadow: 1, diffuse: 2, reflection: 2, receivers: 2, dispatch: 1, hasHalf: true, mixed: true };
+    assert.deepEqual(planRayGrid(rayTracingOptions({ quality })), pixels);
+    assert.deepEqual(planRayGrid(rayTracingOptions({ quality, rayScale: 0.5 })), pixels);
+    assert.equal(planRayGrid(rayTracingOptions({ quality, shadowRayScale: 0.5 })).shadow, 2);
+    // A joint denoiser always has full grids, and its share of these rays is no smaller.
+    const { spread } = planSampling(rayTracingOptions({ quality, denoiser: "dlss-rr" })).rays.provided;
+    assert.deepEqual(spread, { shadow: 1, diffuse: 0.25, reflection: 0.25 });
+  }
+});
+
+test("finer shadows leave the rays for reflections and diffuse light on their own grid", () => {
+  const strides = (options: RayTracingOptions) => {
+    const { shadows, "receiver rays": rays, resolve } = shadersOf({
+      paths: () => "// secondary lighting", motion: true, grid: planRayGrid(rayTracingOptions(options)),
+    });
+    assert.doesNotMatch(rays, /const (diffuse|reflection)Stride = 1i/);
+    assert.match(resolve, /textureLoad\(raw, q \/ stride[^]*textureLoad\(specularIn, q \/ receiverStride/);
+    return [shadows, rays].map(code => code.match(/const stride = (.)i/)![1]);
+  };
+  assert.deepEqual(strides({ quality: "high" }), ["1", "2"]);
+  assert.deepEqual(strides({ quality: "high", globalIllumination: false }), ["1", "2"]);
+  assert.deepEqual(strides({ quality: "high", reflections: false }), ["1", "2"]);
+  assert.deepEqual(strides({ quality: "high", shadowRayScale: 0.5 }), ["2", "2"]);
 });
 
 test("inactive lobes cannot enlarge the dispatch or enable an extra resolve", () => {
-  const off = rayTracingOptions({ denoiser: "off", rayScale: 0.5, reflections: false, globalIllumination: false,
+  const off = rayTracingOptions({ quality: "low", denoiser: "off", rayScale: 0.5, reflections: false, globalIllumination: false,
     reflectionRayScale: 1, diffuseRayScale: 1 });
   assert.equal(planRayGrid(off).dispatch, 2);
   assert.equal(planRayGrid(off).mixed, false);

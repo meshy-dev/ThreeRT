@@ -156,9 +156,11 @@ ${sampleDirections(view, false)}
 }
 `;
 
-/** One dispatch for all of it, or with a queue one that traces, those of the queue, and one that adds the light up. */
-export function receiverRaysWGSL(view: ViewProgram) {
-  const { grid, thinReflections: thin, materialBinning: queued, emitterFeedback, radianceCache, screenProbes: probes, coverage } = view;
+/** One dispatch for all of it, or with a queue one that traces, those of the queue, and one that adds the light up. A
+ * finer grid of the shadows does not concern them. */
+export function receiverRaysWGSL({ grid, ...others }: ViewProgram) {
+  const view: ViewProgram = { ...others, grid: { ...grid, dispatch: grid.receivers, mixed: grid.diffuse !== grid.reflection } };
+  const { thinReflections: thin, materialBinning: queued, emitterFeedback, radianceCache, screenProbes: probes, coverage } = view;
   const candidates = view.solidReflections ? "solid" : !!coverage;
   const counted = !!view.counters?.sampling, adaptive = view.sampling === "adaptive", leaves = leavesProxy(view);
   // With a queue the ray itself finds out whether it began inside of a stand-in.

@@ -36,7 +36,7 @@ for (const scene of ["circuit", "gallery", "kaleido", "orrery"]) {
       assert.equal(adapter, device[1]);
       const last = JSON.parse(Array.from(log.matchAll(/\[log\] hybrid (\{[^\n]+\})/g)).at(-1)![1]);
       assert.ok(last.active && last.bounce && last.denoiser === "temporal");
-      assert.equal(last.rayWidth, mode === "half-rays" ? 960 : 1920);
+      assert.equal(last.reflectionRayWidth, mode === "half-rays" ? 960 : 1920);
     }
     const samples: Sample[] = [];
     for (let frame = warmup; frame < frames - 1; frame++) {

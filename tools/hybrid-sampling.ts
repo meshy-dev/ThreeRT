@@ -49,7 +49,7 @@ export function run(scene: string, mode: string, probe: Run) {
   assert.equal(stats[0]?.historyFrames,spatial ? 0 : 1);
   assert.ok(last.active && last.bounce && last.upscaler === "off");
   assert.ok(spatial ? last.denoiser === "spatial" : last.historyFrames > 1 && last.denoiser === "temporal");
-  assert.deepEqual([last.renderWidth,last.renderHeight,last.rayWidth,last.rayHeight], spatial ? [1920,1080,1920,1080] : [1920,1080,960,540]);
+  assert.deepEqual([last.renderWidth,last.renderHeight,last.reflectionRayWidth,last.reflectionRayHeight], spatial ? [1920,1080,1920,1080] : [1920,1080,960,540]);
   assert.equal(last.reflectionMode, "hardware");
   assert.equal(last.raySampling, sampling);
   assert.equal(log.includes("[log] reflection-counters "),probe === "counts");

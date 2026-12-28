@@ -1729,14 +1729,15 @@ if (!log.includes("hardware ray queries: true")) {
     return stats;
   }
   // Pin the provider so these checks use the requested size on every adapter.
-  for (const [quality, scale, rays] of [["low", 0.5, 0.5], ["medium", 2/3, 0.5],
-    ["high", 0.87, 0.5], ["ultra", 1, 1]] as const) {
+  for (const [quality, scale, rays, shadowRays] of [["low", 0.5, 0.5, 0.5], ["medium", 2/3, 0.5, 1],
+    ["high", 0.87, 0.5, 1], ["ultra", 1, 1, 1]] as const) {
     const log = run(["--scene", "studio", "--live", "--frames", "2", "--quality", quality,
       "--upscaler", "temporal"], true);
     assert.partialDeepStrictEqual(readings(log).at(-1), {
       active: true, bounce: quality !== "low", upscaler: "temporal",
       renderWidth: Math.ceil(641*scale), renderHeight: Math.ceil(401*scale),
-      rayWidth: Math.ceil(641*scale*rays), rayHeight: Math.ceil(401*scale*rays),
+      shadowRayWidth: Math.ceil(641*scale*shadowRays), shadowRayHeight: Math.ceil(401*scale*shadowRays),
+      ...quality !== "low" && { reflectionRayWidth: Math.ceil(641*scale*rays), reflectionRayHeight: Math.ceil(401*scale*rays) },
     });
   }
   capture("circuit", "circuit");
@@ -1820,18 +1821,18 @@ if (!log.includes("hardware ray queries: true")) {
     const changed = run(["--window-test", "--script", app], true);
     assert.match(changed, /orbit changed/);
     assert.match(changed, /viewport changed/);
-    assert.match(changed, /"rayWidth":241,"rayHeight":151/);
+    assert.match(changed, /"reflectionRayWidth":241,"reflectionRayHeight":151/);
     // AppKit may round the requested 641x401 framebuffer up to 642x402.
     // The 75% render scale rounds that up to 482x302 at full ray resolution.
     assert.match(changed, process.platform === "darwin"
-      ? /"rayWidth":481,"rayHeight":301|"rayWidth":482,"rayHeight":302/
-      : /"rayWidth":481,"rayHeight":301/);
+      ? /"reflectionRayWidth":481,"reflectionRayHeight":301|"reflectionRayWidth":482,"reflectionRayHeight":302/
+      : /"reflectionRayWidth":481,"reflectionRayHeight":301/);
     // The window test disables and resumes tracing before the first F7
     // change. Both first frames at the initial scale must start fresh.
     const draws = readings(changed);
     assert.deepEqual(new Set(draws.map(x => x.reflectionMode)), new Set(variants));
     assert.deepEqual(new Set(draws.map(x => x.raySampling)), new Set(["sobol", "adaptive"]));
-    assert.deepEqual(draws.slice(0, 2).map(r => [r.rayWidth, r.historyFrames]), [[241, 1], [241, 1]]);
+    assert.deepEqual(draws.slice(0, 2).map(r => [r.reflectionRayWidth, r.historyFrames]), [[241, 1], [241, 1]]);
     assert.match(changed, /presented 18 application frames/);
   }
 

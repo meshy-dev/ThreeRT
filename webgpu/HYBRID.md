@@ -495,7 +495,7 @@ Reflections other than mirrors are averaged in a compressed range, scaled by `to
 
 ### Independent ray resolutions
 
-Each effect inherits `rayScale` unless its own scale is set. A joint denoiser gets full resolution for all of them. The CLI accepts the same values at build time and launch. This example keeps mirror detail while reducing the number of shadow, AO and diffuse receivers.
+Each effect inherits `rayScale` unless its own scale is set. The presets [set that of the shadows](#quality-and-reconstruction). A joint denoiser gets full resolution for all of them. The CLI accepts the same values at build time and launch. This example keeps mirror detail while reducing the number of shadow, AO and diffuse receivers. With `medium` and `high`, a cell of four pixels has a single shadow ray for each light then, unless `shadowSamples` asks for more.
 
 ```sh
 --shadow-ray-scale 0.5 --diffuse-ray-scale 0.5 --reflection-ray-scale 1
@@ -505,7 +505,7 @@ A scale of 0.5 traces one receiver per 2×2 block, including partial blocks at t
 
 `stats.rayWidth` and `stats.rayHeight` give the finest active dispatch extent. Inspect `shadowRayWidth` and `shadowRayHeight`, `diffuseRayWidth` and `diffuseRayHeight`, or `reflectionRayWidth` and `reflectionRayHeight` for individual grids. Disabled signals do not raise the dispatch resolution. Counters measure scheduled samples on eligible surfaces.
 
-Uniform grids share one spatial filter. Mixed grids keep full-size scratch textures and use a separate neighbourhood for each resolution. The extra filtering and divergent ray workloads can outweigh the savings in a light scene. Compare GPU timestamps at the same render size, sample limits and camera path before changing a quality profile.
+Uniform grids share one spatial filter. Mixed grids use a separate neighbourhood for each resolution. Shadows and AO are dispatched on the finest active grid, and the rays for diffuse light and reflections together on the finer of their two, so finer shadows leave their cost as it is. The extra filtering and divergent ray workloads can outweigh the savings in a light scene. Compare GPU timestamps at the same render size, sample limits and camera path before changing a quality profile.
 
 ### Sampling and history ownership
 
@@ -656,14 +656,16 @@ Call `await hybrid.readReflectionDebug(view)` after an active draw. The native e
 
 `enableHybridRayTracing`, `rayTracingOptions` and bundled applications use the same presets. The default is `high`. The profile sets a starting value for each field. An executable flag overrides the corresponding build flag, which overrides `threert.json` → `hybrid`. A change to `quality` only affects fields with no explicit value.
 
-| Preset | Shadow / light | AO | Diffuse | Specular | Reflection segments | Ray dimensions | Render scale |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| low | 2 | 4 | 0 | 0 | 1 | ½ | ½ |
-| medium | 4 | 8 | 2 | 2 | 1 | ½ | ⅔ |
-| high | 4 | 12 | 4 | 4 | 1 | ½ | 0.87 |
-| ultra | 4 | 24 | 8 | 4 | 2 | 1 | 1 |
+| Preset | Shadow / light | AO | Shadow and AO dimensions | Diffuse | Specular | Reflection segments | Ray dimensions | Render scale |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| low | 2 | 4 | ½ | 0 | 0 | 1 | ½ | ½ |
+| medium | 1 | 2 | 1 | 2 | 2 | 1 | ½ | ⅔ |
+| high | 1 | 3 | 1 | 4 | 4 | 1 | ½ | 0.87 |
+| ultra | 4 | 24 | 1 | 8 | 4 | 2 | 1 | 1 |
 
-The four sample counts are rays per ray cell. At ray dimensions of ½ a cell covers four pixels of the primary view, so four shadow rays per light are one per pixel. An explicit `shadowSamples` replaces the count of the preset.
+The four sample counts are rays per ray cell. At ray dimensions of ½ a cell covers four pixels of the primary view, and at 1 a cell is a pixel. An explicit count replaces that of the preset and is one for the same cells: with `medium`, `high` and `ultra`, `shadowSamples: 4` is four rays per light for every pixel. Every preset sets `shadowRayScale` itself, so an explicit `rayScale` changes the grid of diffuse light and reflections only.
+
+With `low`, four pixels share the shadow rays of one of them. On grass and leaves these four are often different blades, and their shadows flicker while the camera stands still. Where that shows, set `shadowRayScale: 1`: with its two rays per cell this costs four times as many shadow rays, and with `shadowSamples: 1` twice as many.
 
 ```ts
 import { rayTracingOptions, renderScales } from "@threert/three/hybrid";
@@ -673,7 +675,7 @@ const options = rayTracingOptions({
 });
 ```
 
-This example keeps the high lighting budgets. At 1920 × 1080 the primary view starts at up to 1280 × 720 and the default ray grid at up to 640 × 360. The output dimensions stay fixed. `renderScales` supplies numeric fractions for each dimension (`performance` ½, `balanced` 7/12, `quality` ⅔, `native` 1). Use `--render-scale` for the primary view and `--ray-scale 0.5|1` for its ray grid. Per-effect grid overrides take precedence over the shared grid.
+This example keeps the high lighting budgets. At 1920 × 1080 the primary view and its shadow rays start at up to 1280 × 720, and the grid of diffuse light and reflections at up to 640 × 360. The output dimensions stay fixed. `renderScales` supplies numeric fractions for each dimension (`performance` ½, `balanced` 7/12, `quality` ⅔, `native` 1). Use `--render-scale` for the primary view and `--ray-scale 0.5|1` for its ray grid. Per-effect grid overrides take precedence over the shared grid.
 
 Profiles request `auto` upscaling and temporal denoising. Set `upscaler: "off"` to keep the primary view at native size. A GPU budget can lower the primary scale beneath the requested ceiling. Explicit `false` and zero sample counts disable the corresponding effects. An omitted or `undefined` field inherits its default. On `low`, enabling indirect diffuse or reflections without a sample count requests one or two samples respectively.
 
@@ -694,7 +696,7 @@ Calling `createHybridPass(renderer)` directly enables shadows and AO with eight 
 | `raySampling`, `samplingCounters` | Sampling strategy and optional per-signal GPU counters. Defaults are `sobol` and `false` |
 | `reflectionMode`, `reflectionCounters` | First specular segment strategy and optional GPU counters. Defaults are `hardware` and `false` |
 | `normalBias`, `shadowDistance` | Surface offset 0.002 and maximum distance 1000 in world units |
-| `rayScale`, `historyLength` | Ray dimensions of 1 or 0.5 relative to the primary input. History cap of 2–32 frames, default 12 |
+| `rayScale`, `historyLength` | Ray dimensions of 1 or 0.5 relative to the primary input, for diffuse light and reflections where a preset sets those of the shadows. History cap of 2–32 frames, default 12 |
 | `shadowRayScale`, `diffuseRayScale`, `reflectionRayScale` | Optional [per-effect overrides](#independent-ray-resolutions) of 1 or 0.5. Shadows and AO share a grid. |
 | `denoiser` | `off`, `spatial`, `temporal`, `auto`, `dlss-rr`, `metalfx-denoised` or `oidn`. Auto uses temporal filtering. A half grid still needs a spatial resolve |
 | `upscaler`, `renderScale` | `off` by default on the raw pass, or `auto`, `temporal`, `fsr`, `dlss`, `metalfx`. Scale is ⅓–1 when reconstruction is active. DLSS at native size requests DLAA. Joint methods choose the reconstruction provider themselves |

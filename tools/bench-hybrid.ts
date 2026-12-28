@@ -100,7 +100,7 @@ for (let trial = 0; trial < trials; trial++) {
         if (vendor) {
           assert.equal(stats.reconstructionFallback, null);
           assert.equal(stats.upscaler, ({ native:"off", fsr:"fsr", dlaa:"dlss", dlss:"dlss", rr:"dlss-rr" } as Record<string,string>)[mode]);
-          assert.equal(stats.rayWidth, (mode === "native" || mode === "dlaa" ? 960 : 640) * (full ? 2 : 1));
+          assert.equal(stats.reflectionRayWidth, (mode === "native" || mode === "dlaa" ? 960 : 640) * (full ? 2 : 1));
         } else if (stats.active) {
           const width = Number(size.split("x")[0]);
           const scale = mode === "temporal-half" ? 0.5 : mode === "temporal-third" ? 1/3 : 1;
@@ -108,7 +108,7 @@ for (let trial = 0; trial < trials; trial++) {
           assert.equal(stats.upscaler, scale === 1 ? "off" : "temporal");
           assert.ok(Math.abs(stats.renderWidth - width * scale) <= 1);
           const half = ["half-rays", "low", "temporal-half", "temporal-third"].includes(mode);
-          assert.equal(stats.rayWidth, Math.ceil(stats.renderWidth / (half ? 2 : 1)));
+          assert.equal(stats.reflectionRayWidth, Math.ceil(stats.renderWidth / (half ? 2 : 1)));
         }
         assert.equal(stats.skippedMeshes, scene === "orrery" && mode === "visibility" ? 2 : 0);
         if ((scene === "circuit" || scene === "entry") && stats.active) {

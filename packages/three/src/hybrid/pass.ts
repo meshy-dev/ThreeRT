@@ -477,7 +477,7 @@ export class VisibilityPass {
   /** Who puts hits into the queue: the receivers, then the probes if they bring the diffuse light. */
   private queuedCells({ rays: { spread, grid } }: FramePlan, width: number, height: number, probes: boolean): RayCells[] {
     const samples = (probes ? 0 : raysOf(this.diffuseRays, spread.diffuse)) + raysOf(this.most.reflectionRays, spread.reflection);
-    const receivers = { width: Math.ceil(width / grid.dispatch), height: Math.ceil(height / grid.dispatch), samples: Math.max(samples, 1) };
+    const receivers = { width: Math.ceil(width / grid.receivers), height: Math.ceil(height / grid.receivers), samples: Math.max(samples, 1) };
     return probes ? [receivers, probeCells(width, height)] : [receivers];
   }
 
@@ -1021,8 +1021,10 @@ export class VisibilityPass {
 
     // The rays write their own grid. The resolve expands it, and the history adds the last frames.
     const targets = temporal?.targets(graph, outputs, signals, !!batch.filterReflections) ?? outputs;
+    const lightWidth = Math.ceil(width / plan.rays.grid.receivers), lightHeight = Math.ceil(height / plan.rays.grid.receivers);
     const traced = targets.map((target, i) => resolve ? graph.createTexture({
-      name: "traced " + outputs[i].name, width: rayWidth, height: rayHeight, layers: target.shape.layers, format: i ? "rgba16float" : "rgba8unorm",
+      name: "traced " + outputs[i].name, layers: target.shape.layers,
+      ...i ? { width: lightWidth, height: lightHeight, format: "rgba16float" } : { width: rayWidth, height: rayHeight, format: "rgba8unorm" },
     }) : target);
     const color = variant.colored ? this.mask.recordTints(view, !!resolve) : undefined;
     const expansion: Resources = { visibility: targets[0], diffuseOut: targets[1], specularOut: targets[2], ...color?.expansion };
@@ -1059,7 +1061,7 @@ export class VisibilityPass {
       if (tracePanes) queue.run(0, { trace: tracePanes, shade: shadeHits, light: lightPanes! }, rays, cells);
     } else {
       this.queue?.dispose();
-      if (batch.indirectLight) view.dispatch(batch.indirectLight, rays, rayWidth, rayHeight);
+      if (batch.indirectLight) view.dispatch(batch.indirectLight, rays, lightWidth, lightHeight);
     }
     if (probes) screenProbes!.record(view, { ...rays, ...probes }, queue);
     const air = lightVolume?.record(view, rays);

@@ -49,7 +49,7 @@ if (!analysis) {
     const last = stats.at(-1);
     assert.equal(last.reflectionMode,mode);
     assert.equal(last.reflectionHistory,mode !== "hardware");
-    assert.equal(last.rayWidth + "x" + last.rayHeight,timings.raySize);
+    assert.equal(last.reflectionRayWidth + "x" + last.reflectionRayHeight,timings.raySize);
     for (let i=0; i<frames; i++) assert.ok(existsSync(shot(scene,mode,i)), "Missing capture " + i);
     console.log("captured",scene,mode,frames);
   }
