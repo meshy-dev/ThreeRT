@@ -133,10 +133,12 @@ test("the cache traces for itself, and only the rays that read it have its table
 });
 
 test("a cell sends half as many rays where the picture does", () => {
-  for (const [diffuseRayScale, rays, places] of [[0.5, 8, "vec2f(2.0, 4.0)"], [1, 16, "vec2f(4.0, 4.0)"]] as const) {
+  for (const [diffuseRayScale, rays, inMirrors] of [[0.5, 8, 2], [1, 16, 1]] as const) {
     const cells = shadersOf({ paths: () => "// secondary lighting", motion: true, radianceCache: true,
       grid: planRayGrid({ diffuseSamples: 1, diffuseRayScale }) })["radiance cache"]!;
-    assert.ok(cells.includes(`k < ${rays}u; k++`) && cells.includes(places));
+    assert.ok(cells.includes(`k < ${rays}u; k++`));
+    // A mirror shows the noise of a cell, so there it has 16 rays with either grid.
+    assert.ok(cells.includes(`select(1u, ${inMirrors}u, gathers && (marks & KEEPS_MIRROR) != 0u)`));
     // A workgroup traces for as many cells as fit into it.
     assert.ok(cells.includes(`group.x * ${64 / rays}u + lane / ${rays}u`));
   }

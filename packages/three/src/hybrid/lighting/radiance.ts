@@ -16,8 +16,10 @@ const threads = 64;
 // traces a whole set of rays, for the light of the lamps one to its own surface.
 const gatherCells = 5120;
 const lampCells = 8192;
-/** Half of them where the picture sends half as well. The last turns of a cell and the cells beside it make up for that. */
-const gatherRaysOf = ({ grid }: ViewProgram) => grid.diffuse === 1 ? 16 : 8;
+// A mirror shows its cells as they are, so they send all of these. Any other light comes from many cells, and where the
+// picture has half the rays, half of these are enough for them.
+const mostRays = 16;
+const gatherRaysOf = ({ grid }: ViewProgram) => mostRays / grid.diffuse;
 const buckets = 16;
 // Rays of the picture come back to a cell within this time.
 const idleFrames = 16;
@@ -396,7 +398,7 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
 
 /** The rays of the cells, and the passes that choose among them and share their light. */
 const cellRaysWGSL = (view: ViewProgram) => {
-  const gatherRays = gatherRaysOf(view), rings = gatherRays / 4;
+  const gatherRays = gatherRaysOf(view);
   return /* wgsl */ `
 ${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
@@ -443,11 +445,13 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   if (!gathers) { place = (group.x - gathering) * ${threads}u + lane; }
   let used = place < atomicLoad(&radiance.chosen[select(1u, 0u, gathers)]);
   let slot = radiance.queue[select(${gatherCells}u + min(place, ${lampCells - 1}u), min(place, ${gatherCells - 1}u), gathers)];
-  let ray = lane % ${gatherRays}u;
+  let marks = atomicLoad(&radiance.cells[slot].kind);
+  let rounds = select(1u, ${mostRays / gatherRays}u, gathers && (marks & KEEPS_MIRROR) != 0u);
+  let rings = ${gatherRays / 4}u * rounds;
   var light = vec3f(0);
   var wall = 0.0;
-  if (used) {
-    let marks = atomicLoad(&radiance.cells[slot].kind);
+  for (var round = 0u; used && round < rounds; round++) {
+    let ray = lane % ${gatherRays}u + ${gatherRays}u * round;
     let n = normalize(unpack4x8snorm(radiance.cells[slot].normal).xyz);
     let turn = pcg(slot ^ pcg(params.frame));
     let lift = max(0.1 * exp2(f32(marks & 255u) - 128.0), params.normalBias);
@@ -461,7 +465,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let seen = (marks & KEEPS_DIRECT) != 0u;
     if (gathers) {
       let jitter = vec2f(vec2u(turn >> 4u, turn >> 18u) & vec2u(1023u)) / 1024.0;
-      let u = (vec2f(vec2u(ray % ${rings}u, ray / ${rings}u)) + jitter) / vec2f(${rings}.0, 4.0);
+      let u = (vec2f(vec2u(ray % rings, ray / rings)) + jitter) / vec2f(f32(rings), 4.0);
       let phi = 2.0 * PI * u.y;
       d = basis(n) * vec3f(sqrt(u.x) * vec2f(cos(phi), sin(phi)), sqrt(max(0.0, 1.0 - u.x)));
       origin += n * params.normalBias;
@@ -476,13 +480,13 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
       pathMarks = select(marks & PASSED_ON, WANTED, seen);
     }
     let found = incoming(origin, d, 1u, false, false);
-    light = found.rgb;
+    light += select(vec3f(0), limitLight(found.rgb, onScreen(BRIGHTEST_RAY)), all(found.rgb >= vec3f(0)));
     if (!gathers) { shadeCell(slot, pathShaded.found && found.w < 2.0 * lift); }
     else if (ray < 4u) { wall = wallBeside(slot, ray); }
   }
-  gathered[lane] = vec4f(select(vec3f(0), limitLight(light, onScreen(BRIGHTEST_RAY)), all(light >= vec3f(0))), wall);
+  gathered[lane] = vec4f(light, wall);
   workgroupBarrier();
-  if (!used || !gathers || ray != 0u) { return; }
+  if (!used || !gathers || lane % ${gatherRays}u != 0u) { return; }
   countUpdate();
   var sum = vec3f(0);
   for (var k = 0u; k < ${gatherRays}u; k++) { sum += gathered[lane + k].rgb; }
@@ -490,7 +494,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   let old = halves(radiance.arriving[slot]);
   let waited = f32(unpack4xU8(radiance.cells[slot].ages).z);
   let turns = min(old.w + 1.0, clamp(CELL_FRAMES / waited, 2.0, CELL_TURNS));
-  radiance.arriving[slot] = pack(vec4f(mix(old.rgb, sum / ${gatherRays}.0, 1.0 / turns), turns));
+  radiance.arriving[slot] = pack(vec4f(mix(old.rgb, sum / f32(${gatherRays}u * rounds), 1.0 / turns), turns));
   radiance.cells[slot].ages = (radiance.cells[slot].ages & 0x0f00ffffu) | (u32(dot(walls, vec4f(1.0, 2.0, 4.0, 8.0))) << 28u);
 }
 `;
