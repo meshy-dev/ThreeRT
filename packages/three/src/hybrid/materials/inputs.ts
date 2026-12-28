@@ -149,12 +149,7 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
   var coat = m.coat.xy;
   ${maps & coatMap ? "if (m.coat.z > 0.0) { coat.x *= mapAt(m.coat.z,coords,true).r; }" : ""}
   ${maps & coatRoughMap ? "if (m.coat.w > 0.0) { coat.y *= mapAt(m.coat.w,coords,true).g; }" : ""}
-  var localEnv = vec4f(0);
-  if (m.coverage.w < 0.0) {
-    let d = reflect(-i.view, base.normal);
-    localEnv = vec4f(cubeAt(m.coverage.w, vec3f(-d.x, d.yz), 0.0).rgb, 1);
-  }
-  return HitMaterial(base, saturate(coat), localEnv, fx);
+  return HitMaterial(base, saturate(coat), vec4f(0), fx);
 }
 struct ShadedHit { input: MatIn, row: MaterialRow, uv: vec2f }
 

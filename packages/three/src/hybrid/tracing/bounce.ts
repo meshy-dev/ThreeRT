@@ -27,7 +27,8 @@ import { compileVolume, volumeShape } from "../materials/volumes.ts";
 import { inputsWGSL, storageWGSL, surfaceMapMask } from "../materials/inputs.ts";
 import type { ObjectColors } from "../scene/batched.ts";
 import { type ParticleBatch, usesObject } from "../scene/particles.ts";
-import { ownsEnvironment, skyRatio, tracedSky } from "../view/receiver.ts";
+import { environmentBlock, environments } from "../materials/environments.ts";
+import { skyRatio } from "../view/receiver.ts";
 import { HitNormals } from "../scene/normals.ts";
 import type { EmissionHistory } from "../lights/light-history.ts";
 import { LightLists, type LightResult } from "../lights/light-lists.ts";
@@ -735,13 +736,14 @@ export class BounceMaterials {
       mat.attenuationColor?.b ?? 1,
       Number.isFinite(mat.attenuationDistance) ? mat.attenuationDistance : 0
     );
-    const unsupportedEnv = info.unsupportedEnv = !this.visibilityOnly && (model === "phong" || model === "lambert" || model === "direct") &&
-      !!(mat.envMap || fn?.used.includes("envNode"));
-    // A ray that goes on from here finds the sky of the scene by itself.
-    if (!unsupportedEnv && (mat.envMap as THREE.CubeTexture)?.isCubeTexture && !fn?.used.includes("envNode") &&
-        ownsEnvironment(mat, tracedSky(this.frame.scene, true))) {
-      props[51] = this.textures.add(mat.envMap);
+    const ownNode = !!fn?.used.includes("envNode"), ownEnv = this.visibilityOnly ? undefined :
+      environmentBlock(mat, model, ownNode, this.frame.renderer as THREE.WebGPURenderer, this.frame.scene, this.textures, this.overflow);
+    if (ownEnv) {
+      props[51] = this.nextProperty;
+      this.materials.set(this.nextProperty++, this.overflow);
+      this.physicalFlags |= environments;
     }
+    const masksEnv = !!ownEnv && !!this.overflow[15], unsupportedEnv = info.unsupportedEnv = !this.visibilityOnly && ownEnv === false;
     storeVec4(props, 52,
       mat.clearcoat ?? 0,
       mat.clearcoatRoughness ?? 0,
@@ -754,7 +756,7 @@ export class BounceMaterials {
     this.materials.set(index, props);
     // A reduced program can need different interpolants. The tangent
     // frame is reconstructed from the same corner UVs.
-    info.uv = !!(physicalCoordinates(mat, flags, fn?.used) || (model==="phong" && props[97]) || alpha || row[12] || row[13] || row[14] || row[15] || props[42] || props[54] || props[55] ||
+    info.uv = !!(physicalCoordinates(mat, flags, fn?.used) || (model==="phong" && props[97]) || masksEnv || alpha || row[12] || row[13] || row[14] || row[15] || props[42] || props[54] || props[55] ||
       fn?.inputs.uv || fn?.inputs.tangentFrame);
     const lit = !this.visibilityOnly && !unlit && model !== "matcap" && model !== "normal";
     const lights = info.lights = lit ? this.materialLights(mat, selected ?? mat.lightsNode) : undefined;
@@ -886,9 +888,8 @@ export class BounceMaterials {
     }
     if (info.unsupportedEnv) {
       notes.push(problem("material-feature",info.fn?.used.includes("envNode") ? "envNode" : "envMap"));
-    } else if (mat.envMap && skyRatio(mat, this.frame.scene) !== 1) {
-      if ((mat.envMap as THREE.CubeTexture).isCubeTexture) check(mat.envMap, "envMap");
-      else notes.push(problem("material-feature", "envMap"));
+    } else if (mat.envMap && mat.envMap === this.frame.scene?.environment && skyRatio(mat, this.frame.scene) !== 1) {
+      notes.push(problem("material-feature", "envMap"));
     }
     const current = info.fn ?? cached?.result;
     inspector.shade(row, current, applied, notes);

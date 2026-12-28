@@ -36,7 +36,7 @@
 //     custom floats (a rasterizer's varyings).
 import * as THREE from "three/webgpu";
 import { PathTracedRenderer as PathRenderer } from "./renderer.ts";
-import { failureDetail } from "./three-compat.ts";
+import { environmentTexture, failureDetail } from "./three-compat.ts";
 import { customLighting } from "./hybrid/materials/models.ts";
 import type { CompiledNodeMaterial, NodeMaterialContext, PathTracedRendererParameters } from "./types.ts";
 import { T, buildFailure, type Flow, type Node } from "./tsl-compat.ts";
@@ -516,10 +516,12 @@ function compileSurface(
   builder.translated = on.particles?.translated === true;
   const { instanced, named, getAttribute } = surfaceAttributes(builder, on);
   // Each slot's code, with what is written of its value after it: a block of the function.
+  // A hit reads that from the record of the material.
+  const mapped = on.hybrid && !!environmentTexture(material);
   const lines: string[] = [];
   const used: string[] = [];
   const dropped: CompiledNodeMaterial["dropped"] = [];
-  const has = (slot: string) => source[slot] !== null && source[slot] !== undefined;
+  const has = (slot: string) => source[slot] !== null && source[slot] !== undefined && !(slot === "envNode" && mapped);
   let discards = false;
   /** Builds one slot; null (and the slot in `dropped`, what it took given back) where it needs what a hit does not have. */
   const slotValue = (slot: string, type: string): string | null => {

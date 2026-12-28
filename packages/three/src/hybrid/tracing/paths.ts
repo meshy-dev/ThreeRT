@@ -14,6 +14,7 @@ import { type Groups, hitRowsWGSL } from "../materials/hit-rows.ts";
 import { lightWalkWGSL } from "../lights/light-grid.ts";
 import { lightListsWGSL } from "../lights/light-table.ts";
 import { mediaWGSL } from "../materials/media.ts";
+import { environments, environmentsWGSL } from "../materials/environments.ts";
 import { modelFunctions, modelLighting } from "../materials/models.ts";
 import { indirectLighting, physicalFields, physicalLighting, spectral } from "../materials/physical.ts";
 import { sharpGloss } from "../view/receiver.ts";
@@ -270,7 +271,7 @@ export function pathsWGSL(layout: PathLayout, use: PathUse, queued = false) {
   const receivers = use === "receivers";
   // Neither the shortcuts of the reflections nor their counters are for any other ray.
   const reflection = receivers ? layout.reflection : reflectionWGSL("hardware", false);
-  const continued = sharesRadiance || bounces > 1, stacks = layers && particles;
+  const continued = sharesRadiance || bounces > 1, stacks = layers && particles, ownSkies = !!(physicalFlags & environments);
   return /* wgsl */ `
 ${finiteLightSpecular ? diskWGSL : ""}
 ${soft ? softParticleGap(solidCandidates) : ""}
@@ -475,7 +476,8 @@ fn distantRadiance(d: vec3f, lights: u32) -> vec3f {
 ${decals ? decalsWGSL : ""}
 ${reflection.code}
 ${sharesRadiance && receivers && reflection.lightsHits ? screenLightWGSL : ""}
-${continued ? indirectLighting(!!(physicalFlags & modelLighting)) : ""}
+${continued || ownSkies ? indirectLighting(!!(physicalFlags & modelLighting)) : ""}
+${ownSkies ? environmentsWGSL : ""}
 ${sceneFog || localMedia ? mediaWGSL(sceneFog,localMedia,volumes) : ""}
 ${physicalFlags & spectral ? "var<private> splitSpectrum: bool;" : ""}
 ${continued ? `var<private> diffuseSeed: u32;
@@ -524,7 +526,6 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
   var walked = distance(params.eye,start);
   var step = 0u;
   var firstHit = 0.0;
-  var localFallback = vec4f(0);
   ${sharesRadiance ? `// Until the path bends it can start or end at a distance.
   var begin = max(pathFrom, rayStart);
   var stops = pathStops;
@@ -593,7 +594,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     result += throughput * air.rgb;
     throughput *= air.w;` : ""}
     if (hit.kind == 0u) {
-      result += throughput * select(${use === "probes" ? "farLight(d,lights,reach < params.secondaryDistance)" : "distantRadiance(d,lights)"}, localFallback.xyz, localFallback.w > 0.0);
+      result += throughput * ${use === "probes" ? "farLight(d,lights,reach < params.secondaryDistance)" : "distantRadiance(d,lights)"};
       break;
     }
     if (ix == 0u) { firstHit = min(hit.t, 65504.0);${use === "probes" ? " pathSlot = hit.instance_custom_data;" : ""} }
@@ -633,7 +634,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
 ` : ""}
     let layer = surface(h.input, h.row, props);
     let finish = ${decals ? "projected(p, ng, -d, layer, step+1u)" : "layer"};
-    ${sharesRadiance ? "var" : "let"} m = finish.value;
+    ${sharesRadiance || ownSkies ? "var" : "let"} m = finish.value;
     let coat = finish.coat;
     let fx = finish.fx;
     let tangent = h.input.t*fx.grain.x + h.input.b*fx.grain.y;
@@ -661,7 +662,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     ${sharesRadiance ? "var" : "let"} f0 = specularBase(m,fx);
     let transmission = select(saturate(fx.transmission * (1.0-m.metallic)),0.0,sheet);
     ${sharesRadiance ? `// A mirror looks different to every ray.
-    let polished = coat.x > 0.0 || (m.roughness < 0.25 && max(f0.r,max(f0.g,f0.b)) > 0.1);
+    let polished = coat.x > 0.0 || (m.roughness < 0.25 && max(f0.r,max(f0.g,f0.b)) > 0.1)${ownSkies && physicalFlags & modelLighting ? " || (props.coverage.w > 0.0 && fx.model.x > 0.0)" : ""};
     let stores = pathShades && cacheable && !polished && transmission <= 0.0;
     // Rays from all directions read a cell. Spread the gloss over all of them,
     // or it keeps the highlight that one direction happens to see.
@@ -674,13 +675,15 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
       m.specular = 0.0;
       f0 = vec3f(0);
     }` : ""}
+    ${ownSkies ? `let around = ownEnvironment(props,m,fx,coat,coatF,nov,transmission,d,h.uv,lightList(u32(row.inputs.w) >> 10u),finish.localEnv);
+    if (row.geometry.w > 0.5) { m.emissive = m.emissive*around.scale + around.light; }` : ""}
     ${continued ? `// The first segment selects the budget. The material at this hit
     // selects the next lobe. A diffuse receiver can see the environment
     // reflected in a metal wall, even with one primary reflection segment.
-    let standard = finish.localEnv.w == 0.0 && coat.x == 0.0 && fx.backdrop.a == 0.0 && nov > 0.0${physicalFlags & modelLighting ? " && fx.model.x == 0.0" : ""};
+    let standard = coat.x == 0.0 && fx.backdrop.a == 0.0 && nov > 0.0${physicalFlags & modelLighting ? " && fx.model.x == 0.0" : ""};
     ${physicalFlags & modelLighting ? "let model = u32(fx.model.x);" : ""}
     let matte = ${physicalFlags & modelLighting ? "model == 0u || model == LAMBERT || model == PHONG || model == SSS" : "true"};
-    let solid = !sheet && transmission <= 0.0 && coverage >= 1.0;
+    let solid = !sheet && transmission <= 0.0 && coverage >= 1.0${ownSkies ? " && !around.alone" : ""};
     let scatters = matte && !specularRay;
     let onward = step + 1u < segments && ${reflected ? `(!specularRay || step + 1u < ${bounces}u)` : "!specularRay"} && solid && (standard || scatters)${sharesRadiance ? " && !stores" : ""};` : ""}
     ${sharesRadiance ? `var arriving = vec4f(0);
@@ -689,9 +692,9 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     if (row.geometry.w <= 0.5) {
       // Ambient light fills a surface where the path ends. A path that
       // carries on finds it at the far end, behind any occluder.
-      ${sharesRadiance ? "var" : "let"} fill = ${continued ? "select(1.0,0.0,onward)" : "1.0"};
+      ${sharesRadiance ? "var" : "let"} fill = ${continued ? `select(1.0,0.0,onward${ownSkies ? " || around.alone" : ""})` : ownSkies ? "select(1.0,0.0,around.alone)" : "1.0"};
       ${sharesRadiance ? `// The cache knows how much of it gets here, and what other surfaces add.
-      if (cacheable && !(onward && standard)) {
+      if (cacheable && !(onward && standard)${ownSkies ? " && !around.alone" : ""}) {
         ${receivers && reflection.lightsHits ? "if (specularRay) { arriving = screenLight(p, d); }" : ""}
         // A cell reaches behind the surface that the ray left if that is
         // nearer than about half of it.
@@ -700,19 +703,19 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
           if (pathMarks != 0u && (pathTrains || arriving.w == 0.0)) { markCell(findCell(p, ng, d, true, true), pathMarks | ASKS_ARRIVING, p, ng, u32(row.inputs.w) >> 10u); }
         }
       }
-      if (stores && arriving.w == 0.0) { arriving = vec4f(ambientIrradiance(ng, lightList(u32(row.inputs.w) >> 10u)) / PI, 1.0); }
+      if (stores && arriving.w == 0.0${ownSkies ? " && !around.alone" : ""}) { arriving = vec4f(ambientIrradiance(ng, lightList(u32(row.inputs.w) >> 10u)) / PI, 1.0); }
       if (arriving.w > 0.0) { fill = 0.0; }` : ""}
       lit = lighting(p,m,ng,-d,f0,coat,baseWeight,fx,tangent,transmission,fill,u32(row.inputs.w)${directCases || lightCases ? ",h.input" : ""}${directCases ? ",props,u32(h.row.emission.w)" : ""});
       ${sharesRadiance ? `if (arriving.w > 0.0) {
-        // Rays and a material's own environment bring the light of a lobe too.
-        let gloss = finish.localEnv.w == 0.0;
+        // Rays bring the light of a lobe too.
         let continues = step + 1u < segments && !onward && transmission <= 0.0 && coverage >= 1.0;
         response = evenResponse(m,fx,coatF,nov,transmission,
           vec3f(select(1.0,0.0,onward),
-            select(0.0,1.0,gloss && !(continues && m.roughness <= 0.22)),
-            select(0.0,1.0,gloss && !(continues && coat.x > 0.0 && coat.y <= 0.22))));
+            select(1.0,0.0,continues && m.roughness <= 0.22),
+            select(1.0,0.0,continues && coat.x > 0.0 && coat.y <= 0.22)));
         if (!stores) { lit += vec4f(response * arriving.rgb,0.0); }
       }` : ""}
+      ${ownSkies ? "lit = vec4f(lit.rgb*around.scale + around.light,lit.a);" : ""}
     }
     ${layers ? `if (sheet) {
       // An additive emitter leaves the background untouched.
@@ -763,7 +766,6 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     ${outputCases ? `let adjusted = finalColor(h.input,h.row,props,vec4f(radiance+shaded,coverage));
     if ((u32(row.inputs.w) & 2u) != 0u) { coverage = saturate(adjusted.a); }
     result += throughput * coverage * adjusted.rgb;` : "result += throughput * coverage * shaded;"}
-    localFallback = finish.localEnv;
     if (transmission > 0.0 || coverage < 1.0) {
       if (crossings >= crossingBudget) { break; }
       crossings++;
@@ -819,7 +821,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
       // hits. Their reflection paths still use the lobes below.
       if (scatters) {
         let weight = baseWeight * (1.0 - m.metallic) * saturate(fx.ao) * (1.0 - fx.backdrop.a);
-        throughput *= weight * saturate(m.base) * (1.0 - saturate(f0));
+        throughput *= weight * saturate(m.base) * (1.0 - saturate(f0))${ownSkies ? " * around.scale" : ""};
         if (all(abs(throughput) < vec3f(0.001))) { break; }
         let phi = 2.0 * PI * pair.y;
         let xy = sqrt(pair.x) * vec2f(cos(phi), sin(phi));
@@ -827,26 +829,19 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
         ${sharesRadiance ? "pathSpread = 1.0;" : ""}
         if (dot(ng, d) <= 0.0) { break; }
         origin = p + ng * params.normalBias;
-        localFallback = vec4f(0);
         continue;
       }
     }` : ""}
-    // One continuation ray shared by the two lobes. At the final segment
-    // a local probe supplies only the unresolved specular term.
+    // One continuation ray shared by the two lobes.
     let baseSpec = baseWeight * reflectedColor(f0,mix(m.specular,1.0,m.metallic),nov,fx.film) * saturate(fx.ao);
     let coatSpec = vec3f(coatF);
     let baseRay = step < segments && m.roughness <= 0.22;
     let coatRay = step < segments && coat.x > 0.0 && coat.y <= 0.22;
-    if (localFallback.w > 0.0) {
-      // Nothing blurs this probe for a rough lobe, which takes less of it instead.
-      result += throughput * localFallback.xyz * (select(baseSpec*(1.0-saturate(m.roughness)),vec3f(0),baseRay) +
-        select(coatSpec*(1.0-coat.y),vec3f(0),coatRay));
-    }
     ${sharesRadiance ? `if (stores) {
       pathShaded = Shaded(max(result, vec3f(0)), response, true);
       break;
     }` : ""}
-    if (!baseRay && !coatRay) { break; }
+    if (${ownSkies ? "around.alone || " : ""}(!baseRay && !coatRay)) { break; }
     throughput *= select(vec3f(0),baseSpec,baseRay) + select(vec3f(0),coatSpec,coatRay);
     if (all(abs(throughput)<vec3f(0.0001))) { ${reflection.event("attenuatedStops")} break; }
     ${reflection.event("reflectedSegments")}

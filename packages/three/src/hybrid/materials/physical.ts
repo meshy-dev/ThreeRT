@@ -262,21 +262,24 @@ fn glossShare(f0: vec3f, energy: vec2f) -> vec3f {
   return saturate(mix(f0,f90,energy.x) / (1.0 + energy.y*(1.0-mix(f0,vec3f(1),1.0/21.0))));
 }
 
-// What a surface sends back of light that arrives evenly from all sides.
-// open = 1 for each layer that no ray follows: diffuse, base and coat.
-fn evenResponse(m: MatOut, fx: PhysicalHit, coatF: f32, nov: f32, transmit: f32, open: vec3f) -> vec3f {
+// What a surface sends back of light that arrives evenly over the lobe of each layer: diffuse, base and coat.
+fn evenLight(m: MatOut, fx: PhysicalHit, coatF: f32, nov: f32, transmit: f32, diffuse: vec3f, base: vec3f, coat: vec3f) -> vec3f {
   ${models ? `let model = u32(fx.model.x);
   if (model == MATCAP || model == NORMAL_VIEW || model == SHADOW_MASK || model == DIRECT_MODEL) { return vec3f(0); }
   let physical = model == 0u || model == SSS;` : "let physical = true;"}
-  let body = open.x * m.base * (1.0-m.metallic) * (1.0-transmit) * (1.0-fx.backdrop.a);
+  let body = diffuse * m.base * (1.0-m.metallic) * (1.0-transmit) * (1.0-fx.backdrop.a);
   if (!physical) { return body * saturate(fx.ao); }
   let energy = glossEnergy(clamp(m.roughness,0.02,1.0),clamp(nov,1e-4,1.0));
   let clear = glossShare(dielectricBase(m,fx),energy);
   let gloss = mix(clear,glossShare(saturate(m.base),energy),saturate(m.metallic));
   let sheen = max(fx.sheen.r,max(fx.sheen.g,fx.sheen.b));
   let sheenV = clothAlbedo(fx.sheenRoughness,nov);
-  let base = (body*(1.0-clear) + open.y*gloss) * (1.0-saturate(sheen*sheenV)) + open.x*fx.sheen*sheenV;
-  return ((1.0-coatF)*base + open.z*coatF) * saturate(fx.ao);
+  let under = (body*(1.0-clear) + base*gloss) * (1.0-saturate(sheen*sheenV)) + diffuse*fx.sheen*sheenV;
+  return ((1.0-coatF)*under + coat*coatF) * saturate(fx.ao);
+}
+// The same from all sides. open = 1 for each layer that no ray follows.
+fn evenResponse(m: MatOut, fx: PhysicalHit, coatF: f32, nov: f32, transmit: f32, open: vec3f) -> vec3f {
+  return evenLight(m,fx,coatF,nov,transmit,vec3f(open.x),vec3f(open.y),vec3f(open.z));
 }
 
 fn indirectSample(m: MatOut, fx: PhysicalHit, f0: vec3f, view: vec3f, pair: vec2f) -> IndirectSample {

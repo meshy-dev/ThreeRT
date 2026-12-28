@@ -2,6 +2,7 @@
 // r187 integration points absent from the public types. Keep feature tests
 // here so a changed Three implementation can decline an optional operation.
 import * as T from "three/webgpu";
+import { pmremTexture } from "three/tsl";
 import type { JointDenoiser, Upscaler } from "./hybrid/settings/options.ts";
 
 // A shader builder can throw a full source dump or a non-Error value.
@@ -233,6 +234,27 @@ export function attributeBuffer(renderer: T.WebGPURenderer, attribute: T.BufferA
   // The condition of its update, which leaves an object behind even when there is nothing to do.
   if (attributes.get(attribute).version !== attribute.version || attribute.usage === T.DynamicDrawUsage) attributes.update(attribute, type);
   return nativeBackend(renderer).get(attribute).buffer;
+}
+
+type Environment = T.Material & { envMap?: T.Texture | null; envNode?: T.Node | null; isMeshStandardMaterial?: boolean };
+type TextureInput = T.Node & { isTextureNode?: boolean; uvNode?: T.Node | null; levelNode?: T.Node | null; value: T.Texture };
+/** The picture around a material that has one of its own. Three reads a texture node like an `envMap`, and standard
+ * materials do so whatever coordinates it has. Any other node has to run at the hit. */
+export function environmentTexture(material: T.Material) {
+  const { envMap, envNode, isMeshStandardMaterial } = material as Environment, node = envNode as TextureInput | null | undefined;
+  if (!node) return envMap;
+  if (node.isTextureNode ? isMeshStandardMaterial || !node.uvNode : node.type === "PMREMNode" && !node.uvNode && !node.levelNode) return node.value;
+}
+
+const filters = new WeakMap<T.Texture, T.Node>();
+/** The copy of an environment that Three makes for its standard materials: a cube with a level for each roughness, shared
+ * with the camera. None while the picture is still loading. */
+export function prefiltered(map: T.Texture, renderer: T.WebGPURenderer) {
+  let node = filters.get(map);
+  if (!node) filters.set(map, node = pmremTexture(map) as unknown as T.Node);
+  node.updateBefore({ renderer } as unknown as T.NodeFrame);
+  const { _texture, _maxLod } = node as T.Node & { _texture?: { value: T.CubeTexture }; _maxLod?: { value: number } };
+  return _texture && _maxLod?.value ? { texture: _texture.value, last: _maxLod.value } : undefined;
 }
 
 type Target = { textures?: T.Texture[] | null; depthTexture?: T.Texture | null } | null;

@@ -17,6 +17,7 @@ import {
 import type { Surface } from "../scene/sections.ts";
 import type { Node } from "../../tsl-compat.ts";
 import type { SurfaceFootprint } from "../../types.ts";
+import { environmentTexture } from "../../three-compat.ts";
 import { inactiveScatterSlot } from "../../tsl.ts";
 import { customLighting } from "./models.ts";
 
@@ -53,10 +54,12 @@ const rayInputs = new Set<Node>([
 
 // Receiving shadows and writing extra attachments belong to the camera.
 // Light lists are evaluated separately for every draw. For plain NodeMaterial
-// the presence of a list can still select the lighting model.
+// the presence of a list can still select the lighting model. A picture as the environment
+// is in the record of the material.
 function separateSlot(material: Surface, name: string, value: unknown) {
   return (
     name === "lightsNode" ||
+    (name === "envNode" && !!environmentTexture(material)) ||
     name === "receivedShadowPositionNode" ||
     (name === "receivedShadowNode" && typeof value === "function") ||
     (name === "mrtNode" && !material.mrtNode?.has("output"))
