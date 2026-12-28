@@ -207,8 +207,7 @@ async function main() {
     variant.pass.dispose();
   }
 
-  // One room is lit. A thin wall keeps the next one dark, floor and all. It
-  // cuts through cells, which are large in such a small view.
+  // One room is lit. A thin wall keeps the next one dark, floor and all.
   const rooms = new T.Scene();
   // Walls that take nothing away would add up the least leak for ever.
   const white = new T.MeshStandardMaterial({ color: new T.Color(0.8, 0.8, 0.8), roughness: 1, side: T.DoubleSide });
@@ -221,7 +220,8 @@ async function main() {
   block(8.2, 0.1, 4.2, 0, -0.05, 0);
   block(8.2, 0.1, 4.2, 0, 3.05, 0);
   block(8.2, 3, 0.1, 0, 1.5, -2.05);
-  for (const x of [-4.05, 0.1, 4.05]) block(Math.abs(x) > 1 ? 0.1 : 0.04, 3, 4.2, x, 1.5, 0);
+  // The dark side of the thin wall lies on a border between cells. A lookup that steps over it finds a cell of the lit room.
+  for (const x of [-4.05, -0.02, 4.05]) block(Math.abs(x) > 1 ? 0.1 : 0.04, 3, 4.2, x, 1.5, 0);
   block(8.2, 3, 0.1, 0, 1.5, 2.05);
   const polish = new T.Mesh(new T.PlaneGeometry(1, 2), new T.MeshStandardMaterial({ metalness: 1, roughness: 0 }));
   polish.position.set(2.5, 1.2, -1.98);
