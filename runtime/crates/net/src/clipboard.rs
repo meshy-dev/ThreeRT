@@ -91,13 +91,19 @@ pub fn read() -> Option<String> {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
-    use std::{ptr::null, sync::mpsc::channel, thread};
+    use std::{
+        ptr::{null, null_mut},
+        sync::mpsc::channel,
+        thread,
+    };
     use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop};
+    use windows_sys::Win32::UI::WindowsAndMessaging::CreateWindowExW;
     use windows_sys::w;
 
     #[test]
     fn text_goes_to_the_clipboard_and_comes_back() {
-        // A window station has a clipboard of its own: the user's stays as it is. It opens for threads on its desktops.
+        // A window station has a clipboard of its own: the user's stays as it is. It opens for threads on its desktops, and
+        // one that an earlier run has left may be found again.
         const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
         let desktop = unsafe {
             let station = CreateWindowStationW(null(), 0, MAXIMUM_ALLOWED, null());
@@ -106,7 +112,11 @@ mod tests {
         };
         let enter = move || assert!(unsafe { SetThreadDesktop(desktop as _) } != 0);
         enter();
-        assert_eq!(read().as_deref(), Some(""), "nothing on it (a locked screen fails here)");
+        {
+            let _open = open().expect("Windows opens no clipboard while the screen is locked");
+            clipboard_win::empty().unwrap();
+        }
+        assert_eq!(read().as_deref(), Some(""), "nothing on it");
         for (text, back) in [("https://example.com/?room=\u{623f}\u{95f4}\u{1f3ae}", None), ("a\nb\r\nc\rd\n", Some("a\r\nb\r\nc\r\nd\r\n")), ("", None)] {
             assert!(write(text), "{text:?}");
             assert_eq!(read().as_deref(), Some(back.unwrap_or(text)));
@@ -115,7 +125,9 @@ mod tests {
         let ((opened, is_open), (done, wait)) = (channel(), channel::<()>());
         let other = thread::spawn(move || {
             enter();
-            let _open = open().unwrap();
+            // It is a window that has the clipboard open for itself, as other programs' do.
+            let window = unsafe { CreateWindowExW(0, w!("STATIC"), null(), 0, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null()) };
+            let _open = clipboard_win::Clipboard::new_for(window as _).unwrap();
             opened.send(()).unwrap();
             wait.recv().unwrap();
         });
