@@ -29,7 +29,7 @@ async function main(){
   panel.position.z=4;
   panel.castShadow=true;
   scene.add(mirror,sun,panel);
-  const opts={denoiser:"temporal",rayScale:0.5,reflectionSamples:1,aoSamples:0,
+  const opts={denoiser:"temporal",rayScale:0.5,shadowRayScale:0.5,reflectionSamples:1,aoSamples:0,
     diffuseSamples:0,lightRadius:0,shadowSamples:1,diagnostics:true} as const;
   const original=r.compileAsync;
   const rt=enableHybridRayTracing(r,opts);
