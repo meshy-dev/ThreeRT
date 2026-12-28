@@ -282,9 +282,8 @@ fn call_rt(c: Ctx, name: &str, now: f64) {
             eprintln!("[js] __rt.{name}: {e}");
         }
     }
-    #[cfg(feature = "v8")]
     if name == "frame" {
-        c.pump_platform();
+        jsc::chores(c);
     }
 }
 

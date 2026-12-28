@@ -293,6 +293,9 @@ fn call_rt(c: Ctx, name: &str, now: f64) {
             eprintln!("[js] __rt.{name}: {e}");
         }
     }
+    if name == "frame" {
+        jsc::chores(c);
+    }
 }
 
 fn dispatch_input(c: Ctx, kind: &str, payload: &serde_json::Value) {

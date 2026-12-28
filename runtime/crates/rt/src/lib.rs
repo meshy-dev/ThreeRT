@@ -321,6 +321,24 @@ mod tests {
         assert!(run_timers(c, 0.0).unwrap_err().contains("broken"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_page_hears_which_of_its_objects_are_gone() {
+        let cx = jsc::Context::new("finalizers");
+        let c = cx.ctx();
+        c.eval(
+            "gone = 0; registry = new FinalizationRegistry(() => { gone++; });
+             (() => { for (let i = 0; i < 1000; i++) registry.register({ i }, i); })();",
+            "page.js",
+        )
+        .unwrap();
+        jsc::collect(c);
+        assert_eq!(c.eval("gone", "page.js").unwrap().to_num(c), 0.0, "not within the call");
+        jsc::chores(c);
+        // The stack can still hold one or two of them.
+        assert!(c.eval("gone", "page.js").unwrap().to_num(c) > 900.0);
+    }
+
     #[test]
     fn teardown_discards_worker_payloads_and_preserves_host_work() {
         let page = page_sender();

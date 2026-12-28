@@ -69,6 +69,42 @@ pub fn limit_heap() {
     }
 }
 
+/// Lets the engine do what it has put off: tell the page which objects are gone (`FinalizationRegistry`, which is how GPU
+/// resources, canvases, images and sounds are given back) and free what a collection found dead. Call it after every frame,
+/// outside of any script. It does not wait. JavaScriptCore does this work from the WebKit run loop of its thread. On Apple's
+/// systems the loop of the app turns that one, and on Windows nobody else does.
+pub fn chores(c: Ctx) {
+    #[cfg(feature = "v8")]
+    c.pump_platform();
+    #[cfg(not(feature = "v8"))]
+    let _ = c;
+    #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
+    {
+        use std::ffi::{c_int, c_uint};
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetQueueStatus(flags: c_uint) -> u32;
+            fn PostQuitMessage(code: c_int);
+        }
+        unsafe extern "C" {
+            // `WTF::RunLoop::cycle`, which tools/windows-jsc.ts puts into the import library.
+            #[link_name = "?cycle@RunLoop@WTF@@SA?AW4CycleResult@12@I@Z"]
+            fn cycle(mode: c_uint) -> c_uint;
+        }
+        // Keys, mouse, raw input, touch and pen: `QS_INPUT`.
+        const INPUT: c_uint = 0x1c07;
+        // The loop also hands out what waits for the windows of this thread. A press on a title bar would then keep the page
+        // inside this call for as long as somebody moves the window, so input stays for the loop of the app. That one also
+        // needs the request to quit.
+        // SAFETY: runs what is due on this thread's own loop, and the other two take no pointers.
+        unsafe {
+            if GetQueueStatus(INPUT) >> 16 == 0 && cycle(0) != 0 {
+                PostQuitMessage(0);
+            }
+        }
+    }
+}
+
 /// Has what the page dropped collected. On Windows it is gone when this returns: JavaScriptCore frees large arrays from a
 /// timer of a run loop, which hosts there do not have. Elsewhere the engine is told to do it soon.
 pub fn collect(c: Ctx) {
