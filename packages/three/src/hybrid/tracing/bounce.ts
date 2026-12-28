@@ -130,7 +130,7 @@ export class BounceMaterials {
   /** Room for so many triangles, each with its normals, texture coordinates and vertex colours. */
   setReserve(triangles: number) {
     this.normals.reserve = triangles * 16;
-    this.corners.reserve = triangles * 32;
+    this.corners.reserve = triangles * 48;
   }
   private channels = false;
   private particles = false;

@@ -279,12 +279,12 @@ fn densityCode(q: vec2f) -> u32 {
   let cube = ratio*ratio*ratio;
   return u32(k) | (u32(octaves(cube*cube)) << 7u);
 }
-// The last word of encodeUV (surface.ts), from the pose.
+// The word after the coordinates of encodeUV (surface.ts), from the pose.
 fn tangent(at: u32, b: vec3f, c: vec3f) {
-  let uv = corners[at];
-  let st = unpack2x16float(uv.x);
-  let ab = unpack2x16float(uv.y) - st;
-  let ac = unpack2x16float(uv.z) - st;
+  let first = bitcast<vec4f>(corners[at]);
+  let last = corners[at+1u];
+  let ab = first.zw - first.xy;
+  let ac = bitcast<vec2f>(last.xy) - first.xy;
   let det = ab.x*ac.y - ab.y*ac.x;
   let t = (b*ac.y-c*ab.y)*sign(det);
   var oct = t.xy / max(abs(t.x)+abs(t.y)+abs(t.z),1e-30);
@@ -292,7 +292,7 @@ fn tangent(at: u32, b: vec3f, c: vec3f) {
   let axis = vec2u(round(127.0*(oct+1.0)));
   let n = cross(b,c);
   let q = (dot(c,c)*ab*ab - 2.0*dot(b,c)*ab*ac + dot(b,b)*ac*ac) / dot(n,n);
-  corners[at].w = axis.x | (axis.y << 8u) | (densityCode(q) << 16u) | select(0u,0x40000000u,det<0.0) | (uv.w & 0x80000000u);
+  corners[at+1u].z = axis.x | (axis.y << 8u) | (densityCode(q) << 16u) | select(0u,0x40000000u,det<0.0) | (last.z & 0x80000000u);
 }` : ""}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   let k = id.x;
@@ -317,23 +317,23 @@ fn tangent(at: u32, b: vec3f, c: vec3f) {
   ${colors ? `let color = colorRecord(ids);
   for (var i=2u; i<8u; i++) {
     if ((info.morphed & (1u<<i)) != 0u) {
-      corners[info.slots[i/4u][i%4u]-1u+k*countOneBits(i)] = color;
+      corners[info.slots[i/4u][i%4u]-1u+k*(countOneBits(i)+(i&1u))] = color;
     }
   }` : ""}
   ${uv ? `
   let base = info.slots[0];
-  if (base.y != 0u) { tangent(base.y-1u+k, b, c); }
-  if (base.w != 0u) { tangent(base.w+2u*k, b, c); }` : ""}
+  if (base.y != 0u) { tangent(base.y-1u+2u*k, b, c); }
+  if (base.w != 0u) { tangent(base.w+3u*k, b, c); }` : ""}
   ${wire ? `let edges = info.slots[1];
   if (edges.x != 0u) { updateEdges(edges.x-1u+k,b,c); }
   if (edges.y != 0u) {
-    ${uv ? "tangent(edges.y-1u+2u*k,b,c);" : ""}
-    updateEdges(edges.y+2u*k,b,c);
+    ${uv ? "tangent(edges.y-1u+3u*k,b,c);" : ""}
+    updateEdges(edges.y+1u+3u*k,b,c);
   }
   if (edges.z != 0u) { updateEdges(edges.z+2u*k,b,c); }
   if (edges.w != 0u) {
-    ${uv ? "tangent(edges.w+3u*k,b,c);" : ""}
-    updateEdges(edges.w+1u+3u*k,b,c);
+    ${uv ? "tangent(edges.w+4u*k,b,c);" : ""}
+    updateEdges(edges.w+2u+4u*k,b,c);
   }` : ""}
 }
 `);

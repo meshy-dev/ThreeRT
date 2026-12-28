@@ -55,7 +55,7 @@ fn spatiallyCovered(row: MaterialRow, triangle: u32, b: vec2f, p: vec3f, d: vec3
   let lens = max(length(params.worldFromClip[0].xyz)/size.x,length(params.worldFromClip[1].xyz)/size.y);
   let pixel = max(1e-8,2.0*lens*length(params.eye - p*params.perspective));
   ${corners ? `if ((bits & 128u) != 0u) {
-    let fields = u32(row.optics.x >= 0.0) + u32(row.optics.y < 0.0);
+    let fields = 2u*u32(row.optics.x >= 0.0) + u32(row.optics.y < 0.0);
     let start = u32(select(-1.0-row.optics.x,row.optics.x,row.optics.x >= 0.0));
     let packed = corners[start + (1u+fields)*triangle + fields];
     let x = unpack2x16float(packed.x);
@@ -111,7 +111,7 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel:
   let colored = row.optics.y < 0.0;
   let textured = row.optics.x >= 0.0;
   var at = u32(select(-1.0-row.optics.x, row.optics.x, textured)) +
-    (hit.copyOffset + triangle) * (select(1u, 2u, colored && textured)${spatial ? " + ((u32(row.inputs.w)>>7u)&1u)" : ""});
+    (hit.copyOffset + triangle) * (2u*u32(textured) + u32(colored)${spatial ? " + ((u32(row.inputs.w)>>7u)&1u)" : ""});
   let weights = vec3f(1.0-b.x-b.y, b);
   if (colored) {
     let packed = corners[at];
@@ -121,10 +121,10 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel:
     at += 1u;
   }
   if (textured) {
-    let uv = corners[at];
-    coords = unpack2x16float(uv.x) * weights.x + unpack2x16float(uv.y) * b.x + unpack2x16float(uv.z) * b.y;
+    let uv = surfaceUV(at, weights);
+    coords = uv.at;
     // As large as on a surface that faces the ray: a cutout keeps its detail at a flat angle.
-    let size = length(pixel[1]) * max(length(inverse[0]),max(length(inverse[1]),length(inverse[2]))) * uvDensity(uv.w);
+    let size = length(pixel[1]) * max(length(inverse[0]),max(length(inverse[1]),length(inverse[2]))) * uvDensity(uv.word);
     covers = mat2x2f(size.x,0,0,size.y);
   }` : ""}
   ${particles && corners ? "}" : ""}

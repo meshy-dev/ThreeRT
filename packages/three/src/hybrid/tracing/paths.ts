@@ -158,7 +158,14 @@ ${channels ? channelsWGSL : "fn setChannels(row: MaterialRow, tri: u32, b: vec2f
 ${mapsWGSL(textures, packed, channels, own.some(({ type }) => type === loadedMap), [..."0123"].filter(c => code.includes(`gatherAt${c}(`)))}
 ${cubeWGSL(cubes)}
 ${fieldsWGSL(own, code)}
-${uv ? `// How much of uv0 a unit of length of the object has, along u and along v (surface.ts).
+${uv ? `// UV0 on a triangle, and the word with its tangent and density (surface.ts).
+struct SurfaceUV { at: vec2f, word: u32 }
+fn surfaceUV(record: u32, weights: vec3f) -> SurfaceUV {
+  let first = bitcast<vec4f>(corners[record]);
+  let last = corners[record+1u];
+  return SurfaceUV(first.xy*weights.x + first.zw*weights.y + bitcast<vec2f>(last.xy)*weights.z, last.z);
+}
+// How much of uv0 a unit of length of the object has, along u and along v (surface.ts).
 fn uvDensity(word: u32) -> vec2f {
   let code = vec2f((vec2u(word) >> vec2u(16u,23u)) & vec2u(127u));
   let ratio = exp2((code.y-64.0)/12.0);

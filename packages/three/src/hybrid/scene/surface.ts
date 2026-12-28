@@ -9,10 +9,6 @@ import { floats, indices, type HitRecords } from "./records.ts";
 import { Rows } from "../graph/rows.ts";
 
 type UV = THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
-function halfPair(uv: UV, i: number) {
-  const pack = THREE.DataUtils.toHalfFloat;
-  return pack(uv.getX(i)) | (pack(uv.getY(i)) << 16);
-}
 
 const float = new Float32Array(1), bits = new Uint32Array(float.buffer);
 /** The exponent of a float has no rounding that another packer could do differently. */
@@ -30,10 +26,10 @@ function densityCode(u: number, v: number) {
   return k | octaves(cube * cube) << 7;
 }
 
-// 16 bytes per triangle only for textured or UV-driven surfaces: UV0 of the corners as half floats, then the tangent in
-// object space (octahedral, 8 bits each), the density of UV0 (14 bits), bit 30 for mirrored UV islands and bit 31 for a mesh
-// with tangents of its own. The deformation of a posed mesh (deform.ts) and native code (webgpu/src/ray/pack.rs) write the
-// same word, apart from the last bit.
+// 32 bytes per triangle only for textured or UV-driven surfaces: UV0 of the corners as the camera reads it, then in one word
+// the tangent in object space (octahedral, 8 bits each), the density of UV0 (14 bits), bit 30 for mirrored UV islands and
+// bit 31 for a mesh with tangents of its own. The last word is free. The deformation of a posed mesh (deform.ts) and native
+// code (webgpu/src/ray/pack.rs) write the same word, apart from the last bit.
 function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: Uint32Array, at: number, step: number,
     records?: HitRecords) {
   const p = g.getAttribute("position");
@@ -43,12 +39,13 @@ function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: U
     const position = floats(p), map = floats(uv), first = base ? floats(base) : null, ids = indices(g);
     if (position && map && first !== undefined && ids !== undefined &&
         records.uv(...position, ...map, first?.[0] ?? null, first?.[1] ?? 0, first?.[2] ?? 0, ids, count, data, at, step)) {
-      if (own) for (let i = 0; i < count; i += 3, at += step) data[at + 3] |= own;
+      if (own) for (let i = 0; i < count; i += 3, at += step) data[at + 6] |= own;
       return;
     }
   }
+  const numbers = new Float32Array(data.buffer, data.byteOffset, data.length);
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
-  for (let i = 0; i < count; i += 3) {
+  for (let i = 0; i < count; i += 3, at += step) {
     const x = index ? index[i] : i, y = index ? index[i+1] : i+1, z = index ? index[i+2] : i+2;
     const u = uv.getX(x), v = uv.getY(x);
     const dy = uv.getY(y) - v, dz = uv.getY(z) - v;
@@ -72,17 +69,20 @@ function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: U
       oy = (1 - Math.abs(ox)) * (oy < 0 ? -1 : 1);
       ox = fold * (ox < 0 ? -1 : 1);
     }
-    data[at++] = base ? halfPair(base, x) : 0;
-    data[at++] = base ? halfPair(base, y) : 0;
-    data[at++] = base ? halfPair(base, z) : 0;
-    data[at++] = Math.round(127 * (ox + 1)) | Math.round(127 * (oy + 1)) << 8 | density | (det < 0 ? 1 << 30 : 0) | own;
-    at += step - 4;
+    numbers[at] = base ? base.getX(x) : 0;
+    numbers[at+1] = base ? base.getY(x) : 0;
+    numbers[at+2] = base ? base.getX(y) : 0;
+    numbers[at+3] = base ? base.getY(y) : 0;
+    numbers[at+4] = base ? base.getX(z) : 0;
+    numbers[at+5] = base ? base.getY(z) : 0;
+    data[at+6] = Math.round(127 * (ox + 1)) | Math.round(127 * (oy + 1)) << 8 | density | (det < 0 ? 1 << 30 : 0) | own;
+    data[at+7] = 0;
   }
 }
 
 // Colour and UV data share the existing corner binding. A geometry may be
 // drawn by multiple materials, including ones that only need one attribute.
-// Each record is colour, UV+tangent, or both in that order. Both attributes
+// A triangle has 16 bytes of colour, 32 of UV+tangent, or both in that order. Both attributes
 // are interpolated in object space with the ray query's barycentric weights.
 function encodeColors(g: THREE.BufferGeometry, color: UV, data: Uint32Array, at: number, step: number, records?: HitRecords) {
   const index = g.index?.array;
@@ -205,7 +205,7 @@ export class HitCorners extends TriangleTable<CornerSlot> {
     const slots = this.slots[Number(!!uv) + 2*Number(colored) + 4*Number(wire) + (uv !== base ? 8*tangentChannel : 0)];
     const known = slots.get(g);
     if (known?.frame === this.frame) return known;
-    const stride = Number(!!uv) + Number(colored) + Number(wire);
+    const stride = 2*Number(!!uv) + Number(colored) + Number(wire);
     const b = this.claim(slots, g, (index?.count ?? p.count) / 3 * stride * copies);
     const u = uv && raw(uv), st0 = base && raw(base), c = color && raw(color), position = raw(p);
     if (b.base !== base || b.baseVersion !== st0?.version || st0?.usage === THREE.DynamicDrawUsage ||

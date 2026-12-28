@@ -362,6 +362,8 @@ The secondary shader omits unused standard map roles and shares the lookup when 
 
 A ray has no neighbors that tell how much of a texture its pixel covers, so the hit works that out. The two sides of the pixel start at the eye, turn with every reflection and grow with the whole way of the light. At the hit they are projected along the ray onto the triangle and then into its texture coordinates. `textureSampleGrad` does the rest: the level, the blend between two levels and the `anisotropy` of the texture are those of the hardware, as in the camera's view. A flat mirror shows a texture as sharp as the view itself does. A curved mirror or a rough surface spreads the light further, which this leaves out, so their textures are never blurrier than they should be.
 
+Rays read the texture coordinates of a mesh with the same 32 bits as the camera. A wall whose texture repeats hundreds of times looks the same in a mirror.
+
 How much of `uv` a unit of length of a triangle has stands next to its tangent, in bits that the record had to spare. It takes no memory of its own, and each triangle has its own number, so one mesh can mix large and small texels. It is there for skinned and morphed meshes too.
 
 The tables for `uv1` to `uv3` have two unused numbers for each vertex. They say where the vertex is, in 21 bits for each axis of the geometry, and the hit works out from the three corners how much of the texture a unit of length has. The places are those without a pose: a skinned or morphed triangle can turn as it likes, but if it also grows, the level is that of its size at rest. A particle has the size of its quad in a word that its record had to spare.

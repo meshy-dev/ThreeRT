@@ -435,7 +435,7 @@ test("a triangle's record has its corners' uv, the tangent, how dense the uv is,
     1,1,1, 0.25,1,0.5, 1,3,-2, 0,0,0, 1,0,0, 0,1,0, 0,0,0, 1,0,0, 2,0,0], 3));
   geometry.setAttribute("uv", new THREE.Float32BufferAttribute([0,0, 1,0, 0,1, 0,0, 0.5,0, 0,-8,
     0.25,0.5, 2,0.125, 0.75,0.875, 0.5,0.5, 0.5,0.5, 0.5,0.5, 0,0, 1,0, 0,1], 2));
-  const table = new HitCorners(), data = new Uint32Array(20);
+  const table = new HitCorners(), data = new Uint32Array(40);
   table.buffer = { size: 4096, destroy() {} } as GPUBuffer;
   const device = { queue: { writeBuffer(_: GPUBuffer, offset: number, src: Uint32Array, start: number, count: number) {
     data.set(src.subarray(start, start + count), offset / 4);
@@ -445,14 +445,14 @@ test("a triangle's record has its corners' uv, the tangent, how dense the uv is,
   table.layout(4096);
   table.upload(device);
   // (webgpu/src/ray/pack.rs has the same triangles and words.)
-  assert.deepEqual([...data], [
-    0x00000000, 0x00003c00, 0x3c000000, 0x20407ffe, 0x00000000, 0x00003800, 0xc8000000, 0x7244fe7f,
-    0x38003400, 0x30004000, 0x3b003a00, 0x1444ef29, 0x38003800, 0x38003800, 0x38003800, 0x00007f7f,
-    0x00000000, 0x00003c00, 0x3c000000, 0x00007ffe,
-  ]);
+  const st = geometry.getAttribute("uv").array, numbers = new Float32Array(data.buffer);
+  for (const [i, word] of [0x20407ffe, 0x7244fe7f, 0x1444ef29, 0x00007f7f, 0x00007ffe].entries()) {
+    assert.deepEqual([...numbers.slice(8*i, 8*i + 6)], [...st.slice(6*i, 6*i + 6)]);
+    assert.deepEqual([...data.slice(8*i + 6, 8*i + 8)], [word, 0]);
+  }
   // A quarter of the texture for a unit along u, and two of it along v: the larger one in quarters of an octave from 2^-16
   // on, and three octaves from u to v in twelfths, with 64 in the middle.
-  assert.deepEqual([data[7] >>> 16 & 127, data[7] >>> 23 & 127, data[7] >>> 30], [4 * (16 + 1), 64 + 12 * 3, 1]);
+  assert.deepEqual([data[14] >>> 16 & 127, data[14] >>> 23 & 127, data[14] >>> 30], [4 * (16 + 1), 64 + 12 * 3, 1]);
   // The last bit tells that the mesh has tangents of its own.
   const words = data.slice();
   geometry.setAttribute("tangent", new THREE.Float32BufferAttribute(new Float32Array(60), 4));
@@ -461,7 +461,7 @@ test("a triangle's record has its corners' uv, the tangent, how dense the uv is,
   table.add(geometry, true, false);
   table.layout(4096);
   table.upload(device);
-  assert.deepEqual([...data], [...words].map((w, i) => i % 4 === 3 ? (w | 1 << 31) >>> 0 : w));
+  assert.deepEqual([...data], [...words].map((w, i) => i % 8 === 6 ? (w | 1 << 31) >>> 0 : w));
   // The largest and the smallest density stand for those beyond them. Without uv there is none, and so no tangent.
   const place = geometry.getAttribute("position"), code = (scale: number) => {
     for (const [i, v] of [0,0,0, scale,0,0, 0,scale,0].entries()) place.array[i] = v;
@@ -470,7 +470,7 @@ test("a triangle's record has its corners' uv, the tangent, how dense the uv is,
     table.add(geometry, true, false, 1);
     table.layout(4096);
     table.upload(device);
-    return data[3] >>> 16 & 0x3fff;
+    return data[6] >>> 16 & 0x3fff;
   };
   assert.deepEqual([1e-9, 1e-5, 1, 1e5, 1e9].map(code), [127, 127, 64, 1, 1].map(k => 64 << 7 | k));
   geometry.setAttribute("uv1", geometry.getAttribute("uv")).deleteAttribute("uv");
@@ -764,24 +764,24 @@ test("hit corner layouts keep UV and tint flags independent and reuse static row
     const both = corners.add(g,true,true)!;
     assert.deepEqual([both.offset,both.textured,both.colored],[0,true,true]);
     assert.equal(corners.add(g,true,true),both);
-    assert.equal(corners.add(g,true,false)?.offset,4);
-    assert.equal(corners.add(g,false,true)?.offset,6);
+    assert.equal(corners.add(g,true,false)?.offset,6);
+    assert.equal(corners.add(g,false,true)?.offset,10);
     corners.layout(data.byteLength);
     return corners.upload(device);
   };
-  assert.equal(gather(),128);
+  assert.equal(gather(),192);
   assert.equal(gather(),0);
   assert.deepEqual([...data.slice(0,3)],[255,65280,16711680]);
-  assert.deepEqual([...data.slice(8,11)],[65280,16777215,16711680]);
-  assert.deepEqual(data.slice(4,8),data.slice(16,20));
-  assert.deepEqual(data.slice(12,16),data.slice(20,24));
-  assert.deepEqual(data.slice(0,4),data.slice(24,28));
-  assert.deepEqual(data.slice(8,12),data.slice(28,32));
+  assert.deepEqual([...data.slice(12,15)],[65280,16777215,16711680]);
+  assert.deepEqual(data.slice(4,12),data.slice(24,32));
+  assert.deepEqual(data.slice(16,24),data.slice(32,40));
+  assert.deepEqual(data.slice(0,4),data.slice(40,44));
+  assert.deepEqual(data.slice(12,16),data.slice(44,48));
   tint.setXYZ(0,0,1,1);
   tint.needsUpdate = true;
-  assert.equal(gather(),128);
+  assert.equal(gather(),192);
   assert.equal(data[0],0xffff00);
-  assert.equal(data[24],0xffff00);
+  assert.equal(data[40],0xffff00);
   assert.equal(gather(),0);
   g.deleteAttribute("uv");
   g.deleteAttribute("color");
