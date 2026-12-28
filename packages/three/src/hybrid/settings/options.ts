@@ -494,7 +494,7 @@ export function checkHybridOptions(options: RayTracingOptions) {
     throw new RangeError("proxyTolerance must be a finite nonnegative number");
   if (options.reserveTriangles !== undefined && !(Number.isInteger(options.reserveTriangles) && options.reserveTriangles >= 0))
     throw new RangeError("reserveTriangles must be a nonnegative integer");
-  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "volumetricFog", "materialBinning", "retainedPrepass", "visibleTriangles", "rayChunks", "nearLights", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass"] as const) {
+  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "materialBinning", "retainedPrepass", "visibleTriangles", "rayChunks", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass"] as const) {
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new TypeError(name + " must be a boolean");
   }
