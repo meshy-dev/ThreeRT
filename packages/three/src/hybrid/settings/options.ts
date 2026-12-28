@@ -148,7 +148,7 @@ export interface HybridOptions {
    * pixel, and the samples of a cell are spread over its pixels. */
   rayScale?: 1 | 0.5;
   /** Overrides relative to the primary view. Shadows and AO share one visibility mask, whose scale every quality preset
-   * sets: half for low, and full for the others. Sample counts are for each cell of the grid. */
+   * sets to 1. Sample counts are for each cell of the grid. */
   shadowRayScale?: 1 | 0.5;
   diffuseRayScale?: 1 | 0.5;
   reflectionRayScale?: 1 | 0.5;

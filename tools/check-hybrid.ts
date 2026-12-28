@@ -1729,14 +1729,14 @@ if (!log.includes("hardware ray queries: true")) {
     return stats;
   }
   // Pin the provider so these checks use the requested size on every adapter.
-  for (const [quality, scale, rays, shadowRays] of [["low", 0.5, 0.5, 0.5], ["medium", 2/3, 0.5, 1],
-    ["high", 0.87, 0.5, 1], ["ultra", 1, 1, 1]] as const) {
+  for (const [quality, scale, rays] of [["low", 0.5, 0.5], ["medium", 2/3, 0.5],
+    ["high", 0.87, 0.5], ["ultra", 1, 1]] as const) {
     const log = run(["--scene", "studio", "--live", "--frames", "2", "--quality", quality,
       "--upscaler", "temporal"], true);
     assert.partialDeepStrictEqual(readings(log).at(-1), {
       active: true, bounce: quality !== "low", upscaler: "temporal",
       renderWidth: Math.ceil(641*scale), renderHeight: Math.ceil(401*scale),
-      shadowRayWidth: Math.ceil(641*scale*shadowRays), shadowRayHeight: Math.ceil(401*scale*shadowRays),
+      shadowRayWidth: Math.ceil(641*scale), shadowRayHeight: Math.ceil(401*scale),
       ...quality !== "low" && { reflectionRayWidth: Math.ceil(641*scale*rays), reflectionRayHeight: Math.ceil(401*scale*rays) },
     });
   }

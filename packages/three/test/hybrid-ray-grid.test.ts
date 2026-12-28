@@ -9,13 +9,16 @@ test("per-effect grids inherit the profile and reject unsupported scales", () =>
       assert.throws(() => rayTracingOptions({ [key]: value }), new RegExp(key));
     }
   }
-  const base = rayTracingOptions({ quality: "low", rayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
+  const base = rayTracingOptions({ quality: "low", shadowRayScale: 0.5, diffuseSamples: 1, reflectionSamples: 1 });
   assert.deepEqual(planRayGrid(base), { shadow: 2, diffuse: 2, reflection: 2, receivers: 2, dispatch: 2, hasHalf: true, mixed: false });
   assert.deepEqual(planRayGrid({ ...base, reflectionRayScale: 1 }),
     { shadow: 2, diffuse: 2, reflection: 1, receivers: 1, dispatch: 1, hasHalf: true, mixed: true });
 });
 
 test("the shadow rays of a pixel stay its own when a game lowers the common ray scale", () => {
+  // Without rays for light there is a single grid, that of the shadows.
+  assert.deepEqual(planRayGrid(rayTracingOptions({ quality: "low", rayScale: 0.5 })),
+    { shadow: 1, diffuse: 1, reflection: 1, receivers: 1, dispatch: 1, hasHalf: false, mixed: false });
   for (const quality of ["medium", "high"] as const) {
     const pixels = { shadow: 1, diffuse: 2, reflection: 2, receivers: 2, dispatch: 1, hasHalf: true, mixed: true };
     assert.deepEqual(planRayGrid(rayTracingOptions({ quality })), pixels);
@@ -43,7 +46,7 @@ test("finer shadows leave the rays for reflections and diffuse light on their ow
 });
 
 test("inactive lobes cannot enlarge the dispatch or enable an extra resolve", () => {
-  const off = rayTracingOptions({ quality: "low", denoiser: "off", rayScale: 0.5, reflections: false, globalIllumination: false,
+  const off = rayTracingOptions({ quality: "low", denoiser: "off", shadowRayScale: 0.5, reflections: false, globalIllumination: false,
     reflectionRayScale: 1, diffuseRayScale: 1 });
   assert.equal(planRayGrid(off).dispatch, 2);
   assert.equal(planRayGrid(off).mixed, false);

@@ -10,11 +10,11 @@ test("the API, packaged games and native quality flags share one profile", () =>
   assert.deepEqual(rayTracingOptions(), rayTracingOptions({ quality: "high" }));
   assert.deepEqual(resolveLighting(host, {}), rayTracingOptions());
   assert.deepEqual(resolveLighting({ ...host, live: 0 }, {}), rayTracingOptions());
-  for (const [quality, counts, renderScale, rayScale, shadowGrid] of [
-    ["low", [2, 4, 0, 0, 1], 0.5, 0.5, 2],
-    ["medium", [1, 0, 2, 2, 1], 2/3, 0.5, 1],
-    ["high", [1, 0, 4, 4, 1], 0.87, 0.5, 1],
-    ["ultra", [4, 0, 8, 4, 2], 1, 1, 1],
+  for (const [quality, counts, renderScale, rayScale] of [
+    ["low", [1, 1, 0, 0, 1], 0.5, 0.5],
+    ["medium", [1, 0, 2, 2, 1], 2/3, 0.5],
+    ["high", [1, 0, 4, 4, 1], 0.87, 0.5],
+    ["ultra", [4, 0, 8, 4, 2], 1, 1],
   ] as const) {
     const settings = rayTracingOptions({ quality });
     assert.equal("quality" in settings, false);
@@ -22,7 +22,7 @@ test("the API, packaged games and native quality flags share one profile", () =>
       settings.reflectionSamples, settings.reflectionBounces], counts);
     assert.equal(settings.renderScale, renderScale);
     assert.equal(settings.rayScale, rayScale);
-    assert.equal(planRayGrid(settings).shadow, shadowGrid);
+    assert.equal(planRayGrid(settings).shadow, 1);
     assert.equal(settings.upscaler, "auto");
     assert.equal(settings.denoiser, "temporal");
     assert.deepEqual(resolveLighting(host, { quality }), settings);

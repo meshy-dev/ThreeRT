@@ -495,7 +495,7 @@ Reflections other than mirrors are averaged in a compressed range, scaled by `to
 
 ### Independent ray resolutions
 
-Each effect inherits `rayScale` unless its own scale is set. The presets [set that of the shadows](#quality-and-reconstruction). A joint denoiser gets full resolution for all of them. The CLI accepts the same values at build time and launch. This example keeps mirror detail while reducing the number of shadow, AO and diffuse receivers. With `medium` and `high`, a cell of four pixels has a single shadow ray for each light then, unless `shadowSamples` asks for more.
+Each effect inherits `rayScale` unless its own scale is set. The presets [set that of the shadows](#quality-and-reconstruction). A joint denoiser gets full resolution for all of them. The CLI accepts the same values at build time and launch. This example keeps mirror detail while reducing the number of shadow, AO and diffuse receivers. With `low`, `medium` and `high`, a cell of four pixels has a single shadow ray for each light then, unless `shadowSamples` asks for more.
 
 ```sh
 --shadow-ray-scale 0.5 --diffuse-ray-scale 0.5 --reflection-ray-scale 1
@@ -658,14 +658,14 @@ Call `await hybrid.readReflectionDebug(view)` after an active draw. The native e
 
 | Preset | Shadow / light | AO | Shadow and AO dimensions | Diffuse | Specular | Reflection segments | Ray dimensions | Render scale |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| low | 2 | 4 | ½ | 0 | 0 | 1 | ½ | ½ |
+| low | 1 | 1 | 1 | 0 | 0 | 1 | ½ | ½ |
 | medium | 1 | 2 | 1 | 2 | 2 | 1 | ½ | ⅔ |
 | high | 1 | 3 | 1 | 4 | 4 | 1 | ½ | 0.87 |
 | ultra | 4 | 24 | 1 | 8 | 4 | 2 | 1 | 1 |
 
-The four sample counts are rays per ray cell. At ray dimensions of ½ a cell covers four pixels of the primary view, and at 1 a cell is a pixel. An explicit count replaces that of the preset and is one for the same cells: with `medium`, `high` and `ultra`, `shadowSamples: 4` is four rays per light for every pixel. Every preset sets `shadowRayScale` itself, so an explicit `rayScale` changes the grid of diffuse light and reflections only.
+The four sample counts are rays per ray cell. At ray dimensions of ½ a cell covers four pixels of the primary view, and at 1 a cell is a pixel. An explicit count replaces that of the preset and is one for the same cells: `shadowSamples: 4` is four rays per light for every pixel. Every preset sets `shadowRayScale` itself, so an explicit `rayScale` changes the grid of diffuse light and reflections only.
 
-With `low`, four pixels share the shadow rays of one of them. On grass and leaves these four are often different blades, and their shadows flicker while the camera stands still. Where that shows, set `shadowRayScale: 1`: with its two rays per cell this costs four times as many shadow rays, and with `shadowSamples: 1` twice as many.
+With `shadowRayScale: 0.5` four pixels share the shadow rays of one of them, which saves most of their time. On grass and leaves these four are often different blades, and their shadows flicker while the camera stands still. Handhelds trace this way.
 
 ```ts
 import { rayTracingOptions, renderScales } from "@threert/three/hybrid";
