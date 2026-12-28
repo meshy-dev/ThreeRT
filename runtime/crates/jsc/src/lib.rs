@@ -80,11 +80,12 @@ pub fn chores(c: Ctx) {
     let _ = c;
     #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
     {
-        use std::ffi::{c_int, c_uint};
+        use std::ffi::{c_int, c_uint, c_void};
         #[link(name = "user32")]
         unsafe extern "system" {
             fn GetQueueStatus(flags: c_uint) -> u32;
             fn PostQuitMessage(code: c_int);
+            fn PeekMessageW(message: *mut c_void, window: *mut c_void, first: c_uint, last: c_uint, remove: c_uint) -> c_int;
         }
         unsafe extern "C" {
             // `WTF::RunLoop::cycle`, which tools/windows-jsc.ts puts into the import library.
@@ -97,18 +98,23 @@ pub fn chores(c: Ctx) {
         // thread too. A window that is in the middle of an event puts a repaint back, so that would never end. The request to
         // quit comes after what was posted and before repaints and timers, and it ends the call. Input stays for the loop of
         // the app: a press on a title bar would keep the page in here for as long as somebody moves the window.
-        // SAFETY: runs what is due on this thread's own loop, and the other two take no pointers.
+        // To the system the request still waits after that, and a loop that waits for messages would never rest. A look at
+        // what was posted settles it. (A look at everything would lose a repaint that somebody asked for.)
+        const POSTED: c_uint = 0x8 << 16;
+        let mut message = [0u64; 6]; // `MSG`
+        // SAFETY: runs what is due on this thread's own loop. The look takes nothing out and has room for a message.
         unsafe {
             if GetQueueStatus(INPUT) >> 16 == 0 {
                 PostQuitMessage(0);
                 cycle(0);
+                PeekMessageW(message.as_mut_ptr().cast(), std::ptr::null_mut(), 0, 0, POSTED);
             }
         }
     }
 }
 
 /// Has what the page dropped collected. On Windows it is gone when this returns: JavaScriptCore frees large arrays from a
-/// timer of a run loop, which hosts there do not have. Elsewhere the engine is told to do it soon.
+/// timer of its run loop, which waits for [`chores`]. Elsewhere the engine is told to do it soon.
 pub fn collect(c: Ctx) {
     #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
     {

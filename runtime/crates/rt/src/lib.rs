@@ -302,6 +302,8 @@ pub fn collect_garbage(c: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::ffi::{c_int, c_uint, c_void};
 
     #[test]
     fn what_a_timer_leaves_for_later_runs_before_the_next() {
@@ -324,6 +326,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_page_hears_which_of_its_objects_are_gone() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MsgWaitForMultipleObjectsEx(count: u32, handles: *const c_void, ms: u32, wake: u32, flags: u32) -> u32;
+        }
         let cx = jsc::Context::new("finalizers");
         let c = cx.ctx();
         c.eval(
@@ -337,13 +343,15 @@ mod tests {
         jsc::chores(c);
         // The stack can still hold one or two of them.
         assert!(c.eval("gone", "page.js").unwrap().to_num(c) > 900.0);
+        // SAFETY: waits for no handle, and not at all.
+        let waited = unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, 0x4ff, 4) };
+        assert_eq!(waited, 258, "the loop of the app can rest"); // `WAIT_TIMEOUT`
     }
 
     /// A window in the middle of an event cannot paint and asks for it again. That must not keep anybody waiting.
     #[cfg(windows)]
     #[test]
     fn a_window_that_waits_to_be_painted_goes_on_waiting() {
-        use std::ffi::{c_int, c_uint, c_void};
         use std::sync::atomic::{AtomicU32, Ordering};
         type Window = *mut c_void;
         #[link(name = "user32")]
