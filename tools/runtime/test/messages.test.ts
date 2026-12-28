@@ -112,6 +112,13 @@ test("what is handed over is named in a list, and to a window as the third argum
     const [a, b, c, d] = [1, 2, 3, 4].map(size => new ArrayBuffer(size)), { port1 } = new MessageChannel();
     postMessage(1, [a]); postMessage(1, { transfer: [b] }); port1.postMessage(1, new Set([c])); port1.postMessage(1, { transfer: [d] });
     say([a, b, c, d].map(bytes => bytes.byteLength));`), [[1, 0, 0, 0]]);
+  // What is neither a list nor options is refused, also when nothing is in it.
+  assert.deepEqual(await page(`
+    const { port1 } = new MessageChannel();
+    for (const v of ["", "abc", 0, null, {}, undefined]) say([
+      () => postMessage(1, "*", v), () => postMessage(1, { transfer: v }), () => port1.postMessage(1, { transfer: v }), () => structuredClone(1, { transfer: v }),
+      () => port1.postMessage(1, v), () => structuredClone(1, v)].map(f => fails(f).trim()).join());`),
+  [...Array(3).fill(Array(6).fill("TypeError").join()), ...Array(2).fill("TypeError,TypeError,TypeError,TypeError,fine,fine"), Array(6).fill("fine").join()]);
 });
 
 test("every open channel of a name hears the others, with a value of its own", async () => {
