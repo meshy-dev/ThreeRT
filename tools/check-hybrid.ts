@@ -668,6 +668,7 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("shadow-slots", /shadow slot checks passed/);
   compare("slots-motion-2", "slots-motion-3");
   equivalent("slots-motion-3", "slots-motion-5");
+  equivalent("slots-maps-true", "slots-maps-false");
   for (const count of [1, 4]) {
     const base = "slots-" + count + "-";
     for (const step of [0, 1, 2]) equivalent(base + "explicit-" + step, base + "uniform-" + step);
