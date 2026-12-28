@@ -475,7 +475,9 @@ Feedback uses the existing velocity and diffuse history alpha channels. The repr
 
 ### Rough reflections
 
-A wide lobe changes slowly across the picture, and above a roughness of 0.25 the diffuse rays sample it too. With diffuse rays and accumulated lighting history, `reflectionSamples` therefore falls from its full value at roughness 0.3 to a quarter at 0.4, and never below one. This holds in both sampling modes. The weights of the two kinds of rays follow their counts, so the brightness stays the same apart from the radiance limits. The count stays full without diffuse rays, with the `spatial` or `off` denoiser and with joint reconstruction.
+A wide lobe changes slowly across the picture, and above a roughness of 0.25 the diffuse rays sample it too. With diffuse rays and accumulated lighting history, `reflectionSamples` therefore falls from its full value at roughness 0.3 to a quarter at 0.4, and never below one. This holds in both sampling modes. The weights of the two kinds of rays follow their counts, so the brightness stays the same apart from the radiance limits. The count stays full with the `spatial` or `off` denoiser and with joint reconstruction.
+
+Without diffuse light, surfaces from a roughness of 0.4 on send no reflection rays and keep the environment. That is where the [probes](#screen-and-world-probes) take over with diffuse light. Indoors, nothing then hides the environment from a rough surface but the ambient occlusion. [`reflectionRoughness`](#large-scenes-on-mobile-gpus) moves the bound.
 
 ### Small sources in glossy reflections
 
@@ -729,7 +731,7 @@ The options below make a traced city fit into 33 ms on an Adreno 740. All are of
 | `visibleTriangles: "covered"` | A compute pass asks each triangle by itself and leaves out those seen from behind, out of the frame or between the samples of the picture. It needs no rays, so it also serves meshes that rays do not meet (`userData.threeRTTraced = false`) or that change their triangles from frame to frame, such as those of `StillScene`. |
 | `leanVaryings` | The camera pass works out velocity, normal and view direction in the fragment, from what the vertices hand over anyway. The image is the same. On by default with `visibleTriangles`. |
 | `raySpread: 1` | With fewer rays than pixels, a pixel takes its light from the 9 cells of rays around it instead of 25: 2.8 times less work, with more noise before the history averages it out. |
-| `reflectionRoughness` | Surfaces from this roughness on send no reflection rays, and no pass filters them. They keep the environment, or what `softRadiance` in the context of the pass says is around them. With fewer rays (`setRayShare`) the bound goes down with them: what is left goes to the smooth surfaces, where it is seen. |
+| `reflectionRoughness` | Surfaces from this roughness on send no reflection rays, and no pass filters them. 0.4 by default for [reflections without diffuse light](#rough-reflections). They keep the environment, or what `softRadiance` in the context of the pass says is around them. With fewer rays (`setRayShare`) the bound goes down with them: what is left goes to the smooth surfaces, where it is seen. |
 | `solidReflections` | Reflection rays take cut-outs and panes for solid. No candidates are tested, which is most of what a ray costs in a street with trees. |
 | `closedProxies` | Meshes that only rays see (`userData.threeRTTraced = "only"`) are closed: a ray leaves the one it starts in through a back face and does not count that as a hit. So a simplified street beside the drawn one does not shade it. |
 | `stillOcclusion` | For a scene whose light is known from a file ([docs/PREPARE.md](../docs/PREPARE.md)): occlusion rays look only for who moves through it, and find how much of the sky and of the lamps they take. A pixel with nobody near sends none. |

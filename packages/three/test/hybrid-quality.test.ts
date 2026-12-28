@@ -81,3 +81,18 @@ test("low can opt into either indirect effect and explicit disable wins over sam
   assert.equal(resolveLighting({ ...host, mode: "reflection" }, low).reflectionSamples, 2);
   assert.equal(resolveLighting({ ...host, mode: "indirect" }, low).diffuseSamples, 1);
 });
+
+test("without diffuse light, rough surfaces keep the environment instead of rays", () => {
+  const bound = (options: RayTracingOptions) => rayTracingOptions(options).reflectionRoughness;
+  for (const quality of ["medium", "high", "ultra"] as const) {
+    assert.equal(bound({ quality }), undefined);
+    assert.equal(bound({ quality, globalIllumination: false }), 0.4);
+    assert.equal(bound({ quality, diffuseSamples: 0 }), 0.4);
+    assert.equal(bound({ quality, globalIllumination: false, reflections: false }), undefined);
+  }
+  assert.equal(bound({ quality: "low" }), undefined);
+  assert.equal(bound({ quality: "low", reflections: true }), 0.4);
+  // What the application says itself holds.
+  assert.equal(bound({ globalIllumination: false, reflectionRoughness: 0.7 }), 0.7);
+  assert.equal(bound({ reflectionRoughness: 0.2 }), 0.2);
+});
