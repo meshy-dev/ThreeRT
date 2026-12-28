@@ -250,9 +250,10 @@ async function main() {
 
   // A mirror needs more detail than a cell holds. It still finds the bounced
   // light of what it shows, here a floor behind the camera without any lamp.
-  // (Without gloss. A cell only knows how much light arrives, and at such a flat angle it matters from where.)
+  // The room is grey: the reference ends after four segments, and in a bright room much light bounces on. It has no
+  // gloss, as a cell only knows how much light arrives, and at such a flat angle it matters from where.
   const hall = new T.Scene();
-  const shell = new T.Mesh(new T.BoxGeometry(8, 4, 8), new T.MeshPhysicalMaterial({ color: 0xbbbbbb, roughness: 1, specularIntensity: 0, side: T.DoubleSide }));
+  const shell = new T.Mesh(new T.BoxGeometry(8, 4, 8), new T.MeshPhysicalMaterial({ color: 0x888888, roughness: 1, specularIntensity: 0, side: T.DoubleSide }));
   shell.position.y = 2;
   shell.castShadow = shell.receiveShadow = true;
   const uplight = new T.SpotLight(0xffffff, 60, 0, 0.6, 0.3);
@@ -267,13 +268,13 @@ async function main() {
   visitor.lookAt(0, 1.2, -4);
   const behind: Box = [0.3, 0.45, 0.7, 0.6];
   const reflected = await reference(hall, visitor, behind);
-  check(mean(reflected) > 0.01, "dark reference " + reflected);
+  check(mean(reflected) > 0.005, "dark reference " + reflected);
   for (const [name, options] of Object.entries<HybridOptions>({
     mirror: {}, "mirror sorted": { materialBinning: true, samplingCounters: false }, "mirror half": { rayScale: 0.5 },
   })) {
     const variant = setup(hall, options);
     await variant.draw(visitor, 80);
-    near(name, await read(behind), reflected, 0.13);
+    near(name, await read(behind), reflected, 0.05);
     // Nothing but bounced light is left here, and it fades from cell to cell.
     uplight.intensity = 0;
     await variant.draw(visitor, 120);
