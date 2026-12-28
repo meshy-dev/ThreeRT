@@ -15,7 +15,7 @@ import type { ReflectionEmitters } from "./lights/emitter-sampling.ts";
 import type { ReflectionPass } from "./tracing/reflections.ts";
 import { type ParticlePass, particleDraw, type ParticleBatch, usesObject } from "./scene/particles.ts";
 import type { ParticleSet } from "./scene/particle-sets.ts";
-import { effectSettings, unmarkedParticles, type RayEffects } from "./scene/effects.ts";
+import { effectSettings, hasSettings, unmarkedParticles, type RayEffects } from "./scene/effects.ts";
 import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
 import type { Shader } from "./graph/shader.ts";
@@ -395,6 +395,9 @@ export class SceneDraws {
       }
       stats.skippedMeshes++;
     };
+    // The sprites with a material that share a batch. Once the first one has gone through the questions below, others with
+    // no settings of their own only have to join it.
+    const crowds = new Map<THREE.Material, THREE.Sprite[]>();
     scene.traverseVisible(o => {
       if (!preview && motion && o instanceof THREE.BundleGroup) motion.hasBundle = true;
       if (!o.layers.test(camera.layers)) {
@@ -417,6 +420,14 @@ export class SceneDraws {
         )
           inspector.other(o, "camera-layers");
         return;
+      }
+      const plain = o instanceof THREE.Sprite && o.count === 1 && !hasSettings(o);
+      if (plain) {
+        const crowd = crowds.get(o.material);
+        if (crowd) {
+          crowd.push(o);
+          return;
+        }
       }
       // Match the LOD the subsequent raster projection will select.
       if (!preview && o instanceof THREE.LOD && o.autoUpdate) o.update(camera);
@@ -472,7 +483,8 @@ export class SceneDraws {
           // Diagnostics have a row for each sprite.
           const joined = o instanceof THREE.Sprite && o.count === 1 &&
             particles.join(o, m, !this.mirrored(o, m), inspector ? o : m);
-          if (joined !== true) addEffect(o, joined || particles.add(o, m, settings));
+          if (!Array.isArray(joined)) addEffect(o, joined || particles.add(o, m, settings));
+          else if (plain && !inspector) crowds.set(m, joined);
           return;
         }
         const effect = !this.input.bounce
@@ -906,6 +918,7 @@ export class SceneDraws {
     if (batched && !mask) parts[0].vertex = undefined;
     /** Its objects have vertices of their own. */
     const apart = !!batched && !!parts[0].vertex && placedVertex(o, parts[0].vertex);
+    if (apart) hits.runs = true;
     // A receiver-only mesh still needs its deformed positions in the prepass.
     if (!mask && !motion && !parts[0].vertex) return;
     const track = !shadowOnly && !!motion && opaque && !!parts[0].vertex && (!batched || apart);
@@ -981,6 +994,7 @@ export class SceneDraws {
       const projection = compiled?.shadowVertex;
       const issue = deformationIssue(o, first, projection);
       const placed = !!projection && placedVertex(o, projection);
+      if (placed && batched) hits.runs = true;
       if (!same && !issue && projection && (!placed || rays.supportsSections)) {
         shadowVertex = projection;
         if (preview) {
@@ -1675,7 +1689,7 @@ export class SceneDraws {
     stats.instances++;
   }
 
-  /** The objects of a batch that have vertices of their own: one ray structure, with a section and a record for each. */
+  /** The objects of a batch that have vertices of their own: one ray structure, with a record for each. */
   private addObjects(view: View, { o, geometry, parts: [part], deformed, batched }: Drawn, placed: ObjectVertices,
       positions: GPUBuffer | null, indices: GPUBuffer | null, mask: number, key: number, indexVersion: number) {
     const { rays, motion, reflections } = this.input, { frame } = this, { hits, stats } = view;
@@ -1697,20 +1711,21 @@ export class SceneDraws {
       }
     }
     if (!positions) return -1;
-    const sections = placed.packets(shapes), count = sections.length / 3;
-    if (!count) return -1;
+    const { sections, runs, objects } = placed.packets(shapes, edits);
+    if (!objects.length) return -1;
     const slot = rays.add(key, positions, deformed!.total, deformed!.revision, indices, placed.indexCount,
       Uint32Array.BYTES_PER_ELEMENT, indexVersion, mask, world.elements, sections, true);
     if (hit) {
       const ids = reflections?.mode === "hit-reuse", row = hits.groupRow;
       hits.startGroup(slot);
       const state = [row, edits, layout.version, tint, tint?.version, ...hits.surface(hit, 0, decal, side, layer)];
-      if (placed.records.same(frame, state) && follows && !(ids && (!kept || history?.recolored))) hits.retainGroup(count);
-      else for (let i = 0; i < shapes.length; i++) {
-        const shape = shapes[i];
-        if (!shape) continue;
-        const first = shape.start / 3, data = hits.surface(hit, first, decal, side, layer, layout.starts[i] / 3 - first);
-        hits.add(data, slot, tint as THREE.InstancedBufferAttribute ?? undefined, i, ids ? history?.instances[i]?.id : undefined, true);
+      if (placed.records.same(frame, state) && follows && !(ids && (!kept || history?.recolored))) hits.retainGroup(runs.length / 2 + objects.length);
+      else {
+        hits.addRuns(runs);
+        for (const i of objects) {
+          const first = shapes[i]!.start / 3, data = hits.surface(hit, first, decal, side, layer, layout.starts[i] / 3 - first);
+          hits.add(data, slot, tint as THREE.InstancedBufferAttribute ?? undefined, i, ids ? history?.instances[i]?.id : undefined, true);
+        }
       }
     }
     if (history) motion!.place(history, 0, slot);

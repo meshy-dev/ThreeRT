@@ -7,7 +7,7 @@ import { gradientWGSL } from "../lights/environment.ts";
 import { fieldsWGSL, loadedMap, type Field } from "../scene/fields.ts";
 import { textureTable } from "../scene/surface.ts";
 import { diskWGSL } from "../lights/highlights.ts";
-import { hitRowsWGSL } from "../materials/hit-rows.ts";
+import { type Groups, hitRowsWGSL } from "../materials/hit-rows.ts";
 import { lightWalkWGSL } from "../lights/light-grid.ts";
 import { lightListsWGSL } from "../lights/light-table.ts";
 import { mediaWGSL } from "../materials/media.ts";
@@ -138,7 +138,7 @@ ${channels ? `fn mapPixel(slot: f32) -> mat2x2f { return channelPixel((u32(trans
 }
 
 /** The tables of the materials, for whatever a ray hits. `code` is that of the programs. */
-export const tablesWGSL = (code: string, textures: number | "table", packed: boolean, cubes: number, own: readonly Field[], uv: boolean, groups: boolean, extra: boolean, channels: boolean, sides: boolean, fades: boolean) => /* wgsl */ `
+export const tablesWGSL = (code: string, textures: number | "table", packed: boolean, cubes: number, own: readonly Field[], uv: boolean, groups: Groups, extra: boolean, channels: boolean, sides: boolean, fades: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups, fades)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}

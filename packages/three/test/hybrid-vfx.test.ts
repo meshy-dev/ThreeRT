@@ -68,7 +68,7 @@ test("single sprites with a material are one batch, unless their color asks for 
   };
   const all = [plain, placed, plain, placed, plain].map(sprite);
   const batches = () => [...p.joined()].map(({ sprite, batch }) => [sprite, ok(batch).count]);
-  for (const [i, o] of all.entries()) assert.equal(p.join(o, o.material, i === 4), true);
+  for (const [i, o] of all.entries()) assert.ok(p.join(o, o.material, i === 4));
   assert.deepEqual(batches(), [[all[0], 2], [all[4], 1], [all[1], 2]], "the last one is met by other rays");
   for (const { batch } of p.joined()) ok(batch).block = {} as never;
   p.end();
@@ -83,12 +83,12 @@ test("single sprites with a material are one batch, unless their color asks for 
   assert.ok(counts[0] && counts[2] === counts[0], "compiled once, not in every frame");
   // Each is a batch where diagnostics ask for a row of each.
   p.begin(scene, new T.PerspectiveCamera(), 0, 800, 480);
-  for (const o of all) assert.equal(p.join(o, o.material, false, o), true);
+  for (const o of all) assert.ok(p.join(o, o.material, false, o));
   assert.equal(batches().length, 5);
   const reads = new T.SpriteNodeMaterial();
   reads.positionNode = screenUV.xyx;
   const failed = p.join(sprite(reads), reads, false);
-  assert.ok(typeof failed === "object" && failed.slot === "positionNode");
+  assert.ok(failed && !Array.isArray(failed) && failed.slot === "positionNode");
   p.dispose();
 });
 
@@ -129,6 +129,13 @@ test("a sprite is uploaded with what its placement reads of it, and only after a
   assert.deepEqual(frame(), [3, 1]);
   material.rotation = 1;
   assert.deepEqual(frame(), [3, 1]);
+  // Each has values of its own next to those of the material.
+  sprites[2].center.set(0, 0.75);
+  assert.deepEqual(frame(), [3, 1]);
+  for (const [i, { center }] of sprites.entries()) {
+    const to = (i + 1) * (12 + own), values = written[0].slice(to - own, to).filter(Boolean).sort();
+    assert.deepEqual([...values], [center.x, center.y, material.rotation].filter(Boolean).sort());
+  }
   // The rows of the others stay as they are if the last one leaves.
   assert.deepEqual(frame(sprites.slice(0, 2)), [2, 0]);
   assert.deepEqual(frame(), [3, 0]);

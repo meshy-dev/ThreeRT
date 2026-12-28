@@ -151,6 +151,8 @@ export class BounceMaterials {
   private customBlending = false;
   /** The colours of a batch count as opacity too. Without one, the shaders are as if there were none. */
   fades = false;
+  /** Objects with one section can have a record each (`addRuns`). */
+  runs = false;
   private readonly seen = new Map<object,MaterialInfo>();
   /** For rays that shade what they hit. */
   private readonly lightLists?: LightLists;
@@ -277,7 +279,7 @@ export class BounceMaterials {
     this.coverageSlots.clear();
     this.coveragePrograms.clear();
     this.discards.clear();
-    this.solidCoverage = this.spatialCoverage = this.customBlending = this.fades = false;
+    this.solidCoverage = this.spatialCoverage = this.customBlending = this.fades = this.runs = false;
     this.volumeSlots.clear();
     this.volumeRows = 0;
     this.seen.clear();
@@ -921,6 +923,17 @@ export class BounceMaterials {
     this.rows.set(slot, this.pointer);
   }
 
+  /** After `startGroup`, for sections with triangles of several records: `runs` has for each section the number of its first
+   * record and how many triangles a record has. The records follow. */
+  addRuns(runs: Uint32Array) {
+    const first = this.parts + runs.length / 2;
+    for (let i = 0; i < runs.length; i += 2) {
+      this.pointer[8] = -1 - first - runs[i];
+      this.pointer[9] = runs[i + 1];
+      this.groups.set(this.parts++, this.pointer);
+    }
+  }
+
   /** Where the next record of a group goes. */
   get groupRow() { return this.parts; }
 
@@ -1045,7 +1058,7 @@ export class BounceMaterials {
       // With the radiance cache most rays need no shading, and the others would hold them up. Without it every hit is
       // shaded, which only pays off apart if the materials have programs.
       this.materialBinning = chooseBinning(this.sharesRadiance || this.functions.size > 0);
-    let layout = `${this.lightWriter.finiteLightSpecular},${this.materialBinning},${diffuseBounces},${reflected},${this.sharesRadiance},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.own.map(({ type, levels }) => type === "texture_3d<f32>" ? levels : type + levels).join("/")},${!!corners.bytes},${groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
+    let layout = `${this.lightWriter.finiteLightSpecular},${this.materialBinning},${diffuseBounces},${reflected},${this.sharesRadiance},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.own.map(({ type, levels }) => type === "texture_3d<f32>" ? levels : type + levels).join("/")},${!!corners.bytes},${groups && this.runs ? "runs" : groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
     if (this.volumeSlots.size === 1) {
       for (const s of this.volumeSlots) layout += "," + s;
     } else if (this.volumeSlots.size > 1) {
@@ -1076,7 +1089,7 @@ export class BounceMaterials {
     // Programs ask by themselves what a pixel covers of uv1 to uv3. (Some may belong to meshes out of view.)
     const code = Array.from(functions.programs).flatMap(fn => [fn.code, fn.helpers, fn.afterLighting, fn.directLighting]).join("\n");
     const sides = this.channels || code.includes("attributePixel("), tints = /\brayTint\b/.test(code);
-    const tables = tablesWGSL(code, textures.bindings, !!textures.packed, textures.cubes, textures.own, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
+    const tables = tablesWGSL(code, textures.bindings, !!textures.packed, textures.cubes, textures.own, !!corners.bytes, groups && this.runs ? "runs" : groups, !!attributes.bytes, this.channels, sides, this.fades);
     const inputs = (programs: { helpers: string }[]) => storageWGSL(this.storage.length) + inputsWGSL(
       programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides, tints);
     const masked = Array.from(functions.programs).filter(fn => this.coverageSlots.has(fn.slot));

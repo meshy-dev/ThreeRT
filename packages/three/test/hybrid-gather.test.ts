@@ -793,6 +793,46 @@ test("only rays for sharp reflections meet an effect that nobody marked", () => 
   mesh.geometry.dispose();
 });
 
+test("sprites with one material join each other, except for those with a setting of their own", t => {
+  const { scene, frame, input, draws } = fixture(), options: { effects: "marked" | "reflections" | "world" } = input;
+  const material = new T.SpriteMaterial(), sprites = Array.from({ length: 6 }, () => new T.Sprite(material));
+  scene.add(...sprites);
+  // (The batches are looked at in place of being computed.)
+  const { joined } = ParticlePass.prototype;
+  let found: number[] = [];
+  t.mock.method(ParticlePass.prototype, "joined", function (this: ParticlePass) {
+    found = [...joined.call(this)].map(({ batch }) => "reason" in batch ? -1 : batch.count);
+    return [];
+  });
+  /** How many sprites each batch has. */
+  const batches = () => {
+    assert.equal(frame().skippedMeshes, 0);
+    return found.sort();
+  };
+  options.effects = "reflections";
+  assert.deepEqual(batches(), [6]);
+  // Whether it is the first one or a later one that says so.
+  for (const i of [0, 3]) {
+    sprites[i].userData.threeRTEffect = true;
+    assert.deepEqual(batches(), [1, 5], `other rays meet sprite ${i}`);
+    sprites[i].userData.threeRTEffect = false;
+    assert.deepEqual(batches(), [5], `no ray meets sprite ${i}`);
+    sprites[i].userData = { threeRTComposite: true };
+    assert.deepEqual(batches(), [5], `sprite ${i} is an overlay`);
+    sprites[i].userData = {};
+  }
+  sprites[1].visible = false;
+  sprites[2].layers.set(3);
+  assert.deepEqual(batches(), [4]);
+  sprites[4].material = new T.SpriteMaterial();
+  assert.deepEqual(batches(), [1, 3]);
+  material.visible = false;
+  assert.deepEqual(batches(), [1]);
+  options.effects = "marked";
+  assert.deepEqual(batches(), []);
+  draws.dispose();
+});
+
 test("rays that cull are told which side of a mesh is drawn, whenever it changes", () => {
   const { scene, frame, draws, submitted } = fixture();
   const mat = new T.MeshStandardMaterial(), other = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), mat);
@@ -1915,15 +1955,15 @@ function programOf(t: TestContext, make: (gpu: GPUDevice) => ReturnType<typeof f
   return { ...f, ...of, ...gpu, material, frame, rows, sections, box, ball };
 }
 
-test("the objects of a batch with a vertex program are sections of one ray structure", t => {
+test("the objects of a batch with a vertex program are one ray structure, with a section for each size", t => {
   const f = programOf(t), { batch, box, ball, frame, rows, sections, motion } = f;
-  const places = [[0, box], [box, ball], [box + ball, box], [2 * box + ball, ball]];
+  const places = [[0, 2 * box], [2 * box, 2 * ball]];
   const first = frame();
   assert.equal(first.skippedMeshes, 0);
   assert.equal(first.triangles, 2 * (box + ball) / 3);
   assert.equal(f.submitted.length, 1);
   assert.deepEqual(sections(), places);
-  assert.deepEqual(rows.map(row => row[1]), [0, 1, 2, 3]);
+  assert.deepEqual(rows.map(row => row[1]), [0, 2, 1, 3]);
   // It moves with every change of the program, and may not be taken for the shared geometry.
   assert.equal(f.submitted[0][11], true);
   assert.ok(f.shaders.some(code => code.includes("fn objectOf(") && code.includes("vert.copy")));
@@ -1938,7 +1978,7 @@ test("the objects of a batch with a vertex program are sections of one ray struc
   const indices = () => [f.submitted[0][4], f.submitted[0][7]], before = indices();
   batch.setVisibleAt(1, false);
   assert.equal(frame().triangles, (2 * box + ball) / 3);
-  assert.deepEqual(sections(), places.filter((_, i) => i !== 1));
+  assert.deepEqual(sections(), [places[0], [2 * box + ball, ball]]);
   assert.deepEqual(rows.map(row => row[1]), [0, 2, 3]);
   assert.deepEqual(indices(), before);
   batch.setVisibleAt(1, true);
@@ -1948,11 +1988,11 @@ test("the objects of a batch with a vertex program are sections of one ray struc
   // Another shape moves the ones behind it.
   batch.setGeometryIdAt(0, f.shapes[1]);
   frame();
-  assert.deepEqual(sections(), [[0, ball], [ball, ball], [2 * ball, box], [2 * ball + box, ball]]);
+  assert.deepEqual(sections(), [[0, 3 * ball], [3 * ball, box]]);
   assert.ok(indices().some((v, i) => v !== before[i]));
   batch.deleteInstance(0);
   frame();
-  assert.deepEqual(sections(), [[0, ball], [ball, box], [ball + box, ball]]);
+  assert.deepEqual(sections(), [[0, 2 * ball], [2 * ball, box]]);
   assert.equal(motion.moving, 0);
 });
 

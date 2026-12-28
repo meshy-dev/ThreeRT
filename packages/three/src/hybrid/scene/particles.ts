@@ -429,6 +429,8 @@ export class ParticleBatch {
   private readonly inverse = new T.Matrix4();
   private readonly stamp: unknown[] = [];
   private data = new Float32Array(0);
+  /** The rows of the sprites before they are compared. */
+  private staged = new Float32Array(0);
   private bindings: GPUBuffer[] = [];
   private group?: GPUBindGroup;
   private kernel?: Kernel;
@@ -600,30 +602,31 @@ export class ParticleBatch {
   /** The rows of each sprite: its matrix, and what the placement reads of it and of its material. False without a change. */
   private arrange({ count, stride, own = 0 }: Layout, frame: NodeMaterialFrame) {
     const fn = this.plan.program.particle!, length = 4 * stride * count;
-    if (this.data.length < length) this.data = new Float32Array(2 * length);
-    const { data } = this, { fround } = Math;
-    let at = 0, changed = false, params: number[] | undefined;
-    const row = (x: number, y: number, z: number, w: number) => {
-      if (data[at] !== fround(x) || data[at + 1] !== fround(y) || data[at + 2] !== fround(z) || data[at + 3] !== fround(w)) {
-        data[at] = x;
-        data[at + 1] = y;
-        data[at + 2] = z;
-        data[at + 3] = w;
-        changed = true;
-      }
-      at += 4;
-    };
+    if (this.staged.length < length) {
+      this.data = new Float32Array(2 * length);
+      this.staged = new Float32Array(2 * length);
+    }
+    const { data: before, staged: now } = this;
+    let at = 0, params: number[] | undefined;
     for (const sprite of this.sprites!) {
       const m = sprite.matrixWorld.elements;
-      row(m[0], m[4], m[8], m[12]);
-      row(m[1], m[5], m[9], m[13]);
-      row(m[2], m[6], m[10], m[14]);
+      for (let r = 0; r < 3; r++, at += 4) {
+        now[at] = m[r];
+        now[at + 1] = m[r + 4];
+        now[at + 2] = m[r + 8];
+        now[at + 3] = m[r + 12];
+      }
       if (!own) continue;
       frame.object = sprite;
-      params = fn.params(frame, params);
-      for (let i = 0; i < 4 * own; i += 4) row(params[i], params[i + 1], params[i + 2], params[i + 3]);
+      params = fn.params(frame, params, !!params);
+      for (let i = 0; i < 4 * own; i++) now[at++] = params[i];
     }
-    return changed;
+    for (let i = 0; i < length; i++) if (now[i] !== before[i]) {
+      this.data = now;
+      this.staged = before;
+      return true;
+    }
+    return false;
   }
 
   /** Its triangles go into the vertices of a ray structure, from `start` on. */
@@ -724,9 +727,9 @@ export class ParticlePass {
     await Promise.all(jobs);
   }
 
-  /** Puts a sprite that is drawn once to the others with its material. False if it needs a batch of its own: its color
-   * depends on the object, or its material reads attributes. */
-  join(sprite: T.Sprite, material: T.Material, marked: boolean, key: T.Material | T.Sprite = material): Failure | boolean {
+  /** Puts a sprite that is drawn once to the others with its material, and returns all of them. False if it needs a batch
+   * of its own: its color depends on the object, or its material reads attributes. */
+  join(sprite: T.Sprite, material: T.Material, marked: boolean, key: T.Material | T.Sprite = material): Failure | T.Sprite[] | false {
     let pair = this.crowds.get(key);
     if (!pair) {
       const none = (): Crowd => ({ sprites: [], version: -1, frame: -1, alike: false });
@@ -741,8 +744,9 @@ export class ParticlePass {
       crowd.alike = !("reason" in plan) && !plan.inputs.length && !plan.program.perObject && !usesObject(plan.program);
     }
     if ("reason" in crowd.plan!) return crowd.plan;
-    if (crowd.alike) crowd.sprites.push(sprite);
-    return crowd.alike;
+    if (!crowd.alike) return false;
+    crowd.sprites.push(sprite);
+    return crowd.sprites;
   }
 
   /** The sprites that joined others, as batches. */

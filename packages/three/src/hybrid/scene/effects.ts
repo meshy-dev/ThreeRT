@@ -32,6 +32,11 @@ export function effectSettings(o: T.Object3D, m: T.Material, unmarked = 0): Hybr
   if (opt && typeof opt === "object" && !Array.isArray(opt)) return opt;
 }
 
+/** Whether an effect says something for itself, next to its material. */
+export function hasSettings({ userData: { threeRTEffect, threeRTComposite, threeRTVolume } }: T.Object3D) {
+  return threeRTEffect !== undefined || threeRTComposite !== undefined || threeRTVolume !== undefined;
+}
+
 export class RayEffects {
   private quad?: T.PlaneGeometry;
   private batches = new WeakMap<T.Points,T.InstancedMesh>();
