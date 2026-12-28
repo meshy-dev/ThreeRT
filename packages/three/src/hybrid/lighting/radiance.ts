@@ -14,9 +14,10 @@ const cells = 1 << 18;
 const threads = 64;
 // A part of the cells is renewed each frame. For the light that arrives a cell
 // traces a whole set of rays, for the light of the lamps one to its own surface.
-const gatherRays = 16;
 const gatherCells = 5120;
 const lampCells = 8192;
+/** Half of them where the picture sends half as well. The last turns of a cell and the cells beside it make up for that. */
+const gatherRaysOf = ({ grid }: ViewProgram) => grid.diffuse === 1 ? 16 : 8;
 const buckets = 16;
 // Rays of the picture come back to a cell within this time.
 const idleFrames = 16;
@@ -264,7 +265,7 @@ fn countLookup(found: bool) {${counted ? `
 `;
 };
 
-const passesWGSL = /* wgsl */ `
+const passesWGSL = (gatherRays: number) => /* wgsl */ `
 // The longer a cell waits the more urgent it is. A new one comes first.
 fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * waited)), ${buckets - 1}u); }
 
@@ -348,7 +349,7 @@ fn chooseCells(@builtin(global_invocation_id) gid: vec3u) {
   if (shaded.x <= ${idleFrames}u) { queueCell(i, 1u, shaded.z, ${lampCells}u, ${threads}u); }
 }
 
-// Sixteen rays leave noise, and a long memory would only hide a change. So
+// So few rays leave noise, and a long memory would only hide a change. So
 // cells share the light that arrives with those next to them on the same
 // plane, unless a wall stands between them. Outgoing light has the detail of
 // textures and shadows, and its cells take no part.
@@ -394,18 +395,20 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 /** The rays of the cells, and the passes that choose among them and share their light. */
-const cellRaysWGSL = (view: ViewProgram) => /* wgsl */ `
+const cellRaysWGSL = (view: ViewProgram) => {
+  const gatherRays = gatherRaysOf(view), rings = gatherRays / 4;
+  return /* wgsl */ `
 ${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}
-${passesWGSL}
+${passesWGSL(gatherRays)}
 fn countUpdate() { ${tally(!!view.counters?.sampling, "cacheUpdates")} }
 fn countCell() { ${tally(!!view.counters?.sampling, "cacheCells")} }
 fn packShare(v: vec3f) -> u32 { return pack4x8unorm(vec4f(sqrt(saturate(v)), 0.0)); }
 fn shareOf(v: u32) -> vec3f { let root = unpack4x8unorm(v).rgb; return root * root; }
 
-// The rays of the cells themselves. Sixteen spread evenly over the cosine lobe
+// The rays of the cells themselves. They spread evenly over the cosine lobe
 // and find light that is already in the cache wherever they can. A single short
 // one goes back to the surface of the cell and shades it.
 // A cell remembers five turns, and less where the turns are far apart. Light
@@ -458,7 +461,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let seen = (marks & KEEPS_DIRECT) != 0u;
     if (gathers) {
       let jitter = vec2f(vec2u(turn >> 4u, turn >> 18u) & vec2u(1023u)) / 1024.0;
-      let u = (vec2f(vec2u(ray % 4u, ray / 4u)) + jitter) / 4.0;
+      let u = (vec2f(vec2u(ray % ${rings}u, ray / ${rings}u)) + jitter) / vec2f(${rings}.0, 4.0);
       let phi = 2.0 * PI * u.y;
       d = basis(n) * vec3f(sqrt(u.x) * vec2f(cos(phi), sin(phi)), sqrt(max(0.0, 1.0 - u.x)));
       origin += n * params.normalBias;
@@ -491,3 +494,4 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   radiance.cells[slot].ages = (radiance.cells[slot].ages & 0x0f00ffffu) | (u32(dot(walls, vec4f(1.0, 2.0, 4.0, 8.0))) << 28u);
 }
 `;
+};
