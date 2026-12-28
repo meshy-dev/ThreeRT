@@ -285,7 +285,7 @@ var<private> uvAddress: u32;
 var<private> uvTriangle: u32;
 var<private> uvBary: vec2f;
 fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {
-  uvAddress = u32(row.inputs.x);
+  uvAddress = select(placeOf(row.inputs.x), 0u, isMarked(row.inputs.x));
   uvTriangle = u32(row.inputs.y)+tri;
   uvBary = b;
 }

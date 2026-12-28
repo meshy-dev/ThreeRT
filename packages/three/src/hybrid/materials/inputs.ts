@@ -138,7 +138,7 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
   let rough = row.geometry.z${maps & roughMap ? " * rg.g" : ""};
   let metal = row.albedo.w${maps & metalMap ? (maps & distinctMaps ? " * mapAt(row.maps.w, coords, true).b" : " * rg.b") : ""};
   var normal = i.n;
-  ${maps & normalMap ? `if (m.detail.z > 0.0 && row.optics.x >= 0.0) {
+  ${maps & normalMap ? `if (m.detail.z > 0.0 && !isMarked(row.optics.x)) {
     let tn = 2.0 * mapAt(m.detail.z, coords, true).rgb - 1.0;
     normal = select(mappedNormal(i, row, tn * vec3f(m.detail.xy,1.0)),
       unitOr(object_normal_matrix(i)*tn * select(1.0,-1.0,fromBehind(i)), i.n), m.filmMaps.w > 0.0);
@@ -162,10 +162,10 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   uvPixel = mat2x2f();
   var row = hit.row;
   var primitive = hit.triangle;${particles ? readParticle + /* wgsl */ `
-  if (row.inputs.x < 0.0) { primitive = hit.triangle % u32(row.inputs.z); }` : ""}
+  if (isMarked(row.inputs.x)) { primitive = hit.triangle % u32(row.inputs.z); }` : ""}
   let colored = row.optics.y < 0.0;
   let record = hit.copyOffset + primitive;
-  let tri = triangles[u32(row.geometry.x) + record];
+  let tri = triangles[placeOf(row.geometry.x) + record];
   let interpolated = unpack(tri.x) * (1.0-b.x-b.y) + unpack(tri.y)*b.x + unpack(tri.z)*b.y;
   rayNormal = interpolated;
   let frame = transpose(rayInverse);
@@ -183,12 +183,12 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   i.power = 1.0;
   i.bary = b;
   i.inst = hit.instance;
-  i.object = u32(row.inputs.x);
+  i.object = select(placeOf(row.inputs.x), 0u, isMarked(row.inputs.x));
   i.tri = u32(row.inputs.y) + primitive;
   ${particles ? /* wgsl */ `
-  if (row.inputs.x < 0.0) {
+  if (isMarked(row.inputs.x)) {
     let copy = hit.triangle / u32(row.inputs.z);
-    let address = u32(-1.0-row.inputs.x) + copy*(u32(row.inputs.y) >> 3u);
+    let address = placeOf(row.inputs.x) + copy*(u32(row.inputs.y) >> 3u);
     let center = triangles[address];
     i.op = bitcast<vec3f>(center.xyz);
     i.object = address+1u;
@@ -205,8 +205,8 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   // The colors of the vertices come on top of it below.
   rayTint = vec4f(select(row.albedo.xyz, row.emission.xyz, row.geometry.w > 0.5), ${fades ? "instanceOpacity(row)" : "1.0"});` : ""}
   ${uv ? `
-  let textured = row.optics.x >= 0.0;
-  var corner = u32(select(-1.0-row.optics.x, row.optics.x, textured)) +
+  let textured = !isMarked(row.optics.x);
+  var corner = placeOf(row.optics.x) +
     record * (2u*u32(textured) + u32(colored) + ((u32(row.inputs.w)>>7u)&1u));
   if (colored) {
     let packed = corners[corner];
@@ -243,7 +243,7 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
     i.t = x * unit;
     i.b = y * unit;
   }` : ""}
-  let coords = select(vec2f(0), vec2f(i.uv.x,1.0-i.uv.y), row.optics.x >= 0.0);
+  let coords = select(vec2f(i.uv.x,1.0-i.uv.y), vec2f(0), isMarked(row.optics.x));
   return ShadedHit(i,row,coords);
 }
 

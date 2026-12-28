@@ -55,8 +55,8 @@ fn spatiallyCovered(row: MaterialRow, triangle: u32, b: vec2f, p: vec3f, d: vec3
   let lens = max(length(params.worldFromClip[0].xyz)/size.x,length(params.worldFromClip[1].xyz)/size.y);
   let pixel = max(1e-8,2.0*lens*length(params.eye - p*params.perspective));
   ${corners ? `if ((bits & 128u) != 0u) {
-    let fields = 2u*u32(row.optics.x >= 0.0) + u32(row.optics.y < 0.0);
-    let start = u32(select(-1.0-row.optics.x,row.optics.x,row.optics.x >= 0.0));
+    let fields = 2u*u32(!isMarked(row.optics.x)) + u32(row.optics.y < 0.0);
+    let start = placeOf(row.optics.x);
     let packed = corners[start + (1u+fields)*triangle + fields];
     let x = unpack2x16float(packed.x);
     let y = unpack2x16float(packed.y);
@@ -94,7 +94,7 @@ fn customLayer(z: f32) -> bool { return ${customBlending ? "z >= 17.0" : "false"
 fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel: mat2x3f) -> vec4f {
   let row = hit.row;
   var triangle = hit.triangle;
-  ${particles && corners ? "if (row.inputs.x < 0.0 && row.inputs.z > 0.0) { triangle %= u32(row.inputs.z); }" : ""}
+  ${particles && corners ? "if (isMarked(row.inputs.x) && row.inputs.z > 0.0) { triangle %= u32(row.inputs.z); }" : ""}
   setChannels(row,triangle,b);
   var opacity = m.x;
   var coords = vec2f(0);
@@ -102,15 +102,15 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel:
   var covers = mat2x2f();${channels ? `
   // The size as below, instead of the sides at the surface that was read last.
   uvSize = length(pixel[1]) * max(length(inverse[0]),max(length(inverse[1]),length(inverse[2])));` : ""}
-  ${particles ? `if (row.inputs.x < 0.0 && row.inputs.z == 0.0) {
+  ${particles ? `if (isMarked(row.inputs.x) && row.inputs.z == 0.0) {
     coords = billboardUV(triangle,b);
     let size = length(pixel[1]) * particleDensity(row,triangle);
     covers = mat2x2f(size.x,0,0,size.y);
   }` + (corners ? " else {" : "") : ""}
   ${corners ? `
   let colored = row.optics.y < 0.0;
-  let textured = row.optics.x >= 0.0;
-  var at = u32(select(-1.0-row.optics.x, row.optics.x, textured)) +
+  let textured = !isMarked(row.optics.x);
+  var at = placeOf(row.optics.x) +
     (hit.copyOffset + triangle) * (2u*u32(textured) + u32(colored)${spatial ? " + ((u32(row.inputs.w)>>7u)&1u)" : ""});
   let weights = vec3f(1.0-b.x-b.y, b);
   if (colored) {

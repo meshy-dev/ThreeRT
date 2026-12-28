@@ -11,6 +11,7 @@ import { rayBudget, samplingWGSL, tally } from "../src/hybrid/view/sampling.ts";
 import { MotionTable } from "../src/hybrid/view/motion.ts";
 import { HitCorners } from "../src/hybrid/scene/surface.ts";
 import { Rows } from "../src/hybrid/graph/rows.ts";
+import { isMarked, placeOf } from "../src/hybrid/materials/hit-rows.ts";
 
 test("HDR history takes only the resolved linear beauty, regardless of depth or attachment order", () => {
   const target = new THREE.RenderTarget(16, 12, { type: THREE.HalfFloatType, count: 2, samples: 4,
@@ -898,6 +899,28 @@ test("triangle records survive traversal changes, binding pressure and skipped f
   submit(80);
   assert.equal(copied, 16);
   assert.deepEqual([0,1,2,3,4,5].map(i => gpu[i * 4]), [44,11,255,33,55,66]);
+});
+
+test("a row tells neighbouring records apart, however large the table is", () => {
+  const rows = new Rows(1);
+  const writes: Uint32Array[] = [];
+  rows.buffer = { size: 1 << 20 } as GPUBuffer;
+  const device = { queue: { writeBuffer(_: GPUBuffer, _at: number, src: Float32Array, start: number, count: number) {
+    writes.push(new Uint32Array(src.slice(start, start + count).buffer));
+  } } } as unknown as GPUDevice;
+  // A float ends to count one by one at 2 ** 24.
+  for (const record of [0, 1, 2 ** 24, 2 ** 24 + 1, 2 ** 28 - 2, 2 ** 28 - 1]) for (const mark of [false, true]) {
+    const place = placeOf(record, mark);
+    assert.ok(place >= 2 && Number.isFinite(place));
+    assert.equal(isMarked(place), mark);
+    writes.length = 0;
+    rows.begin();
+    rows.set(0, Float32Array.of(place));
+    rows.upload(device);
+    assert.equal(writes.length, 1, `${record} ${mark} is another value than the last`);
+    assert.equal(writes[0][0] & 0x1fffffff, record);
+  }
+  assert.equal(isMarked(0), false);
 });
 
 test("a newcomer takes the smallest gap that holds it, and nothing else moves", () => {

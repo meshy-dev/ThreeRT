@@ -11,6 +11,7 @@ import { GuidePipeline, NormalMaterials } from "../src/hybrid/raster/prepass.ts"
 import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
 import { compileNodeMaterial } from "../src/tsl.ts";
 import { hitModel } from "../src/hybrid/materials/models.ts";
+import { placeOf } from "../src/hybrid/materials/hit-rows.ts";
 import { ViewParams } from "../src/hybrid/view/view.ts";
 
 test("shadow graph ownership is local to a renderer and is released once per client",()=>{
@@ -126,7 +127,7 @@ test("alpha hash, coverage and wires opt into candidate queries and leave the pl
   hits.layout(1<<24);
   const row=hits.surface(part,1);
   assert.equal(row[23],128);
-  assert.equal(row[16],-2);
+  assert.equal(row[16],placeOf(1,true));
   hits.candidates=true;
   hits.assemble();
   assert.match(hits.coverage,/spatiallyCovered/);

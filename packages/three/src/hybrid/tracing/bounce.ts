@@ -11,6 +11,7 @@ import { pathsWGSL, shadeWGSL, tablesWGSL, type PathLayout } from "./paths.ts";
 import type { PathUse } from "../view/program.ts";
 import type { Decal } from "../scene/decals.ts";
 import { customBlendCode } from "../scene/blend.ts";
+import { isMarked, placeOf } from "../materials/hit-rows.ts";
 import { coverageWGSL, type ShadowTint } from "../materials/alpha.ts";
 import { transmits, nodeCoverage, cutout as hasCutout, type BlendLayer } from "../scene/sections.ts";
 import { problem, type HybridDraw, type HybridInspector, type HybridIssue } from "../materials/diagnostics.ts";
@@ -653,7 +654,7 @@ export class BounceMaterials {
       if (mat.color) mat.color.toArray(row);
       row[18] = customBlend ?? 0;
       row[12] = (cutout || mat.transparent || customBlend !== undefined) ? this.textures.add(mat.map) : 0;
-      row[16] = -1;
+      row[16] = placeOf(0, true);
       row[17] = index;
       row[23] = spatial;
       this.materials.set(index, props);
@@ -695,7 +696,7 @@ export class BounceMaterials {
       this.textures.add(fn?.used.includes("metalnessNode") ? null : mat.metalnessMap)
     );
     storeVec4(row, 16,
-      -1,
+      placeOf(0, true),
       index,
       fn?.used.includes("transmissionNode") ? 1 : mat.transmission ?? 0,
       Math.max(1.0001, mat.ior ?? 1.5)
@@ -781,9 +782,9 @@ export class BounceMaterials {
       this.particles = true;
       const normal = this.normals.particles(geometry,particles.count*particles.stride);
       particles.block = normal;
-      // A negative attribute address is the record width for an analytic
+      // A marked attribute address is the record width for an analytic
       // quad. Its UV and particle index come from the hardware primitive ID.
-      values[20] = -particles.stride;
+      values[20] = placeOf(particles.stride, true);
       values[21] = particles.plan.line ? 2 : Number(particles.plan.object instanceof THREE.Points);
       if (fn?.inputs.particleDepth) {
         this.soft = true;
@@ -907,9 +908,9 @@ export class BounceMaterials {
     const row = this.next;
     row.set(values);
     if (shadowReceiver) row[23] |= 512;
-    if (copies) row[20] = -1-copies.offset;
-    if (extra) { row[20] = 1+extra.offset; row[21] = firstTriangle; }
-    row[8] = normal ? normal.offset + firstTriangle + copyOffset : 0;
+    if (copies) row[20] = placeOf(copies.offset, true);
+    if (extra) { row[20] = placeOf(1 + extra.offset); row[21] = firstTriangle; }
+    row[8] = placeOf(normal ? normal.offset + firstTriangle + copyOffset : 0);
     if (decal) {
       // Projected hits have neither a motion identity nor glass optics.
       row[9] = decal.order;
@@ -919,9 +920,9 @@ export class BounceMaterials {
     if (layer === "custom") row[18] += side;
     else if (layer) row[18] = layerBase[layer] + side;
     if (attr) {
-      // The signs tag all three layouts without losing the zero offset.
+      // The mark and the sign tag all three layouts without losing the zero offset.
       const offset = attr.offset + (firstTriangle+copyOffset) * attr.stride;
-      row[16] = attr.textured ? offset : -1 - offset;
+      row[16] = placeOf(offset, !attr.textured);
       if (attr.colored) row[17] = -1 - row[17];
     }
     return row;
@@ -929,11 +930,11 @@ export class BounceMaterials {
 
   retain(slot: number) { this.rows.retain(slot); }
 
-  // A negative normal offset points at groupMaterials. A zero stride
+  // A marked normal offset points at groupMaterials. A zero stride
   // indexes by geometry. Full copies index by primitive, with a negative
   // stride when a single row can describe all their per-copy offsets.
   startGroup(slot: number, trianglesPerCopy = 0, shared = false) {
-    this.pointer[8] = -1 - this.parts;
+    this.pointer[8] = placeOf(this.parts, true);
     this.pointer[9] = shared ? -trianglesPerCopy : trianglesPerCopy;
     this.rows.set(slot, this.pointer);
   }
@@ -943,7 +944,7 @@ export class BounceMaterials {
   addRuns(runs: Uint32Array) {
     const first = this.parts + runs.length / 2;
     for (let i = 0; i < runs.length; i += 2) {
-      this.pointer[8] = -1 - first - runs[i];
+      this.pointer[8] = placeOf(first + runs[i], true);
       this.pointer[9] = runs[i + 1];
       this.groups.set(this.parts++, this.pointer);
     }
@@ -961,7 +962,7 @@ export class BounceMaterials {
   add(surface: Float32Array, slot: number, tint?: THREE.InstancedBufferAttribute, index = 0, id = 0, group = false) {
     const row = tint || id || index ? this.tinted : surface;
     if (row !== surface) row.set(surface);
-    if (row[20] >= 0) row[22] = index;
+    if (!isMarked(row[20])) row[22] = index;
     // Only the sign of geometry.y is needed for flat shading. For hit reuse
     // its magnitude identifies the exact same instance in the motion table.
     if (id) row[9] = surface[9] ? id : -id;

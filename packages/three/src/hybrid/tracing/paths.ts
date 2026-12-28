@@ -552,12 +552,12 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     rayInverse = hit.world_to_object;
     rayPixel = pixelFrom(start,d) * pixelGrowth(walked + hit.t);
     ${soft ? "var" : "let"} h = readSurface(resolved, hit.barycentrics, p, d, step+1u);
-    ${soft ? "if (row.inputs.x < 0.0 && (u32(row.inputs.y) & 4u) != 0u) { h.input.power = nextOpaqueDistance(p,d); }" : ""}
+    ${soft ? "if (isMarked(row.inputs.x) && (u32(row.inputs.y) & 4u) != 0u) { h.input.power = nextOpaqueDistance(p,d); }" : ""}
     let ng = h.input.ng;
     let props = properties[u32(select(row.optics.y, -1.0-row.optics.y, row.optics.y < 0.0))];
     ${sharesRadiance ? `// A mesh that only shows its back is turned round for the rays, unless its rows are a group's (gather.ts).
     let hides = u32(props.bump.w) >> 1u;
-    let kept = hides == 2u && (DRAWN_SIDES == 0u || materials[hit.instance_custom_data].geometry.x < 0.0);
+    let kept = hides == 2u && (DRAWN_SIDES == 0u || isMarked(materials[hit.instance_custom_data].geometry.x));
     if (stops && row.optics.z <= 0.0 && hides != 0u && hit.front_face == kept) {
       pathBehind = true;
       break;

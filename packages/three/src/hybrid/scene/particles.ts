@@ -373,7 +373,7 @@ fn billboardUV(triangle: u32, b: vec2f) -> vec2f {
 }
 // How much of its texture a quad has in a unit of length.
 fn particleDensity(row: MaterialRow, triangle: u32) -> vec2f {
-  return unpack2x16float(triangles[u32(row.geometry.x) + (triangle/2u)*u32(-row.inputs.x) + 1u].w);
+  return unpack2x16float(triangles[placeOf(row.geometry.x) + (triangle/2u)*placeOf(row.inputs.x) + 1u].w);
 }
 `;
 
@@ -386,8 +386,8 @@ ${lineHit}
 `;
 
 export const readParticle = /* wgsl */ `
-  if (row.inputs.x < 0.0 && row.inputs.z == 0.0) {
-    let address = u32(row.geometry.x) + (primitive/2u)*u32(-row.inputs.x);
+  if (isMarked(row.inputs.x) && row.inputs.z == 0.0) {
+    let address = placeOf(row.geometry.x) + (primitive/2u)*placeOf(row.inputs.x);
     let center = triangles[address];
     let axes = triangles[address+1u];
     let st = billboardUV(primitive,b);
