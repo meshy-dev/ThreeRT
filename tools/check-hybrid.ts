@@ -1644,7 +1644,7 @@ if (!log.includes("hardware ray queries: true")) {
   }
   console.log("[hybrid] Native bundle and direct G-buffer images match for", prepassFrames, "frames");
 
-  // The GPU places copies, where it can write into the ray scene. Nothing of it is to be seen.
+  // The GPU places copies. Nothing of it is to be seen.
   {
     const source = join(out, "test/swaying-copies.js"), swayFrames = 40, images: Buffer[][] = [];
     writeFileSync(source, await bundleHybridEntry(join(root, "webgpu/tests/entries/swaying-copies.ts"), { defaults: { quality: "medium", ...exact } }));
@@ -1658,7 +1658,7 @@ if (!log.includes("hardware ray queries: true")) {
       // In the last of these frames a copy appears among a hundred that move. The host has to submit all of them for it.
       const log = run(["--script", source, "--frames", "27", "--cpu-profile"], true, env);
       const { rayRetainedUpdates } = JSON.parse([...log.matchAll(/\[cpu-profile\] (\{[^\n]+\})/g)].at(-1)![1]);
-      assert.equal(rayRetainedUpdates, placing && process.platform !== "darwin" ? 105 : 6);
+      assert.equal(rayRetainedUpdates, placing ? 105 : 6);
     }
     // A shader rounds the pose of a copy whose parent is turned in another way, and a history keeps that for a while.
     for (const [i, host] of images[0].entries()) {

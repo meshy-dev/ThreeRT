@@ -1,5 +1,6 @@
 //! Runs `placing.wgsl` over the copies of `world::placed`, on the way to the ray scene and to the rows of the view.
 use crate::world::{PrimitiveId, RetainedWorld};
+use threert_rt_scene::InstanceLayout;
 use wgpu::BufferUsages as U;
 
 /// No row.
@@ -40,18 +41,24 @@ impl Recorder<'_> {
 }
 
 impl Placing {
+    /// For a device that lets shaders place instances.
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::with(device, InstanceLayout::of(device).unwrap_or(InstanceLayout::ROWS))
+    }
+
+    fn with(device: &wgpu::Device, layout: InstanceLayout) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("placing"),
             source: wgpu::ShaderSource::Wgsl(include_str!("placing.wgsl").into()),
         });
+        let constants = [("stride", layout.stride.into()), ("columns", f64::from(u8::from(layout.columns)))];
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
                 cache: None,
             })
         };
@@ -167,12 +174,12 @@ mod tests {
             let [mut host, mut wood] = [0; 2].map(|_| Wood::new(&parent(0.), &poses(0., far)));
             host.frame(SYNC_RAY_BATCH, &parent(1.), &poses(1., far), None);
             wood.frame(SYNC_PLACE, &parent(1.), &poses(1., far), None);
-            let mut placing = Placing::new(device);
+            let mut placing = Placing::with(device, InstanceLayout::ROWS);
             assert_eq!(wood.world.placed().copies(), COUNT - 1);
 
             let make = |size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
             let size = 2 * COUNT as u64 * 64;
-            let instances = make(size, U::STORAGE | U::COPY_SRC);
+            let [instances, columns] = [0; 2].map(|_| make(size * 2, U::STORAGE | U::COPY_SRC));
             let movement = make(size * 2, U::STORAGE | U::COPY_SRC);
             let movers = make(2 * COUNT as u64 * 4, U::STORAGE | U::COPY_SRC);
             let mut writes = crate::Writes::default();
@@ -181,7 +188,9 @@ mod tests {
             let (first, again) = (3, 3 + COUNT as u32);
             placing.place(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &instances);
             placing.follow(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &[[wood.id.0, first], [wood.id.0, again]], &movement, Some(&movers));
-            let data = read(&gpu, encoder, &mut writes, &[&instances, &movement, &movers]);
+            // The same for a device that has the poses in columns.
+            Placing::with(device, InstanceLayout::COLUMNS).place(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &columns);
+            let data = read(&gpu, encoder, &mut writes, &[&instances, &movement, &movers, &columns]);
             let row = |of: usize, at: usize| <[f32; 12]>::try_from(&data[of][at * 16..at * 16 + 12]).unwrap();
             let mut worst = [0f32; 2];
             for (i, known) in host.records().iter().enumerate() {
@@ -194,6 +203,8 @@ mod tests {
                 let slot = wood.slots[i] as usize;
                 assert_eq!((data[2][slot], data[2][slot + 1]), ((first as usize + i + 1) as f32, 0.));
                 let pose = row(0, slot);
+                let other = &data[3][18 * slot..][..18];
+                assert!((0..12).all(|k| other[k / 4 + k % 4 * 3] == pose[k]) && other[12..] == [0.; 6]);
                 let at = [pose[3], pose[7], pose[11]];
                 for r in 0..3 {
                     for c in 0..4 { worst[0] = worst[0].max((pose[4 * r + c] - known.world_3x4[4 * r + c]).abs()); }
@@ -226,7 +237,7 @@ mod tests {
             all
         };
         for size in [1e-16f32, 1., -1e16] {
-            let (mut wood, mut placing) = (Wood::new(&here, &sized(size, 1.)), Placing::new(device));
+            let (mut wood, mut placing) = (Wood::new(&here, &sized(size, 1.)), Placing::with(device, InstanceLayout::ROWS));
             let mut frame = |x: f32| {
                 let n = wood.frame(SYNC_PLACE, &here, &sized(size, x), None) & 0xffff;
                 let (mut writes, mut encoder) = (crate::Writes::default(), device.create_command_encoder(&Default::default()));

@@ -2,7 +2,7 @@
 //! current geometries and one TLAS. Both are built on the same queue, from the
 //! same buffers, as the page's draws.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use threert_rt_scene::{BuildMode, Faces, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
+use threert_rt_scene::{BuildMode, Faces, InstanceLayout, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 
 use crate::res::{MapState, Res, Slab};
 use crate::{Gpu, State, encode_writes, frame_encoder};
@@ -756,7 +756,7 @@ pub(crate) fn build(
 
 /// Whether the GPU can place copies by itself.
 pub(crate) fn can_place(device: &wgpu::Device) -> bool {
-    RayScene::can_be_placed(device) && std::env::var("THREERT_RT_PLACING").as_deref() != Ok("0")
+    InstanceLayout::of(device).is_some() && std::env::var("THREERT_RT_PLACING").as_deref() != Ok("0")
 }
 
 /// Writes how far the copies came that the GPU places. `rows` has pairs of a batch and its first row in `movement`.

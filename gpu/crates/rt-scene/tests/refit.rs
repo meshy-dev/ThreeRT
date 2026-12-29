@@ -4,7 +4,7 @@ mod common;
 
 use BuildMode::{Build, Update};
 use threert_gpu::GpuContext;
-use threert_rt_scene::{BuildMode, Faces, MeshUsage, RayScene, TriangleBuffers, TriangleMesh};
+use threert_rt_scene::{BuildMode, Faces, InstanceLayout, MeshUsage, RayScene, TriangleBuffers, TriangleMesh};
 use wgpu::AccelerationStructureFlags as Flags;
 
 const WORLD: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
@@ -436,15 +436,16 @@ fn culling_rays_meet_the_chosen_side_of_an_instance() {
 /// Records a pass that moves the instance in `slot` to `x`.
 fn place(gpu: &GpuContext, e: &mut wgpu::CommandEncoder, scene: &RayScene, slot: u32, x: f32) {
     let d = &gpu.device;
+    let InstanceLayout { stride, columns } = InstanceLayout::of(d).unwrap();
+    let pose: [f32; 12] = if columns { [1., 0., 0., 0., 1., 0., 0., 0., 1., x, 0., 0.] } else { [1., 0., 0., x, 0., 1., 0., 0., 0., 0., 1., 0.] };
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(format!(r#"
-        @group(0) @binding(0) var<storage, read_write> instances: array<array<vec4f, 4>>;
+        @group(0) @binding(0) var<storage, read_write> instances: array<f32>;
         @compute @workgroup_size(1) fn place() {{
-            instances[{slot}][0] = vec4f(1, 0, 0, {x:?});
-            instances[{slot}][1] = vec4f(0, 1, 0, 0);
-            instances[{slot}][2] = vec4f(0, 0, 1, 0);
-        }}"#).into()),
+            var pose = array<f32, 12>({});
+            for (var i = 0u; i < 12u; i++) {{ instances[{slot}u * {stride}u + i] = pose[i]; }}
+        }}"#, pose.map(|v| format!("{v:?}")).join(", ")).into()),
     });
     let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
@@ -468,7 +469,7 @@ fn place(gpu: &GpuContext, e: &mut wgpu::CommandEncoder, scene: &RayScene, slot:
 #[test]
 fn rays_find_an_instance_where_a_shader_has_put_it() {
     let Some(gpu) = common::gpu() else { return };
-    if !RayScene::can_be_placed(&gpu.device) { return }
+    if InstanceLayout::of(&gpu.device).is_none() { return }
     let at = |x| {
         let mut pose = WORLD;
         pose[3] = x;

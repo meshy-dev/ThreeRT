@@ -224,34 +224,49 @@ pub struct RayScene {
     old: Cell<Option<Tlas>>,
 }
 
-/// The bytes of an instance in [`RayScene::instances`]: three rows of its pose, and 16 bytes that are none of a shader's
-/// business.
-pub const INSTANCE_BYTES: u64 = 64;
+/// How a device keeps what is in [`RayScene::instances`]. An instance begins with its pose, twelve numbers, and the rest is
+/// none of a shader's business.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstanceLayout {
+    /// The numbers of four bytes from one instance to the next.
+    pub stride: u32,
+    /// The pose is four columns of three numbers, and not three rows of four.
+    pub columns: bool,
+}
+
+impl InstanceLayout {
+    pub const ROWS: Self = Self { stride: 16, columns: false };
+    pub const COLUMNS: Self = Self { stride: 18, columns: true };
+
+    /// `None`: shaders cannot place the instances.
+    pub fn of(device: &Device) -> Option<Self> {
+        match device.adapter_info().backend {
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 => Some(Self::ROWS),
+            wgpu::Backend::Metal => Some(Self::COLUMNS),
+            _ => None,
+        }
+    }
+}
 
 impl RayScene {
     pub fn new(device: &Device, capacity: u32, flags: Flags) -> Self {
-        Self::with(device, capacity, flags, false)
+        Self::with(device, capacity, flags, None)
     }
 
-    /// Of [`Self::new_placeable`]. (Metal has the pose in columns.)
-    pub fn can_be_placed(device: &Device) -> bool {
-        matches!(device.adapter_info().backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
-    }
-
-    /// A shader can write the poses of its instances into [`Self::instances`].
+    /// A shader can write the poses of its instances into [`Self::instances`], if the device has an [`InstanceLayout`].
     pub fn new_placeable(device: &Device, capacity: u32, flags: Flags) -> Self {
-        Self::with(device, capacity, flags, true)
+        Self::with(device, capacity, flags, InstanceLayout::of(device))
     }
 
-    fn with(device: &Device, capacity: u32, flags: Flags, placeable: bool) -> Self {
+    fn with(device: &Device, capacity: u32, flags: Flags, placeable: Option<InstanceLayout>) -> Self {
         let max_instances = capacity.max(1);
         let desc = wgpu::CreateTlasDescriptor { label: Some("ThreeRT scene"), max_instances, flags, update_mode: Mode::Build };
         #[cfg(not(target_arch = "wasm32"))]
-        if placeable {
+        if let Some(layout) = placeable {
             use wgpu::BufferUsages as U;
             let instances = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ThreeRT instances"),
-                size: u64::from(max_instances) * INSTANCE_BYTES,
+                size: u64::from(max_instances) * u64::from(layout.stride) * 4,
                 usage: U::TLAS_INPUT | U::COPY_DST | U::COPY_SRC | U::STORAGE,
                 mapped_at_creation: false,
             });
@@ -266,8 +281,7 @@ impl RayScene {
         self.instances.is_some()
     }
 
-    /// The instances by slot, [`INSTANCE_BYTES`] each, for a pass of `encoder` that places some of them. Only of a
-    /// placeable one.
+    /// The instances by slot, for a pass of `encoder` that places some of them. Only of a placeable one.
     pub fn instances(&self, encoder: &mut wgpu::CommandEncoder) -> Option<&Buffer> {
         self.carry(encoder);
         self.instances.as_ref()
@@ -302,7 +316,7 @@ impl RayScene {
         if capacity as usize <= self.capacity() {
             return false;
         }
-        let mut next = Self::with(device, capacity, self.flags, self.instances.is_some());
+        let mut next = Self::with(device, capacity, self.flags, self.instances.as_ref().and_then(|_| InstanceLayout::of(device)));
         for (i, instance) in self.top.get().iter().enumerate() {
             if let Some(instance) = instance {
                 next.top[i] = Some(instance.clone());
