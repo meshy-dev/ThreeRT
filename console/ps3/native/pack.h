@@ -4,7 +4,7 @@
 #define THREERT_PACK_H
 #include <stdint.h>
 
-#define PACK_MAGIC 0x52504b38u   // RPK8
+#define PACK_MAGIC 0x52504b3bu   // RPK;
 enum {
   PACK_TEXTURES = 0x54455853,   // TEXS pack_texture[]
   PACK_TEXELS = 0x5445584c,     // TEXL, video memory
@@ -46,9 +46,13 @@ typedef struct pack_texture {
 // name cheaper programs for level PACK_FAR_LEVEL on: FAR without local lights,
 // FAR_LIT with up to three. MIRROR_LIT is to MIRROR what FAR_LIT is to FAR.
 // The MATTE ones take the place of the first three in a frame without a mirror.
+// ABOVE draws what a node keeps from the ground into a picture of that from above, where the app says with `p_over0` to
+// `p_over2` (console/still/app/materials.ts), and what stands still in that takes its NEAR program, or without a mirror
+// NEAR_DRY. What stands still where the sun's maps have ended takes BEYOND, or without a mirror BEYOND_DRY;
+// and what is farther than a relief shows, PACK_RELIEF metres, takes FLAT, or without a mirror FLAT_DRY.
 // A part that something hides for the most (`under`, PACK_BURIED) comes after the others and is drawn as from afar: the
 // RSX would shade all of it, for the little that shows between what lies on top.
-enum { PACK_FORWARD, PACK_FORWARD_1, PACK_FORWARD_3, PACK_MATTE, PACK_MATTE_1, PACK_MATTE_3, PACK_FAR, PACK_FAR_LIT, PACK_MIRROR, PACK_MIRROR_LIT, PACK_DEPTH, PACK_PASSES };
+enum { PACK_FORWARD, PACK_FORWARD_1, PACK_FORWARD_3, PACK_MATTE, PACK_MATTE_1, PACK_MATTE_3, PACK_FAR, PACK_FAR_LIT, PACK_MIRROR, PACK_MIRROR_LIT, PACK_DEPTH, PACK_ABOVE, PACK_NEAR, PACK_NEAR_DRY, PACK_BEYOND, PACK_BEYOND_DRY, PACK_FLAT, PACK_FLAT_DRY, PACK_PASSES };
 enum {
   PACK_TWO_SIDED = 1, PACK_BLEND = 2, PACK_ADD = 4, PACK_NO_DEPTH_WRITE = 8,
   PACK_ALPHA_TEST = 16, PACK_NO_PREPASS = 32, PACK_OFFSET = 64, PACK_NO_SHADOW = 256,
@@ -57,6 +61,7 @@ enum {
   PACK_SKY = 128,
   // With BLEND: the program has multiplied its colour with its alpha already.
   PACK_PREMULTIPLIED = 512,
+  PACK_WET = 1024,                      // there only while something mirrors
 };
 typedef struct pack_material {
   char name[24];
@@ -66,10 +71,15 @@ typedef struct pack_material {
   uint32_t layout;
 } pack_material;
 
-// The place comes first in every vertex, as int16.
-typedef struct pack_attribute { uint8_t index, offset, size, type; } pack_attribute;
-typedef struct pack_layout { uint32_t count, stride; pack_attribute attribute[12]; } pack_layout;
+// The place comes first in every vertex, as int16. Something that bends has a row
+// of `posed` bytes for each vertex in each of its poses, with its place and where it
+// faces, apart from what stays the same. Its programs read up to four of those at
+// once: `key` says which of them an attribute is from, from 1, and 0 is the vertex's own.
+typedef struct pack_attribute { uint8_t index, key, offset, size, type, pad[3]; } pack_attribute;
+typedef struct pack_layout { uint32_t count, stride, posed; pack_attribute attribute[12]; } pack_layout;
 
+// Some texels of a map a few metres wide share a pixel there.
+#define PACK_RELIEF 24.0f
 enum { PACK_LEVELS = 8, PACK_FAR_LEVEL = 4, PACK_BURIED = 192 };
 typedef struct pack_part {
   float center[3], unit;               // positions are origin + int16 * unit
@@ -86,6 +96,9 @@ typedef struct pack_part {
   // that moves vertices is for parts with none.
   struct { uint32_t first, count, clusters; } level[PACK_LEVELS];
   float origin[3];                     // the center too, or common to neighbours so that their edges meet
+  // Of something that bends: bytes from its vertices to its first pose, that
+  // follows them, and from one pose to the next. A node says which of them.
+  uint32_t poses, pose;
 } pack_part;
 
 // A still scene that was prepared once for all devices (packages/three/src/prepare)

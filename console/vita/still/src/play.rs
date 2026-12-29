@@ -62,6 +62,14 @@ unsafe extern "C" fn __wrap_vita2d_init_advanced(bytes: u32) -> i32 {
     g::vita2d_init_advanced_with_msaa(bytes, COVERAGE.gxm() as _)
 }
 
+/// The colours of a picture on the panel at a few places, each frame at others: the processor reads that memory slowly.
+unsafe fn glance(picture: *const u32, frame: u32) -> impl Iterator<Item = [u8; 3]> {
+    threert_still::Meter::places([960, 544], frame as usize).map(move |[x, y]| {
+        let [r, g, b, _] = picture.add(y * 960 + x).read_volatile().to_le_bytes();
+        [r, g, b]
+    })
+}
+
 unsafe fn clocks() -> [i32; 4] {
     v::scePowerSetArmClockFrequency(444);
     v::scePowerSetBusClockFrequency(222);
@@ -78,9 +86,7 @@ fn pad() -> Pad {
     let raw = input::read();
     // Around its middle a stick is never quite still.
     let axis = |n: u8| Some((n as f32 - 127.5) / 127.5).filter(|v| v.abs() > 0.2).unwrap_or(0.);
-    // The one shoulder button on each side counts as the lower one too.
-    let buttons = raw.buttons | (raw.buttons & 0x300) << 2;
-    Pad { buttons, sticks: [axis(raw.lx), axis(raw.ly), axis(raw.rx), axis(raw.ry)] }
+    Pad { buttons: raw.buttons, sticks: [axis(raw.lx), axis(raw.ly), axis(raw.rx), axis(raw.ry)] }
 }
 
 pub unsafe fn run() {
@@ -93,7 +99,7 @@ pub unsafe fn run() {
         input::init();
         usb::phase(host, "script");
         let calls = Calls { boot: aot_boot, frame: aot_frame, idle: aot_idle };
-        let script = Script::start(calls, crate::data::FILES, stack).map_err(|e| e.to_string())?;
+        let script = Script::start(calls, crate::data::FILES, stack, Vec::new()).map_err(|e| e.to_string())?;
         let scene = Scene::load(|stage, done| {
             usb::phase(host, stage);
             notice(&format!("{stage}   {:.0} %", done * 100.));
@@ -119,6 +125,9 @@ pub unsafe fn run() {
     host.engine["totalTriangles"] = json!(scene.still.triangles());
     let (mut meter, mut refreshes, mut last_picture) = (Meter::new(), RefreshCounter::default(), std::ptr::null_mut());
     let mut before = now_us();
+    let mut busy = [0; 2];
+    // Of the picture that the panel shows once the queue is empty. The menu is no part of the scene.
+    let mut number = None;
     loop {
         let start = now_us();
         let mut dt = ((start - before) as f32 * 1e-6).clamp(0.001, 0.085);
@@ -149,7 +158,13 @@ pub unsafe fn run() {
         let ready = ready.and_then(|()| scene.look(&app.borrow().shot, dt, still));
         let advanced = now_us();
         let menu = host.menu.visible;
+        scene.without.clone_from(&control.without);
         let ready = ready.and_then(|()| scene.reflect(&app.borrow()));
+        let finished = || {
+            g::sceGxmFinish(g::vita2d_get_context());
+            now_us()
+        };
+        let mirrored = if control.timed { finished() } else { 0 };
         if menu || ready.is_err() {
             graphics::begin_frame(0xff201a12);
         } else {
@@ -169,6 +184,9 @@ pub unsafe fn run() {
             g::vita2d_end_drawing();
         }
         let recorded = now_us();
+        if control.timed {
+            busy = [busy[0] + mirrored - advanced, busy[1] + finished() - recorded];
+        }
         // While the GPU works, and before the wait for the panel.
         script.rest();
         let rested = now_us();
@@ -179,6 +197,10 @@ pub unsafe fn run() {
         let stamp = DISPLAY_US.swap(0, Ordering::AcqRel);
         let flipped = stamp != 0 && rc == 0 && known && shown.base != last_picture;
         last_picture = shown.base;
+        if let Some(number) = number.filter(|_| flipped) {
+            app.borrow_mut().see(number, glance(shown.base.cast(), frame));
+        }
+        number = (!shell).then(|| app.borrow().number);
         let refresh = refreshes.observe(DISPLAY_REFRESH.load(Ordering::Relaxed) as u16);
         let end = if stamp != 0 { stamp } else { now_us() };
         frame = frame.wrapping_add(1);
@@ -203,6 +225,9 @@ pub unsafe fn run() {
             });
         }
         if frame < 4 || frame % 10 == 0 {
+            if control.timed {
+                host.engine["gpuUs"] = json!(std::mem::take(&mut busy).map(|us| us / 10));
+            }
             let shot = app.borrow().shot;
             host.engine["pose"] = json!({"eye": shot.eye, "forward": shot.forward, "fov": shot.fov});
             host.engine["batch"] = json!({"calls": scene.paint.work[0], "triangles": scene.paint.work[1], "listed": scene.listed(), "mirrored": scene.mirrored(), "missed": scene.missed});

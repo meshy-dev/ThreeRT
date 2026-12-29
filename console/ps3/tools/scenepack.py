@@ -7,14 +7,14 @@ import struct
 
 import numpy as np
 
-MAGIC = 0x52504B38
+MAGIC = 0x52504B3B
 PAGE = 65536
 LEVELS = 8
 BONES = 60
 CLUSTER = 84                        # triangles, so one command draws one
-PASSES = ("forward", "forward1", "forward3", "matte", "matte1", "matte3", "far", "farlit", "mirror", "mirrorlit", "depth")
+PASSES = ("forward", "forward1", "forward3", "matte", "matte1", "matte3", "far", "farlit", "mirror", "mirrorlit", "depth", "above", "near", "neardry", "beyond", "beyonddry", "flat", "flatdry")
 FLAGS = {"two_sided": 1, "blend": 2, "add": 4, "no_depth_write": 8, "alpha_test": 16,
-         "no_prepass": 32, "offset": 64, "sky": 128, "no_shadow": 256, "premultiplied": 512}
+         "no_prepass": 32, "offset": 64, "sky": 128, "no_shadow": 256, "premultiplied": 512, "wet": 1024}
 # GCM codes. LINEAR marks an image stored row by row; the rest is in Morton order.
 RGB565, ARGB8, DXT1, DXT23, DXT45, B8, G8B8 = 4, 5, 6, 7, 8, 1, 11
 LINEAR = 0x20
@@ -162,12 +162,13 @@ class Pack:
         self.texture_ids[label] = len(self.textures) - 1
         return self.texture_ids[label]
 
-    def layout(self, label, stride, attributes):
-        """attributes: (register, offset, size, type)"""
-        raw = struct.pack(">2I", len(attributes), stride)
-        for register, offset, size, kind in attributes:
-            raw += struct.pack(">4B", register, offset, size, TYPES[kind])
-        self.layouts.append(raw.ljust(8 + 12 * 4, b"\0"))
+    def layout(self, label, stride, attributes, posed=0):
+        """attributes: (register, offset, size, type), and for what is in one of the four poses that a program reads which one, from 1.
+        `posed`: bytes that a vertex has in each."""
+        raw = struct.pack(">3I", len(attributes), stride, posed)
+        for register, offset, size, kind, *key in attributes:
+            raw += struct.pack(">5B3x", register, *(key or [0]), offset, size, TYPES[kind])
+        self.layouts.append(raw.ljust(12 + 12 * 8, b"\0"))
         self.layout_ids[label] = len(self.layouts) - 1
 
     def material(self, label, layout, programs, textures=(), flags=()):
@@ -203,15 +204,16 @@ class Pack:
         self.cluster_count += len(records) // 16
         return at
 
-    def part(self, center, unit, half, material, vertices, levels, lights=(), value=(0, 0, 0, 0), origin=None, under=0):
+    def part(self, center, unit, half, material, vertices, levels, lights=(), value=(0, 0, 0, 0), origin=None, under=0, poses=(0, 0)):
         """levels: (first, count) for distances of 0, 4, 8, 16...; the last one repeats.
         A third number is the first of the clusters its triangles are in. The places
-        count from `origin`, or from the middle of the box."""
+        count from `origin`, or from the middle of the box. `poses`: bytes from its vertices to the first of its poses, that were
+        added right after them, and from one to the next."""
         lights = [*(list(lights) + [255] * 3)[:3], under]
         levels = [(*level, 0xFFFFFFFF)[:3] for level in levels]
         levels += [levels[-1]] * (LEVELS - len(levels))
-        self.parts.append(struct.pack(">3ff3f4f2I4B24I3f", *center, unit, *half, *value, material,
-                                      vertices, *lights, *(v for level in levels for v in level), *(center if origin is None else origin)))
+        self.parts.append(struct.pack(">3ff3f4f2I4B24I3f2I", *center, unit, *half, *value, material,
+                                      vertices, *lights, *(v for level in levels for v in level), *(center if origin is None else origin), *poses))
         return len(self.parts) - 1
 
     def model(self, label, first, count, radius, poses=None):

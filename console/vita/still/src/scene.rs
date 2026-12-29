@@ -9,13 +9,15 @@ use pocket_vita_gxm::{
     target::{ColorFormat, Depth, Msaa, Target},
 };
 use std::{collections::HashMap, ptr, sync::Arc};
-use threert_still::{App, Bodies, Choice, Eye, Key, List, Lists, Look, Moving, Shot, Still, Vec3, View, VIEWS};
+use threert_still::{corners, letters, Above, App, Bodies, Choice, Dome, Eye, Key, List, Lists, Look, Moving, Shot, Still, Vec3, View, ABOVE, FAR, FLAT, HOURS, LETTER, VIEWS, WORDS};
 use vita2d_sys as g;
 
 pub const COVERAGE: Msaa = Msaa::X2;
 pub const SCREEN: [f32; 2] = [960., 544.];
 /// The picture of what wet ground mirrors.
 const MIRROR: [u32; 2] = [480, 272];
+/// And the two that become what a rough film shows of it, each drawn from the one before with the program of its name.
+const SOFT: [(&str, [u32; 2]); 2] = [("small", [120, 68]), ("soft", [96, 54])];
 /// Places around the camera whose lists are in memory, and pictures that the GPU still draws.
 const PLACES: usize = 8;
 const LATE: usize = 3;
@@ -28,16 +30,27 @@ fn sub(a: Vec3, b: Vec3) -> Vec3 {
 fn length(a: Vec3) -> f32 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
 }
+/// Two triangles of four corners.
+fn square() -> Vec<u8> {
+    [0u16, 1, 2, 2, 1, 3].iter().flat_map(|n| n.to_le_bytes()).collect()
+}
 unsafe fn put(arena: &mut Arena, bytes: &[u8]) -> Result<*const u8, String> {
     let at = arena.alloc(bytes.len(), 16)?;
     ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
     Ok(at)
 }
 
-/// How something is drawn: the programs for the view, for that while nothing mirrors, and for the mirror, and its map.
+/// How something is drawn: its program in each kind of picture, and its map.
 struct Dress {
-    programs: [Option<usize>; 3],
+    /// In each kind of picture, for each of `HOURS`.
+    programs: [[Option<usize>; HOURS.len()]; 6],
     map: Option<g::SceGxmTexture>,
+}
+impl Dress {
+    /// All of its programs read the same vertices.
+    fn any(&self) -> usize {
+        self.programs.iter().flatten().flatten().next().copied().unwrap_or(0)
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Pass {
@@ -45,6 +58,19 @@ enum Pass {
     View,
     Dry,
     Mirror,
+    /// What bodies keep from the ground, from above; and ground that is in that, as in `View` and in `Dry`.
+    Above,
+    Near,
+    NearDry,
+}
+/// What one reads over the picture.
+struct Words {
+    program: usize,
+    map: g::SceGxmTexture,
+    /// Memory for the letters of so many pictures, as the GPU still draws the last ones.
+    vertices: [*mut u8; LATE + 1],
+    indices: *const u8,
+    bytes: Vec<u8>,
 }
 /// What shows in the view, or in the mirror.
 #[derive(Default)]
@@ -69,14 +95,27 @@ pub struct Scene {
     materials: Vec<Dress>,
     /// The vertices and the indices of each block.
     blocks: Vec<[*const u8; 2]>,
-    sky: ([usize; 2], Mesh),
+    /// The programs with the sun and without, of the view and of the mirror.
+    sky: ([[usize; 2]; 2], Mesh, Dome),
     /// Where the picture of the mirror goes; for a scene where nothing gets wet there is none.
     mirror: Option<Target>,
+    /// The same for `SOFT`, with the program of each, and four corners.
+    soft: Option<([(Target, usize); 2], Mesh)>,
+    /// The same for what bodies keep from the ground, for a scene where something moves.
+    over: Option<Target>,
+    above: Above,
+    /// All of that picture, for a program of a body: nothing there clears a picture.
+    sheet: (usize, Mesh),
+    /// For an app that has some.
+    words: Option<Words>,
+    /// The middle of each block, and half of its size.
+    boxes: Vec<[Vec3; 2]>,
     /// What moves: its models, how each mesh is drawn, and where all of it is for the GPU.
     bodies: Bodies,
     dressed: Vec<Dress>,
     models: *const u8,
     node: [Slot<4>; 4],
+    poses: Slot<4>,
     moving: Vec<Moving>,
     lists: Lists,
     indices: Vec<*const u8>,
@@ -90,13 +129,15 @@ pub struct Scene {
     speed: Vec3,
     /// Pictures that had to be chosen here, for want of a list.
     pub missed: u32,
+    /// What a test leaves out (usb.rs).
+    pub without: Vec<String>,
 }
 impl Scene {
     pub unsafe fn load(mut progress: impl FnMut(&str, f32)) -> Result<Self, String> {
         progress("programs", 0.02);
         let patcher = Patcher::new(512 * 1024, 256 * 1024, 256 * 1024)?;
         let (mut vram, mut main) = (Arena::new(Kind::Cdram, 2 << 20), Arena::new(Kind::Main, 1 << 20));
-        let mut paint = Paint::load(&patcher, &asset("programs.bin")?, |name| if name.ends_with(".m") { Msaa::None } else { COVERAGE })?;
+        let mut paint = Paint::load(&patcher, &asset("programs.bin")?, |name| if name == "shade" || SOFT.iter().any(|(soft, _)| *soft == name) || name.split('.').any(|part| part == "m" || part == "s") { Msaa::None } else { COVERAGE })?;
         let still = Still::read(&asset("scene.bin")?)?;
         if still.portions || still.parts.len() > 16 || still.views.is_empty() {
             return Err("a scene for another console".into());
@@ -104,7 +145,7 @@ impl Scene {
         let bytes = asset("bodies.bin")?;
         let (bodies, data) = Bodies::read(&bytes)?;
         let models = put(&mut vram, data)?;
-        let mut staging = maps::staging(1 << 20)?;
+        let mut staging = maps::staging(1 << 21)?;
         let mut known: HashMap<String, g::SceGxmTexture> = HashMap::new();
         let mut map = |key: &str| -> Result<g::SceGxmTexture, String> {
             if let Some(map) = known.get(key) {
@@ -116,13 +157,33 @@ impl Scene {
         };
         let mut dress = |name: &str| -> Result<Dress, String> {
             let look = Look::of(name);
-            let mirrored = look.mirrored.map(|name| paint.bundle.material(&name)).transpose()?;
-            Ok(Dress { programs: [Some(paint.bundle.material(look.view)?), Some(paint.bundle.material(look.dry)?), mirrored], map: look.map.map(&mut map).transpose()? })
+            let of = |name: Option<&str>| -> Result<[Option<usize>; HOURS.len()], String> {
+                let Some(name) = name else { return Ok([None; HOURS.len()]) };
+                let whole = paint.bundle.material(name)?;
+                Ok(HOURS.map(|hours| Some(paint.bundle.material(&format!("{name}{hours}")).unwrap_or(whole))))
+            };
+            let programs = [of(look.view)?, of(look.dry)?, of(look.mirrored.as_deref())?, of(look.above.as_deref())?, of(look.near[0].as_deref())?, of(look.near[1].as_deref())?];
+            Ok(Dress { programs, map: look.map.map(&mut map).transpose()? })
         };
         let materials = still.materials.iter().map(|name| dress(name)).collect::<Result<Vec<_>, _>>()?;
         let dressed = bodies.meshes.iter().map(|m| dress(&m.material)).collect::<Result<Vec<_>, _>>()?;
         let wet = still.views.len() > VIEWS[1][1] && still.materials.iter().any(|name| Look::of(name).mirrored.is_none());
         let pools = if wet { Some(map("pools")?) } else { None };
+        if paint.bundle.name("clouds").is_some() {
+            let clouds = map("clouds")?;
+            paint.share("clouds", clouds);
+        }
+        let words = match map("letters") {
+            Ok(map) => {
+                let mut vertices = [ptr::null_mut(); LATE + 1];
+                for some in &mut vertices {
+                    *some = main.alloc(WORDS * 4 * LETTER, 16)?;
+                }
+                let indices: Vec<u8> = corners().iter().flat_map(|n| n.to_le_bytes()).collect();
+                Some(Words { program: paint.bundle.material("letters")?, map, vertices, indices: put(&mut main, &indices)?, bytes: Vec::new() })
+            }
+            Err(_) => None,
+        };
         staging.free();
         let mirror = if let Some(pools) = pools {
             let target = Target::new(&mut vram, &mut main, MIRROR[0], MIRROR[1], ColorFormat::Rgba8, Msaa::None, Depth::Transient)?;
@@ -132,16 +193,40 @@ impl Scene {
         } else {
             None
         };
+        let soft = if mirror.is_some() {
+            let vertices: Vec<u8> = [[-1i16, -1], [1, -1], [-1, 1], [1, 1]].iter().flat_map(|[x, y]| [*x, *y, 0, 0]).flat_map(i16::to_le_bytes).collect();
+            let mesh = Mesh { vertices: put(&mut vram, &vertices)?, rows: None, indices: put(&mut vram, &square())?, count: 6 };
+            let mut one = |(name, [w, h]): (&str, [u32; 2])| -> Result<_, String> {
+                let target = Target::new(&mut vram, &mut main, w, h, ColorFormat::Rgba8, Msaa::None, Depth::Transient)?;
+                paint.share(name, target.texture);
+                Ok((target, paint.bundle.material(name)?))
+            };
+            Some(([one(SOFT[0])?, one(SOFT[1])?], mesh))
+        } else {
+            None
+        };
+        let over = if bodies.meshes.is_empty() {
+            None
+        } else {
+            let target = Target::new(&mut vram, &mut main, ABOVE, ABOVE, ColorFormat::Rgba8, Msaa::None, Depth::Transient)?;
+            paint.share("over", target.texture);
+            Some(target)
+        };
         let sky = asset("sky.bin")?;
-        let word = |n: usize| u32::from_le_bytes(sky[n * 4..n * 4 + 4].try_into().unwrap());
-        let (vertices, indices) = sky[12..].split_at((word(0) * word(1)) as usize);
-        let sky = ([paint.bundle.material("sky")?, paint.bundle.material("sky.m")?], Mesh { vertices: put(&mut vram, vertices)?, indices: put(&mut vram, indices)?, count: word(2) });
-        for (b, stride) in still.blocks.iter().map(|b| (b, paint.bundle.materials[materials[b.material as usize].programs[0].unwrap()].strides[0])) {
+        let sheet = {
+            let corner = |x: i16, z: i16| -> Vec<u8> { [x, 0, z].iter().flat_map(|v| v.to_le_bytes()).chain([0; 14]).collect() };
+            let vertices = [corner(-1, -1), corner(1, -1), corner(-1, 1), corner(1, 1)].concat();
+            (paint.bundle.material("body.s")?, Mesh { vertices: put(&mut vram, &vertices)?, rows: None, indices: put(&mut vram, &square())?, count: 6 })
+        };
+        let dome = Dome::read(&sky)?;
+        let heavens = |name: &str| paint.bundle.material(name).map(|whole| [whole, paint.bundle.material(&format!("{name}{FAR}")).unwrap_or(whole)]);
+        let sky = ([heavens("sky")?, heavens("sky.m")?], Mesh { vertices: put(&mut vram, &sky[dome.vertices.clone()])?, rows: None, indices: put(&mut vram, &sky[dome.indices.clone()])?, count: dome.count }, dome);
+        for (b, stride) in still.blocks.iter().map(|b| (b, paint.bundle.materials[materials[b.material as usize].any()].strides[0])) {
             if b.stride != stride as u32 {
                 return Err("vertices for other programs".into());
             }
         }
-        if bodies.meshes.iter().zip(&dressed).any(|(m, d)| m.stride != paint.bundle.materials[d.programs[0].unwrap()].strides[0] as u32) {
+        if bodies.meshes.iter().zip(&dressed).any(|(m, d)| !paint.bundle.materials[d.any()].strides.iter().map(|&s| s as u32).eq(m.strides())) {
             return Err("bodies for other programs".into());
         }
 
@@ -170,6 +255,7 @@ impl Scene {
         }
         let blocks = still.blocks.iter().map(|b| [b.vertices, b.indices].map(|at| bases[b.part as usize].add(at as usize))).collect();
         let files = (0..still.list_files()).map(|n| file(&format!("scene-lists{n}.bin"))).collect::<Result<_, _>>()?;
+        let boxes = still.bounds().iter().map(|(low, high)| [std::array::from_fn(|k| (low[k] + high[k]) * 0.5), std::array::from_fn(|k| (high[k] - low[k]) * 0.5)]).collect();
         let still = Arc::new(still);
         let slot = |name: &str| paint.bundle.name(name);
         // Without these, every block would be in one place.
@@ -181,6 +267,7 @@ impl Scene {
             offset: Slot::new(&paint.bundle, "offset"),
             clip: Slot::new(&paint.bundle, "clip"),
             node: ["node0", "node1", "node2", "node3"].map(|name| Slot::new(&paint.bundle, name)),
+            poses: Slot::new(&paint.bundle, "poses"),
             bodies,
             dressed,
             models,
@@ -193,11 +280,18 @@ impl Scene {
             sky,
             indices: lists,
             mirror,
+            soft,
+            over,
+            above: Above::default(),
+            sheet,
+            words,
+            boxes,
             shown: Default::default(),
             behind: None,
             last: None,
             speed: [0.; 3],
             missed: 0,
+            without: Vec::new(),
             paint,
             _patcher: patcher,
             _vram: vram,
@@ -250,7 +344,7 @@ impl Scene {
         }
         Ok(())
     }
-    /// What the ground mirrors of what `look` chose: before the caller begins a scene of its own.
+    /// What bodies keep from the ground, and what that mirrors of what `look` chose: before the caller begins a scene of its own.
     pub unsafe fn reflect(&mut self, app: &App) -> Result<(), String> {
         let tan = app.shot.tan(SCREEN[0] / SCREEN[1]);
         let p = &mut self.paint;
@@ -258,25 +352,68 @@ impl Scene {
         for (name, value) in app.params() {
             p.set(name, value);
         }
-        for (name, value) in [("screen.invX", 1. / SCREEN[0]), ("screen.invY", 1. / SCREEN[1]), ("lowered.x", 0.), ("lowered.y", app.shot.lowered(tan))] {
+        for (name, value) in [("lowered.x", 0.), ("lowered.y", app.shot.lowered(tan))] {
             p.set(name, [value; 4]);
         }
-        let Some(shot) = self.behind else { return Ok(()) };
+        p.pixels(SCREEN);
+        let ctx = g::vita2d_get_context();
+        if let Some(mut target) = self.over.take() {
+            self.above.look(app, &self.bodies, self.still.radians);
+            let made = if self.above.marks.is_empty() {
+                Ok(())
+            } else {
+                target.begin(ctx, 1.).and_then(|()| {
+                    self.paint.pixels([ABOVE as f32; 2]);
+                    let made = self.shadows(app);
+                    target.end(ctx, None);
+                    made
+                })
+            };
+            self.over = Some(target);
+            made?;
+        }
+        let Some(shot) = self.behind.filter(|_| !self.lacks("mirror")) else { return Ok(()) };
         // Taken for as long as the rest of this is lent out.
         let Some(mut target) = self.mirror.take() else { return Ok(()) };
-        let ctx = g::vita2d_get_context();
         let made = target.begin(ctx, 1.).and_then(|()| {
             let made = self.picture(app, &shot, Pass::Mirror, MIRROR.map(|n| n as f32));
             target.end(ctx, None);
             made
         });
         self.mirror = Some(target);
-        made
+        made?;
+        if self.lacks("soft") {
+            return Ok(());
+        }
+        let (Some((steps, corners)), p) = (&mut self.soft, &mut self.paint) else { return Ok(()) };
+        for ((target, program), (_, size)) in steps.iter_mut().zip(SOFT) {
+            let [w, h] = size.map(|n| n as f32);
+            target.begin(ctx, 1.)?;
+            p.pixels([w, h]);
+            g::sceGxmSetViewport(ctx, w * 0.5, w * 0.5, h * 0.5, -h * 0.5, 0.5, 0.5);
+            g::sceGxmSetCullMode(ctx, g::SceGxmCullMode_SCE_GXM_CULL_NONE);
+            let made = p.begin(*program, None).and_then(|()| p.draw(*program, corners));
+            target.end(ctx, None);
+            made?;
+        }
+        p.pixels(SCREEN);
+        Ok(())
+    }
+    fn lacks(&self, name: &str) -> bool {
+        self.without.iter().any(|other| other == name)
     }
     /// Draws what `look` chose, inside a scene of the caller's.
     pub unsafe fn draw(&mut self, app: &App) -> Result<(), String> {
         let kind = if self.behind.is_some() { Pass::View } else { Pass::Dry };
         self.picture(app, &app.shot, kind, SCREEN)?;
+        if let Some(words) = self.words.as_mut().filter(|_| !app.quads.is_empty()) {
+            words.vertices.rotate_right(1);
+            letters(&app.quads, &mut words.bytes);
+            ptr::copy_nonoverlapping(words.bytes.as_ptr(), words.vertices[0], words.bytes.len());
+            self.clip.put(&mut self.paint.values, FLAT);
+            self.paint.begin(words.program, Some(&words.map))?;
+            self.paint.draw(words.program, &Mesh { vertices: words.vertices[0], rows: None, indices: words.indices, count: 6 * app.quads.len().min(WORDS) as u32 })?;
+        }
         // What libvita2d expects of the depth.
         let ctx = g::vita2d_get_context();
         g::sceGxmSetFrontDepthFunc(ctx, g::SceGxmDepthFunc_SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -293,15 +430,29 @@ impl Scene {
         // house fronts with nothing behind them.
         let (whole, faces) = (SceGxmCullMode_SCE_GXM_CULL_NONE, if kind == Pass::Mirror { SceGxmCullMode_SCE_GXM_CULL_NONE } else { SceGxmCullMode_SCE_GXM_CULL_CW });
         sceGxmSetCullMode(ctx, faces);
-        let (p, tan) = (&mut self.paint, shot.tan(SCREEN[0] / SCREEN[1]));
+        let (p, tan, without) = (&mut self.paint, shot.tan(SCREEN[0] / SCREEN[1]), &self.without);
         let shown = &self.shown[(kind == Pass::Mirror) as usize];
         let list = shown.now.as_ref().map(|(list, _)| self.indices[list.slot]);
-        let (mut material, mut block) = (None, None);
+        let (mut material, mut block, mut marked) = (None, None, false);
+        let hours = app.hours();
         for d in &shown.choice.draws {
             let (b, [vertices, indices]) = (&self.still.blocks[d.block as usize], self.blocks[d.block as usize]);
             let dress = &self.materials[b.material as usize];
-            let Some(program) = dress.programs[kind as usize] else { continue };
-            let mesh = Mesh { vertices, indices: list.unwrap_or(indices).add(d.first as usize * 2), count: d.count };
+            // Ground with a shadow on it has another program.
+            let near = match kind {
+                Pass::View => Pass::Near,
+                Pass::Dry => Pass::NearDry,
+                other => other,
+            };
+            if block != Some(d.block) {
+                let [middle, half] = self.boxes[d.block as usize];
+                marked = near != kind && dress.programs[near as usize][hours].is_some() && self.above.touches(middle, half);
+            }
+            let Some(program) = dress.programs[if marked { near } else { kind } as usize][hours] else { continue };
+            if without.iter().any(|name| p.bundle.materials[program].name.split('.').next() == Some(name)) {
+                continue;
+            }
+            let mesh = Mesh { vertices, rows: None, indices: list.unwrap_or(indices).add(d.first as usize * 2), count: d.count };
             // Runs of one block share all but their indices.
             if block == Some(d.block) {
                 p.more(&mesh)?;
@@ -311,7 +462,7 @@ impl Scene {
             self.unit.put(&mut p.values, [b.unit]);
             self.offset.put(&mut p.values, sub(b.origin, shot.eye));
             self.clip.put(&mut p.values, shot.matrix(tan, b.origin, b.unit));
-            if material.replace(b.material) != Some(b.material) {
+            if material.replace((b.material, marked)) != Some((b.material, marked)) {
                 p.begin(program, dress.map.as_ref())?;
             }
             p.draw(program, &mesh)?;
@@ -326,31 +477,75 @@ impl Scene {
             clip[8 + k] = clip[12 + k] * 0.999;
         }
         self.clip.put(&mut p.values, clip);
-        let sky = self.sky.0[(kind == Pass::Mirror) as usize];
-        p.begin(sky, None)?;
-        p.draw(sky, &self.sky.1)?;
+        let (programs, sky, dome) = &self.sky;
+        let (towards, cosine) = app.sun().unwrap_or(([0.; 3], -1.));
+        for (program, parts) in programs[(kind == Pass::Mirror) as usize].into_iter().zip(dome.split(towards, cosine)) {
+            for (n, (first, count)) in parts.into_iter().enumerate() {
+                let some = Mesh { indices: sky.indices.add(first as usize * 2), count, ..*sky };
+                if n > 0 {
+                    p.more(&some)?;
+                    continue;
+                }
+                p.begin(program, None)?;
+                p.draw(program, &some)?;
+            }
+        }
         // What lies in the shade of a body, once everything is there.
         sceGxmSetCullMode(ctx, faces);
         self.moves(app, shot, kind, |blends| blends)?;
         sceGxmSetCullMode(ctx, whole);
         Ok(())
     }
-    /// The meshes of what moves, those that blend or the others.
-    unsafe fn moves(&mut self, app: &App, shot: &Shot, kind: Pass, which: impl Fn(bool) -> bool) -> Result<(), String> {
-        let (p, tan) = (&mut self.paint, shot.tan(SCREEN[0] / SCREEN[1]));
-        for m in &self.moving {
-            let (mesh, node, dress) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
-            let Some(program) = dress.programs[kind as usize].filter(|_| which(mesh.blends)) else { continue };
-            let shot = shot.about(node);
-            self.unit.put(&mut p.values, [mesh.unit]);
-            self.offset.put(&mut p.values, sub(mesh.origin, shot.eye));
-            self.clip.put(&mut p.values, shot.matrix(tan, mesh.origin, mesh.unit));
-            self.node.iter().zip(node.value).for_each(|(slot, value)| slot.put(&mut p.values, value));
-            p.begin(program, dress.map.as_ref())?;
-            let [vertices, indices] = [mesh.vertices, m.indices].map(|at| self.models.add(at as usize));
-            p.draw(program, &Mesh { vertices, indices, count: m.count })?;
+    /// What bodies keep from the ground, into a target that was begun.
+    unsafe fn shadows(&mut self, app: &App) -> Result<(), String> {
+        use g::*;
+        let (ctx, half) = (vita2d_get_context(), ABOVE as f32 * 0.5);
+        sceGxmSetViewport(ctx, half, half, half, -half, 0.5, 0.5);
+        sceGxmSetFrontPolygonMode(ctx, SceGxmPolygonMode_SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+        sceGxmSetCullMode(ctx, SceGxmCullMode_SCE_GXM_CULL_NONE);
+        // In light from everywhere nothing has a shadow: white.
+        let p = &mut self.paint;
+        self.unit.put(&mut p.values, [1.]);
+        self.offset.put(&mut p.values, [0.; 3]);
+        self.clip.put(&mut p.values, [1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1.]);
+        self.node.iter().zip([1., 1., 1., 0.]).for_each(|(slot, rest)| slot.put(&mut p.values, [0., 0., 0., rest]));
+        p.begin(self.sheet.0, None)?;
+        p.draw(self.sheet.0, &self.sheet.1)?;
+        for n in 0..self.above.marks.len() {
+            let m = self.above.marks[n];
+            let (mesh, node) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node]);
+            let Some(program) = self.dressed[m.mesh].programs[Pass::Above as usize][0] else { continue };
+            let p = &mut self.paint;
+            self.offset.put(&mut p.values, [mesh.origin[0], mesh.origin[1] + node.high, mesh.origin[2]]);
+            self.clip.put(&mut p.values, self.above.matrix(node, mesh.origin, mesh.unit));
+            self.body(app, &m, program)?;
         }
         Ok(())
+    }
+    /// The meshes of what moves, those that blend or the others.
+    unsafe fn moves(&mut self, app: &App, shot: &Shot, kind: Pass, which: impl Fn(bool) -> bool) -> Result<(), String> {
+        let tan = shot.tan(SCREEN[0] / SCREEN[1]);
+        for n in 0..self.moving.len() {
+            let m = self.moving[n];
+            let (mesh, node, dress) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &self.dressed[m.mesh]);
+            let Some(program) = dress.programs[kind as usize][0].filter(|_| which(mesh.blends)) else { continue };
+            let (shot, p) = (shot.about(node), &mut self.paint);
+            self.offset.put(&mut p.values, sub(mesh.origin, shot.eye));
+            self.clip.put(&mut p.values, shot.matrix(tan, mesh.origin, mesh.unit));
+            self.body(app, &m, program)?;
+        }
+        Ok(())
+    }
+    /// One of them, once it is said where from.
+    unsafe fn body(&mut self, app: &App, m: &Moving, program: usize) -> Result<(), String> {
+        let (mesh, node, p) = (&self.bodies.meshes[m.mesh], &app.nodes[m.node], &mut self.paint);
+        self.unit.put(&mut p.values, [mesh.unit]);
+        self.node.iter().zip(node.value).for_each(|(slot, value)| slot.put(&mut p.values, value));
+        let pose = app.pose(node);
+        self.poses.put(&mut p.values, pose.shares);
+        p.begin(program, self.dressed[m.mesh].map.as_ref())?;
+        let at = |bytes: u32| self.models.add(bytes as usize);
+        p.draw(program, &Mesh { vertices: at(mesh.vertices), rows: mesh.rows(pose).map(|rows| rows.map(at)), indices: at(m.indices), count: m.count })
     }
     /// Whether this picture is of a list.
     pub fn listed(&self) -> bool {

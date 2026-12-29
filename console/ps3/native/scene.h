@@ -32,6 +32,8 @@ enum {
   // The last picture before the quads as 32 by 18 cells of A, R, G, B bytes:
   // enough to set the exposure by. Two frames old.
   SCENE_GLANCE = 0,
+  // The `number` of the view that this picture was drawn from: one float.
+  SCENE_GLANCED = 1,
 };
 // Records of each that count. What is over is left out, and the log says so.
 enum {
@@ -52,7 +54,7 @@ typedef struct scene_view {
   // Milliseconds of the RSX a picture may take. Its resolution follows, from
   // 1440 by 810 down to six tenths of that, and it stays on for as many whole
   // refreshes. 0 for neither.
-  float budget, pad;
+  float budget, number;                 // `number` is the app's, to know the picture again
   // On the finished picture: strength of the glow around what is bright, 0 for
   // none; how much darker the corners are; the value glow begins at, of 1, and
   // how fast it grows from there.
@@ -61,7 +63,9 @@ typedef struct scene_view {
 } scene_view;
 typedef struct scene_light { float at[3], radius, color[3], pad; } scene_light;   // black is off, and costs nothing
 typedef struct scene_node {
-  float model, pose, flags, pad;        // flags: 1 hides it from the camera, 2 from the mirror, 4 casts none
+  // flags: 1 hides it from the camera, 2 from the mirror, 4 casts none. `high`: metres from its origin down to the ground that
+  // its ABOVE program draws a shadow on, or less than 0 for none.
+  float model, pose, flags, high;
   float matrix[3][4];
   float value[4][4];                    // the material's to interpret
 } scene_node;
@@ -73,14 +77,14 @@ typedef struct scene_baked {
   float haze[4];                        // colour of the far; log2 of what comes through at a distance of 1: exp2(w * d * d), as in FogExp2
   float exposure, pad[3];
 } scene_baked;
-// What a model with bones looks like: frames of its own, by weight.
+// How a model bends: four poses of its own, and how much of each.
 typedef struct scene_pose { float frame[4], weight[4]; } scene_pose;
 typedef struct scene_quad { float x, y, w, h, u0, v0, u1, v1, rgba[4]; } scene_quad;
 
 bool scene_open(const char *root);
 void scene_submit(int channel, const void *data, size_t bytes, int count);
 void scene_draw(void);
-size_t scene_glance(void *into, size_t bytes);
+size_t scene_glance(int channel, void *into, size_t bytes);
 void scene_reload(void);                 // reads the shader files again
 const char *scene_status(void);
 #endif

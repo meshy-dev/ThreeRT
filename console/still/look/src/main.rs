@@ -1,4 +1,4 @@
-//! `threert-look <share> <out> <views.json> [every=n] [near=x,z,metres] [at=pixels]`: stands where a camera can be in a
+//! `threert-look <share> <out> <views.json> [every=n] [near=x,z,metres] [at=pixels] [cast=metres]`: stands where a camera can be in a
 //! prepared scene, looks around with the GPU of this machine, and writes which triangles show from there. For devices that
 //! cannot leave out by themselves what is hidden: they draw a list for the place they are at, and nothing in it is in vain.
 //!
@@ -16,9 +16,16 @@
 //! (console/still/room.ts) looks far better than a large error. With `at` the error is given and no budget counts: that
 //! says what a picture costs.
 //!
+//! With `"behind": 0.5` it says of each triangle in a list, too, whether less than that share of it shows, over all that the
+//! eyes there see: the bed under paving stones, that shows in the joints, or a wall behind its cladding. A GPU that knows
+//! only tiles of its depth shades all of that and throws it away, so a renderer draws it when everything else is there.
+//!
+//! With `cast=metres` it writes instead which triangles throw the shadows of the sun that far around a camera (`cast.rs`).
+//!
 //! A renderer that chooses while it draws decides about whole groups, so that levels meet without a gap
 //! (packages/three/src/prepare/runs.ts), and what is far away stays fine because something in its group is near. A list
 //! goes by each few triangles on their own. Where two levels meet both are in it, and what of them is behind goes again.
+mod cast;
 mod gpu;
 use gpu::{Eye, Gpu, Part};
 use serde::{Deserialize, Serialize};
@@ -90,6 +97,13 @@ struct Plan {
     world: [f32; 16],
     surfaces: Vec<Surface>,
     sight: Sight,
+    #[serde(default)]
+    suns: Vec<Sun>,
+}
+/// Where the sun was when its light was prepared: towards it, in the world.
+#[derive(Deserialize)]
+struct Sun {
+    towards: Vec3,
 }
 #[derive(Deserialize, Serialize, Clone)]
 struct View {
@@ -110,6 +124,9 @@ struct Views {
     /// Pixels of a picture, over all eyes of a place, that make a triangle count.
     #[serde(default = "two")]
     least: f32,
+    /// A triangle of which less than this share shows is behind others.
+    #[serde(default)]
+    behind: f32,
     views: Vec<View>,
 }
 fn two() -> f32 {
@@ -153,6 +170,48 @@ fn reach([a, b, c]: [Vec3; 3], eye: Vec3) -> [f32; 2] {
     let inside = [[a, b], [b, c], [c, a]].iter().all(|&[p, q]| dot(cross(p, q), normal) >= 0.0);
     let near = if inside && dot(normal, normal) > 0.0 { dot(a, normal).abs() / length(normal) } else { edge(a, b).min(edge(b, c)).min(edge(c, a)) };
     [near, length(a).max(length(b)).max(length(c))]
+}
+/// Pixels of the cube around an eye that a triangle covers if nothing is before it.
+fn covers(corners: [Vec3; 3], eye: &Eye, side: u32) -> f32 {
+    let [a, b, c] = corners.map(|v| sub(v, eye.at));
+    if dot(cross(sub(b, a), sub(c, a)), a) >= 0.0 {
+        return 0.0;
+    }
+    // What is left of a polygon where something is not negative.
+    fn cut(from: &mut Vec<Vec3>, to: &mut Vec<Vec3>, by: impl Fn(Vec3) -> f32) {
+        to.clear();
+        for (n, &p) in from.iter().enumerate() {
+            let (q, at) = (from[(n + 1) % from.len()], by(p));
+            let next = by(q);
+            if at >= 0.0 {
+                to.push(p);
+            }
+            if (at < 0.0) != (next < 0.0) {
+                to.push(add(p, scale(sub(q, p), at / (at - next))));
+            }
+        }
+        std::mem::swap(from, to);
+    }
+    let (mut all, mut one, mut other) = (0.0, Vec::with_capacity(9), Vec::with_capacity(9));
+    for (forward, up) in gpu::AXES {
+        let right = cross(forward, up);
+        let sides = [sub(forward, right), add(forward, right), sub(forward, up), add(forward, up)];
+        if sides.iter().any(|&n| dot(n, a) < 0.0 && dot(n, b) < 0.0 && dot(n, c) < 0.0) {
+            continue;
+        }
+        one.clear();
+        one.extend([a, b, c]);
+        if let Some([x, y, z, high]) = eye.above {
+            cut(&mut one, &mut other, |p| dot(p, [x, y, z]) + high);
+        }
+        for n in sides {
+            cut(&mut one, &mut other, |p| dot(n, p));
+        }
+        let flat = |p: Vec3| { let far = dot(p, forward).max(1e-9); [dot(p, right) / far, dot(p, up) / far] };
+        let twice: f32 = (0..one.len()).map(|n| { let ([ax, ay], [bx, by]) = (flat(one[n]), flat(one[(n + 1) % one.len()])); ax * by - bx * ay }).sum();
+        all += twice.abs() / 2.0;
+    }
+    all * (side as f32 / 2.0).powi(2)
 }
 const NOBODY: usize = usize::MAX;
 /// A triangle near the eye may be off by so many times what the picture allows, if the other end of it is far enough away.
@@ -221,6 +280,8 @@ struct Shown {
     triangles: usize,
     /// Runs, and the items of each that show.
     runs: Vec<(usize, Vec<u32>)>,
+    /// Pixels that each item has, over all eyes.
+    pixels: Vec<u32>,
 }
 
 impl Run {
@@ -304,7 +365,29 @@ impl Scene {
         let shows = |items: &Range<u32>| items.clone().filter(|&t| kept[t as usize / 32] >> (t % 32) & 1 > 0).collect::<Vec<u32>>();
         let runs: Vec<(usize, Vec<u32>)> = self.runs.iter().enumerate().filter(|(n, r)| spot.away[*n][1] * radians >= r.error[0]).map(|(n, r)| (n, shows(&r.items))).filter(|r| !r.1.is_empty()).collect();
         let most = spot.frames.iter().map(|f| runs.iter().filter(|(n, _)| f.shows(&self.runs[*n])).map(|r| r.1.len()).sum()).max().unwrap_or(0);
-        Shown { most, triangles: runs.iter().map(|r| r.1.len()).sum(), runs }
+        Shown { most, triangles: runs.iter().map(|r| r.1.len()).sum(), runs, pixels: counts }
+    }
+    /// For each run of a list a bit for each of its items, in a row: whether less than `share` of what one would see of it
+    /// alone shows. And how much of those it is that does not, as square metres that one sees a metre away.
+    fn behind(&self, shown: &Shown, eyes: &[Eye], side: u32, share: f32) -> Vec<(Vec<u8>, f32)> {
+        let of = |(r, items): &(usize, Vec<u32>)| {
+            let own = &self.runs[*r].items;
+            let (mut bits, mut hidden) = (vec![0u8; own.len().div_ceil(8)], 0.0);
+            for &t in items {
+                let (corners, there) = (self.triangle(t), shown.pixels[t as usize] as f32);
+                let all: f32 = eyes.iter().map(|e| covers(corners, e, side)).sum();
+                if there < all * share {
+                    bits[(t - own.start) as usize / 8] |= 1 << ((t - own.start) % 8);
+                    hidden += all - there;
+                }
+            }
+            (bits, hidden / (eyes.len() as f32 * (side as f32 / 2.0).powi(2)))
+        };
+        let (threads, runs) = (std::thread::available_parallelism().map_or(4, |n| n.get()), &shown.runs);
+        // Runs next to each other are alike, and take as long.
+        let some: Vec<Vec<(Vec<u8>, f32)>> = std::thread::scope(|s| (0..threads).map(|n| s.spawn(move || runs.iter().skip(n).step_by(threads).map(of).collect())).collect::<Vec<_>>().into_iter().map(|t| t.join().expect("a thread")).collect());
+        let mut some: Vec<_> = some.into_iter().map(Vec::into_iter).collect();
+        (0..runs.len()).map(|n| some[n % threads].next().expect("one for each run")).collect()
     }
     /// The least step at which a picture keeps to its budget. `guess` is that of the place before.
     fn search(&self, gpu: &Gpu, spot: &Spot, view: &View, least: u32, guess: usize) -> usize {
@@ -351,6 +434,14 @@ struct Ground<'a> {
     heights: Vec<f32>,
 }
 impl Ground<'_> {
+    /// The middles of all squares that one can be in, on the ground, in the world.
+    fn places(&self) -> impl Iterator<Item = Vec3> + '_ {
+        let [wide, deep] = self.sight.size.map(|v| v as isize);
+        (0..deep).flat_map(move |j| (0..wide).map(move |i| (i, j))).filter_map(|(i, j)| {
+            let along = |k: usize, n: isize| self.sight.from[k] + (n as f32 + 0.5) * self.sight.square;
+            self.height(i, j).map(|y| [along(0, i), y, along(1, j)])
+        })
+    }
     fn height(&self, i: isize, j: isize) -> Option<f32> {
         let [wide, deep] = self.sight.size.map(|v| v as isize);
         (i >= 0 && j >= 0 && i < wide && j < deep).then(|| self.table[(i + j * wide) as usize] as usize).filter(|&row| row > 0).map(|row| self.heights[row - 1])
@@ -368,14 +459,16 @@ impl Ground<'_> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mut next = |what| args.next().unwrap_or_else(|| panic!("threert-look <share> <out> <views.json> [every=n] [near=x,z,metres] [at=pixels]: no {what}"));
+    let mut next = |what| args.next().unwrap_or_else(|| panic!("threert-look <share> <out> <views.json> [every=n] [near=x,z,metres] [at=pixels] [cast=metres [grid=metres]]: no {what}"));
     let (share, out, views) = (next("share"), next("name for what it writes"), next("views"));
-    let (mut every, mut near, mut given) = (1, None, None);
+    let (mut every, mut near, mut given, mut shadows, mut grid) = (1, None, None, None, 0.2);
     for arg in args {
         match arg.split_once('=').expect("name=value") {
             ("every", n) => every = n.parse().expect("a number"),
             ("near", list) => near = Some(<[f32; 3]>::try_from(list.split(',').map(|v| v.parse().expect("a number")).collect::<Vec<_>>()).expect("x,z,metres")),
             ("at", n) => given = Some(n.parse::<f32>().expect("a number")),
+            ("cast", n) => shadows = Some(n.parse::<f32>().expect("metres")),
+            ("grid", n) => grid = n.parse().expect("metres"),
             (name, _) => panic!("no option {name}"),
         }
     }
@@ -419,6 +512,20 @@ fn main() {
 
     // How much of the cube a pixel of a picture is.
     let least = |view: &View| (o.least * (view.radians * side as f32 / 2.0).powi(2)).max(1.0) as u32;
+    if let Some(far) = shadows {
+        let (view, mut seen) = (&o.views[0], vec![0u32; (scene.corners.len() / 3).div_ceil(32)]);
+        for (_, &[i, j]) in cells.iter().enumerate().filter(|(n, _)| chosen[*n]) {
+            for (_, items) in scene.look(&gpu, &spot(i, j, view), each, view.radians, view, least(view), false).runs {
+                items.iter().for_each(|&t| seen[t as usize / 32] |= 1 << (t % 32));
+            }
+        }
+        println!("{} triangles are seen; {:.0} s", seen.iter().map(|b| b.count_ones()).sum::<u32>(), start.elapsed().as_secs_f32());
+        let suns = cast::between(&plan.suns.iter().map(|s| world.turn(s.towards)).collect::<Vec<_>>());
+        let corners = cast::casters(&cast::Asked { scene: &scene, gpu: &gpu, ground: &ground, sight, world: &world, seen: &seen, far, grid }, &suns);
+        fs::write(format!("{out}.bin"), bytemuck::cast_slice::<f32, u8>(&corners)).expect("the file");
+        fs::write(format!("{out}.json"), serde_json::json!({ "source": plan.source, "far": far, "triangles": corners.len() / 9 }).to_string()).expect("the file");
+        return;
+    }
     // How large an error each place needs for its budgets.
     let kinds = o.views.len();
     let mut steps = vec![[0usize; 1].repeat(kinds); cells.len()];
@@ -441,6 +548,8 @@ fn main() {
     }).collect()).collect();
 
     let (mut starts, mut runs, mut bits, mut radians, mut drawn, mut most) = (vec![0u32], Vec::<u32>::new(), Vec::<u8>::new(), Vec::<f32>::new(), Vec::<u32>::new(), Vec::<u32>::new());
+    // Bits as those, and how many of them there are in all.
+    let (mut behind, mut saves, mut last) = (Vec::<u8>::new(), Vec::<f32>::new(), 0);
     done = 0;
     for (n, &[i, j]) in cells.iter().enumerate() {
         for (k, view) in o.views.iter().enumerate() {
@@ -451,6 +560,13 @@ fn main() {
                 while given.is_none() && shown.most as f32 > view.budget as f32 * 1.03 && step < STEPS {
                     step += 1;
                     shown = scene.look(&gpu, &here, each, finest * stretch(step), view, least(view), true);
+                }
+                if o.behind > 0.0 {
+                    for (some, less) in scene.behind(&shown, &here.eyes, side, o.behind) {
+                        last += some.iter().map(|b| b.count_ones() as usize).sum::<usize>();
+                        behind.extend(some);
+                        saves.push(less);
+                    }
                 }
                 for (r, items) in &shown.runs {
                     let own = &scene.runs[*r].items;
@@ -482,6 +598,10 @@ fn main() {
         println!("{}: {} triangles around a place, {} in a picture, {} at most; error in pixels: {:.1} in the middle, {:.1} at most", view.name, mean(&all), mean(&one), one.iter().max().unwrap_or(&0), off[off.len() / 2], off[off.len() - 1]);
     }
 
+    if o.behind > 0.0 {
+        println!("{:.0} % of all are behind others", 100.0 * last as f32 / drawn.iter().map(|&n| n as f32).sum::<f32>());
+    }
+
     let mut file = Vec::<u8>::new();
     let mut put = |kind: &str, bytes: &[u8], count: usize| {
         file.resize(file.len().next_multiple_of(4), 0);
@@ -489,12 +609,16 @@ fn main() {
         file.extend(bytes);
         r
     };
-    let head = serde_json::json!({
+    let mut head = serde_json::json!({
         "source": plan.source, "square": sight.square, "from": sight.from, "size": sight.size, "places": cells.len(), "tan": o.tan, "views": o.views,
         "table": put("u32", bytemuck::cast_slice(&ground.table), ground.table.len()), "starts": put("u32", bytemuck::cast_slice(&starts), starts.len()),
         "runs": put("u32", bytemuck::cast_slice(&runs), runs.len()), "radians": put("f32", bytemuck::cast_slice(&radians), radians.len()),
         "triangles": put("u32", bytemuck::cast_slice(&drawn), drawn.len()), "most": put("u32", bytemuck::cast_slice(&most), most.len()), "bits": put("u8", &bits, bits.len()),
     });
+    if o.behind > 0.0 {
+        head["behind"] = serde_json::json!(put("u8", &behind, behind.len()));
+        head["saves"] = serde_json::json!(put("f32", bytemuck::cast_slice(&saves), saves.len()));
+    }
     fs::File::create(format!("{out}.bin")).and_then(|mut f| f.write_all(&file)).expect("the file");
     fs::write(format!("{out}.json"), head.to_string()).expect("the file");
     println!("{:.1} MB; {:.0} s", file.len() as f32 / 1e6, start.elapsed().as_secs_f32());
@@ -520,6 +644,20 @@ mod tests {
         let (scene, eyes) = (floor(), vec![Eye { at: eye, above: None }]);
         let away = scene.runs.iter().map(|r| away(&[r.low, r.high], &eyes)).collect();
         scene.cut(&Spot { eyes, frames: Vec::new(), away }, radians, pixel, &[]).into_iter().map(|p| p.items).collect()
+    }
+    #[test]
+    fn a_triangle_covers_as_much_of_the_cube_as_one_sees_of_it() {
+        let eye = Eye { at: [0.0; 3], above: None };
+        // Half of a face, and what goes on over its edges: a square of four metres, one metre away, is all of it and a part of four others.
+        assert!((covers([[1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0]], &eye, 100) - 5000.0).abs() < 1.0);
+        let [a, b, c, d] = [[1.0, -2.0, -2.0], [1.0, -2.0, 2.0], [1.0, 2.0, 2.0], [1.0, 2.0, -2.0]];
+        let all = covers([a, b, c], &eye, 100) + covers([a, c, d], &eye, 100);
+        // Of each of those the outer half of one half.
+        assert!((all - (10000.0 + 4.0 * 10000.0 / 4.0)).abs() < 2.0, "{all}");
+        // From behind there is nothing, and in a mirror only what is above it.
+        assert_eq!(covers([a, c, b], &eye, 100), 0.0);
+        let half = Eye { above: Some([0.0, 0.0, 1.0, 0.0]), ..eye };
+        assert!((covers([a, b, c], &half, 100) + covers([a, c, d], &half, 100) - all / 2.0).abs() < 2.0);
     }
     #[test]
     fn a_triangle_is_as_near_as_its_nearest_place() {

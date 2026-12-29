@@ -29,8 +29,9 @@ extern "C" fn submit(user: *mut c_void, channel: c_int, data: *const c_void, byt
     let app = unsafe { &*user.cast::<RefCell<App>>() };
     app.borrow_mut().submit(channel, unsafe { std::slice::from_raw_parts(data.cast(), bytes) });
 }
-extern "C" fn receive(_: *mut c_void, _: c_int, _: *mut c_void, _: usize) -> usize {
-    0
+extern "C" fn receive(user: *mut c_void, channel: c_int, into: *mut c_void, bytes: usize) -> usize {
+    let app = unsafe { &*user.cast::<RefCell<App>>() };
+    app.borrow().receive(channel, unsafe { std::slice::from_raw_parts_mut(into.cast(), bytes) })
 }
 fn told(error: *const c_char) -> io::Result<()> {
     if error.is_null() {
@@ -52,12 +53,14 @@ pub struct Script {
     _files: CString,
 }
 impl Script {
-    /// `files` is what the names of its files begin with. `stack` is an address above every later call to it.
+    /// `files` is what the names of its files begin with. `stack` is an address above every later call to it. `far` is the first
+    /// picture of a game that runs apart from it (`App::far`), and empty without one.
     ///
     /// # Safety
     /// `calls` are those of aot.h, and no other script runs in this process.
-    pub unsafe fn start(calls: Calls, files: &str, stack: *mut c_void) -> io::Result<Self> {
+    pub unsafe fn start(calls: Calls, files: &str, stack: *mut c_void, far: Vec<u8>) -> io::Result<Self> {
         let (app, root) = (Rc::<RefCell<App>>::default(), CString::new(files).map_err(io::Error::other)?);
+        app.borrow_mut().far = far;
         // It keeps the address for as long as the process runs.
         let user = Rc::into_raw(app.clone()).cast_mut().cast();
         told((calls.boot)(&Config { root: root.as_ptr(), submit, receive, user, nursery_kib: 512, stack }))?;

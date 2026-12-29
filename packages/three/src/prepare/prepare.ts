@@ -120,7 +120,7 @@ export async function prepare(root: Object3D, { log = () => {}, cache, growth }:
     const r = reduced[p];
     if (!r.runs.length) continue;
     records.push({
-      key: s.key, ...(part === "sheets" && { sheets: true as const }), look: s.look, thin: s.thin, textured: s.textured, meshes: [...new Set(s.meshes)], before: r.before, triangles: finest(r), vertices: r.position.length / 3,
+      key: s.key, ...(part === "sheets" && { sheets: true as const }), look: s.look, ...(s.lamps !== undefined && { lamps: s.lamps }), thin: s.thin, textured: s.textured, meshes: [...new Set(s.meshes)], before: r.before, triangles: finest(r), vertices: r.position.length / 3,
       position: bytes.add(r.position), normal: bytes.add(r.normal), color: bytes.add(r.color), uv: bytes.add(r.uv), light: bytes.add(r.light), index: bytes.add(r.index),
       runs: bytes.add(r.runs), boxes: bytes.add(r.boxes), groups: bytes.add(r.groups), clusters: bytes.add(r.clusters), sides: bytes.add(r.sides), first: runs,
     });
@@ -132,13 +132,15 @@ export async function prepare(root: Object3D, { log = () => {}, cache, growth }:
   for (const r of records) r.under = bytes.add(sight.under.slice(r.first, r.first + r.runs.count / RUN));
   const over = await breath(scene, work, channels, bytes);
   took("light in the air");
+  const ground = groundOf(scene);
+  if (ground) hash.update(ground.data);
   const moving = await bodies(scene, bytes, log);
   if (moving.length) took(`${moving.length} bodies`);
 
   const { area, eyes: heights } = scene.within;
   const plan: Plan = {
     version: 1, source: hash.digest("hex"), bytes: bytes.size, world: [...scene.world.elements], sky: Object.keys(scene.sky), groups, suns, lamps: lamps.map((l) => [...l]), channels, sent, surfaces: records, runs,
-    within: { area: [...area], eyes: [...heights] }, sight: sight.plan, air: over, ...(moving.length && { bodies: moving }),
+    within: { area: [...area], eyes: [...heights] }, sight: sight.plan, air: over, ...(ground && { ground: { ...ground, data: bytes.add(ground.data) } }), ...(moving.length && { bodies: moving }),
   };
   return { plan, bytes };
 }
@@ -209,13 +211,13 @@ function coded(scene: Scene, work: LightWork, used: Uint8Array) {
 function colours({ surfaces }: Scene, work: LightWork, seen: Uint8Array, used: Uint8Array): NonNullable<Plan["sent"]> {
   const K = kinds(work), L = work.sky.length, straight = new Float32Array(work.light), solid = new Float32Array(work.solid), corners = new Uint32Array(work.corners), sum = [0, 0, 0];
   let t = 0;
-  for (const { soup, look, thin } of surfaces) for (let o = 0; o < soup.length; o += 3 * CORNER, t++) {
+  for (const { soup, look, thin, mapped } of surfaces) for (let o = 0; o < soup.length; o += 3 * CORNER, t++) {
     if (!seen[t] || thin) continue;
     const p = 9 * t, u = [0, 1, 2].map((a) => solid[p + 3 + a] - solid[p + a]), v = [0, 1, 2].map((a) => solid[p + 6 + a] - solid[p + a]);
     let light = 0;
     for (let k = 0; k < 3; k++) for (let c = 0, s = corners[3 * t + k] * K; c < K; c++) light += straight[s + c];
     light *= Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
-    for (let k = 0; k < 3; k++) for (let a = 0; a < 3; a++) sum[a] += light * soup[o + CORNER * k + 6 + a] * look.color[a];
+    for (let k = 0; k < 3; k++) for (let a = 0; a < 3; a++) sum[a] += light * soup[o + CORNER * k + 6 + a] * look.color[a] * mapped;
   }
   const bright = 0.2126 * sum[0] + 0.7152 * sum[1] + 0.0722 * sum[2] || 1, short = (x: number) => Number(x.toPrecision(3));
   // A line through the share of what is sent on, over all that a place gets of the sky.
@@ -283,6 +285,23 @@ async function seenFrom({ within: { area: [x0, z0, x1, z1], floor, eyes: [low, h
   };
 }
 
+/** How high the ground is, and where somebody can stand, at each place that the app has asked for. */
+function groundOf({ within: { area, floor, ground } }: Scene) {
+  if (!ground) return;
+  const { step, height = floor, area: [x0, z0, x1, z1] = area } = ground, wide = Math.round((x1 - x0) / step) + 1, deep = Math.round((z1 - z0) / step) + 1, high = new Float64Array(wide * deep), data = new Uint16Array(wide * deep);
+  let low = Infinity, top = -Infinity;
+  for (let i = 0; i < high.length; i++) {
+    const x = x0 + (i % wide) * step, z = z0 + Math.floor(i / wide) * step, stands = floor(x, z), h = height(x, z) ?? stands;
+    high[i] = h ?? NaN;
+    data[i] = Number(stands !== undefined);
+    if (h !== undefined) { low = Math.min(low, h); top = Math.max(top, h); }
+  }
+  // Fifteen bits, and no finer than a tenth of a millimetre.
+  const unit = Math.max(1e-4, (top - low) / 32766);
+  for (let i = 0; i < high.length; i++) data[i] = Number.isNaN(high[i]) ? 0 : data[i] + 2 * (1 + Math.round((high[i] - low) / unit));
+  return { step, from: [x0, z0] as [number, number], size: [wide, deep] as [number, number], low, unit, data };
+}
+
 /** The first eyes of each square, over again where there are fewer. */
 const stands = (jobs: Float32Array[]) => Float32Array.from(jobs.flatMap((eyes) => Array.from({ length: 3 * STANDS }, (_, i) => eyes[i % eyes.length])));
 
@@ -308,12 +327,12 @@ async function breath({ within: { area: [x0, z0, x1, z1], floor }, lamps }: Scen
 async function bodies({ bodies }: Scene, bytes: Bytes, log: (line: string) => void): Promise<BodyRecord[]> {
   const work: BodyWork = { bodies: bodies.map(({ surfaces, soups }) => ({ surfaces: surfaces.map(({ importance, thin, both, look }) => ({ importance, thin, both, pictured: look.map !== undefined })), soups: soups.map((pose) => pose.map(share)) })) }, out: BodyRecord[] = [];
   await all<Shaped>("body", work, bodies.length, (job, { box, levels, parts, shade }) => {
-    const { name, seconds, soups, surfaces } = bodies[job];
+    const { name, seconds, soups, surfaces, clips, joints } = bodies[job];
     out[job] = {
-      name, box, poses: soups.length, seconds, levels,
+      name, box, poses: soups.length, seconds, ...(clips && { clips }), ...(joints && { joints: { names: joints.names, data: bytes.add(joints.places) } }), levels,
       parts: parts.flatMap(({ position, normal, color, uv, open, index, ranges, pictured }, i) => {
-        const { key, look, thin, textured } = surfaces[i];
-        return !index.length ? [] : { key, look, thin, textured, pictured, vertices: open.length, position: bytes.add(position), normal: bytes.add(normal), color: bytes.add(color), uv: bytes.add(uv), open: bytes.add(open), index: bytes.add(index), ranges };
+        const { key, look, lamps, thin, textured } = surfaces[i];
+        return !index.length ? [] : { key, look, ...(lamps !== undefined && { lamps }), thin, textured, pictured, vertices: open.length, position: bytes.add(position), normal: bytes.add(normal), color: bytes.add(color), uv: bytes.add(uv), open: bytes.add(open), index: bytes.add(index), ranges };
       }),
       shade: { ...shade, data: bytes.add(shade.data) },
     };

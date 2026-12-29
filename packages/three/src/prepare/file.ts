@@ -24,13 +24,16 @@ export type Channel = {
 /** The ways that a surface in the air can face. */
 export const FACES = 6;
 /** What the three.js material says, for renderers that do not run the app: they have shaders of their own for it. */
-export type Look = { color: Vec3; emissive: Vec3; intensity: number; roughness: number; metalness: number; opacity: number; map?: string; flipY?: false };
+/** `map`: the name of its picture. `sends`: that is one of what it sends out too, or of that alone. */
+export type Look = { color: Vec3; emissive: Vec3; intensity: number; roughness: number; metalness: number; opacity: number; map?: string; flipY?: false; sends?: "too" | "alone" };
 export type SurfaceRecord = {
   key: string;
   /** What is seen from both sides, a flag: two layers of triangles, back to back, each in the light of its side. Backs of
    *  these must not be drawn. */
   sheets?: true;
   look: Look; thin: boolean; textured: boolean; meshes: string[];
+  /** The group of lamps that what it sends out goes with. Without one it always does. */
+  lamps?: string;
   /** Before and after what no camera sees was left out. */
   before: number; triangles: number;
   vertices: number;
@@ -55,13 +58,17 @@ export type BodyRecord = {
   box: number[];
   /** It goes through `poses` in so many seconds; 0 for one that is stiff. */
   poses: number; seconds: number;
+  /** The ways in which it moves, one after the other among its poses, and whether each has an end. None: it is one that has none. */
+  clips?: { name: string; count: number; once?: true }[];
+  /** Where something can hang on it: for each pose three numbers for each name. */
+  joints?: { names: string[]; data: ArrayRef };
   /** The error of each level in metres, from the finest on. The others are of the same vertices. */
   levels: number[];
   /** By surface. Places and normals of all vertices in the first pose, then in the next. `open`: how much of what is around
    *  gets to a vertex, past the rest of the body and the ground it stands on. `ranges`: first index and indices, by level.
    *  `pictured`: its first so many levels go along the seams of its map. In the others a triangle may have corners in several
    *  parts of that, so a map says something at the corners only. */
-  parts: { key: string; look: Look; thin: boolean; textured: boolean; pictured: number; vertices: number; position: ArrayRef; normal: ArrayRef; color: ArrayRef; uv: ArrayRef; open: ArrayRef; index: ArrayRef; ranges: number[] }[];
+  parts: { key: string; look: Look; lamps?: string; thin: boolean; textured: boolean; pictured: number; vertices: number; position: ArrayRef; normal: ArrayRef; color: ArrayRef; uv: ArrayRef; open: ArrayRef; index: ArrayRef; ranges: number[] }[];
   /** How much of the light from above the ground under it loses, at places in rows along x and then z. */
   shade: { from: [number, number]; step: [number, number]; size: [number, number]; data: ArrayRef };
 };
@@ -91,6 +98,9 @@ export type Plan = {
    *  itself and single lamps; then the lamps that can be seen, and how much of the sun at each of its places. Files from before
    *  have no `suns`, and say nothing of the last. */
   air?: { square: number; from: [number, number]; size: [number, number]; height: number; channels: Channel[]; suns?: number; data: ArrayRef };
+  /** The ground as finely as the app has asked for, in rows along x and then z, from the first place on. Twice a height over
+   *  `low` in units of `unit`, counted from 1, and one more where somebody can stand. 0 where nobody knows how high it is. */
+  ground?: { step: number; from: [number, number]; size: [number, number]; low: number; unit: number; data: ArrayRef };
   /** What moves about in it. */
   bodies?: BodyRecord[];
 };

@@ -2,17 +2,26 @@
 //! `console/ps3/native/scene.h` that a still scene needs. The script is
 //! TypeScript that tsn compiled, such as `app/walk.ts`; it runs without a change on
 //! every console, and this is where its numbers arrive.
-use crate::Vec3;
+use crate::{Vec3, GLANCE};
 
 const NAMES: i32 = 0;
 const VIEW: i32 = 1;
 const PARAMS: i32 = 2;
 const NODES: i32 = 4;
+const QUADS: i32 = 5;
 const MODELS: i32 = 6;
+const POSES: i32 = 7;
+/// What the script can ask for: a glance at a picture that is done, and the number of that picture.
+const SEEN: i32 = 0;
+const SEEN_OF: i32 = 1;
+/// And what the game says of the picture, if it runs apart from the player (app/apart.ts).
+const FAR: i32 = 2;
 /// Numbers of a view.
 const RECORD: usize = 40;
 /// Numbers of a node.
 const NODE: usize = 32;
+/// Numbers of a pose.
+const POSE: usize = 8;
 
 /// A camera, in the coordinates of the scene.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -80,12 +89,27 @@ impl Shot {
 pub struct Node {
     /// A number in `App::models`.
     pub model: usize,
+    /// How it is bent: a number in `App::poses`.
+    pub pose: Option<usize>,
     /// Whether the view goes without it, and whether the mirror does.
     pub hidden: [bool; 2],
+    /// Metres from its origin down to the ground that its shadow falls on, or less than 0 for none.
+    pub high: f32,
     /// From its own coordinates to those of the scene, by rows.
     pub matrix: [[f32; 4]; 3],
     pub value: [[f32; 4]; 4],
 }
+
+/// How something is bent: four poses of its model, and how much of each.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pose {
+    pub rows: [u32; 4],
+    pub shares: [f32; 4],
+}
+
+/// A piece of what one reads over the picture: x, y, width and height in a space of 1280 by 720, two corners in the picture of
+/// the letters, then red, green, blue and how much of it.
+pub type Quad = [f32; 12];
 
 /// The last of everything that the script submitted.
 #[derive(Default)]
@@ -94,8 +118,15 @@ pub struct App {
     /// The names of the models that the nodes are of.
     pub models: Vec<String>,
     pub nodes: Vec<Node>,
+    pub poses: Vec<Pose>,
+    pub quads: Vec<Quad>,
     names: Vec<String>,
     values: Vec<[f32; 4]>,
+    /// By this the script knows the picture again, 1 or more.
+    pub number: f32,
+    seen: (Vec<u8>, f32),
+    /// The row of numbers that came last from a game that runs apart.
+    pub far: Vec<u8>,
     /// It wants to end.
     pub leave: bool,
 }
@@ -119,6 +150,7 @@ impl App {
             VIEW if data.len() >= RECORD * 4 => {
                 let three = |n: usize| [number(n), number(n + 1), number(n + 2)];
                 self.shot = Shot { right: three(0), up: three(3), forward: three(6), eye: three(9), fov: number(12), near: number(13), far: number(14), plane: std::array::from_fn(|k| number(24 + k)), mirror: number(29) > 0.0 };
+                self.number = number(31);
             }
             PARAMS => self.values.iter_mut().enumerate().for_each(|(n, row)| *row = std::array::from_fn(|k| number(n * 4 + k))),
             MODELS => self.models = data.split(|&b| b == 0).take_while(|t| !t.is_empty()).map(|t| String::from_utf8_lossy(t).into_owned()).collect(),
@@ -127,12 +159,50 @@ impl App {
                 self.nodes.extend((0..data.len() / (NODE * 4)).map(|i| {
                     let at = |n: usize| number(i * NODE + n);
                     let rows = |first: usize, r: usize| std::array::from_fn(|k| at(first + r * 4 + k));
-                    Node { model: at(0) as usize, hidden: [1, 2].map(|bit| at(2) as u32 & bit > 0), matrix: std::array::from_fn(|r| rows(4, r)), value: std::array::from_fn(|r| rows(16, r)) }
+                    Node { model: at(0) as usize, pose: (at(1) >= 0.0).then(|| at(1) as usize), hidden: [1, 2].map(|bit| at(2) as u32 & bit > 0), high: at(3), matrix: std::array::from_fn(|r| rows(4, r)), value: std::array::from_fn(|r| rows(16, r)) }
                 }));
+            }
+            POSES => {
+                self.poses.clear();
+                self.poses.extend((0..data.len() / (POSE * 4)).map(|i| Pose { rows: std::array::from_fn(|k| number(i * POSE + k) as u32), shares: std::array::from_fn(|k| number(i * POSE + 4 + k)) }));
+            }
+            QUADS => {
+                self.quads.clear();
+                self.quads.extend((0..data.len() / size_of::<Quad>()).map(|i| std::array::from_fn(|k| number(i * 12 + k))));
             }
             255 => self.leave = true,
             _ => {}
         }
+    }
+    /// The picture that had this `number` is done, and these are the colours that the display shows of it at `Meter::places`.
+    pub fn see(&mut self, number: f32, colours: impl Iterator<Item = [u8; 3]>) {
+        self.seen.0.clear();
+        self.seen.0.extend(colours.take(GLANCE[0] * GLANCE[1]).flat_map(|[r, g, b]| [255, r, g, b]));
+        self.seen.1 = number;
+    }
+    /// The other way round than `submit`: how many bytes the script gets.
+    pub fn receive(&self, channel: i32, into: &mut [u8]) -> usize {
+        let number = self.seen.1.to_ne_bytes();
+        let from: &[u8] = match channel {
+            SEEN => &self.seen.0,
+            SEEN_OF => &number,
+            FAR => &self.far,
+            _ => &[],
+        };
+        let n = from.len().min(into.len());
+        into[..n].copy_from_slice(&from[..n]);
+        n
+    }
+    /// What is on of the lights of what stands: a number in `HOURS`.
+    pub fn hours(&self) -> usize {
+        self.param("lit").map_or(0, |v| (v[0] as usize).min(2))
+    }
+    /// Towards the sun, and the cosine of the angle from there up to which one sees something of it.
+    pub fn sun(&self) -> Option<(Vec3, f32)> {
+        self.param("towards").map(|[x, y, z, cosine]| ([x, y, z], cosine))
+    }
+    fn param(&self, name: &str) -> Option<[f32; 4]> {
+        self.names.iter().position(|n| n == name).map(|n| self.values[n])
     }
     /// What the materials read, by the names they have there.
     pub fn params(&self) -> impl Iterator<Item = (&str, [f32; 4])> {

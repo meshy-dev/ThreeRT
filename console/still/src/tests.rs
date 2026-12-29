@@ -13,7 +13,7 @@ fn strip() -> Still {
         for pair in pieces.chunks(2) {
             let into = if pair.len() == 2 { groups.len() as u32 } else { NONE };
             for &(a, b, made) in pair {
-                runs.push(Run { made, into, block: 0, material: 0, first, count, center: [(a + b) / 2.0, 0.0, 0.0], half: [(b - a) / 2.0, 0.0, 0.0], under: 0, shown: count / 3 });
+                runs.push(Run { made, into, block: 0, material: 0, first, count, center: [(a + b) / 2.0, 0.0, 0.0], half: [(b - a) / 2.0, 0.0, 0.0], shown: count / 3 });
                 first += count;
                 if made != NONE && into != NONE {
                     links.push([made, into]);
@@ -137,7 +137,7 @@ fn neighbours_are_one_draw() {
     still.stand(&mut eye, [8.0, 0.0, 0.0]);
     let mut choice = Choice::default();
     still.choose(&eye, &View { planes: ALL, radians: 1e-9, budget: u32::MAX, without: &[] }, &mut choice);
-    assert_eq!(choice.draws, [Draw { block: 0, first: 0, count: 16 * 192, near: 0.0, buried: false }]);
+    assert_eq!(choice.draws, [Draw { block: 0, first: 0, count: 16 * 192, near: 0.0, behind: false }]);
 }
 #[test]
 fn gets_finer_slowly() {
@@ -213,9 +213,19 @@ fn a_list_has_the_triangles_that_show() {
     still.pick(&list, ALL, [0.0; 3], &mut choice);
     assert_eq!((choice.triangles, choice.draws.len()), (12, 1));
     still.pick(&list, &[[1.0, 0.0, 0.0, -2.0]], [0.0; 3], &mut choice);
-    assert_eq!(choice.draws, [Draw { block: 0, first: 0, count: 33, near: 9.0, buried: false }]);
+    assert_eq!(choice.draws, [Draw { block: 0, first: 0, count: 33, near: 9.0, behind: false }]);
     still.pick(&list, &[[1.0, 0.0, 0.0, -5.0]], [0.0; 3], &mut choice);
     assert!(choice.draws.is_empty());
+    // One triangle of the first run is mostly behind others from there: it comes after all the rest, in a draw of its own.
+    let (mut still, mask) = (still, |bits: u64| bits.to_le_bytes());
+    let told = [[3, 0, 3 | BEHIND].iter().flat_map(|r: &u32| r.to_le_bytes()).collect(), [0b111_1111_1101, 0b100, 0b10].into_iter().flat_map(mask).collect::<Vec<u8>>()].concat();
+    (still.entries[2].runs, still.entries[2].bytes) = (3, told.len() as u32);
+    let own = |block: u32| corners.get(block as usize).map(Vec::as_slice);
+    let list = still.unpack((1, 0), 5, &told, own, &mut out, 0).unwrap();
+    assert_eq!(out[33..36], [579, 580, 581]);
+    still.pick(&list, ALL, [0.0; 3], &mut choice);
+    assert_eq!(choice.draws, [Draw { block: 0, first: 0, count: 33, near: 0.0, behind: false }, Draw { block: 0, first: 33, count: 3, near: 9.0, behind: true }]);
+    let (still, file) = listed();
     // What is cut off or too long says so.
     assert!(still.unpack((1, 0), 0, &file[48..70], own, &mut out, 0).is_err());
     assert!(still.unpack((1, 0), 0, &file[48..72], own, &mut out[..30], 0).is_err());
@@ -273,7 +283,7 @@ fn row() -> (Still, Vec<u8>, Vec<u8>) {
         file.extend((0..9u16).flat_map(|k| (k % (vertices as u16 / 16)).to_le_bytes()));
         still.parts.push(vertices as u32 + 18);
         still.blocks.push(Block { origin: [n as f32 * 4.0, 0.0, 0.0], unit: 1.0, material: 0, stride: 16, part: n, vertices: 0, indices: vertices as u32, count: vertices as u32 / 16 });
-        still.runs.push(Run { made: NONE, into: NONE, block: n, material: 0, first: 0, count: 9, center: [n as f32 * 4.0 + 2.0, 0.0, 0.0], half: [2.0; 3], under: 0, shown: 3 });
+        still.runs.push(Run { made: NONE, into: NONE, block: n, material: 0, first: 0, count: 9, center: [n as f32 * 4.0 + 2.0, 0.0, 0.0], half: [2.0; 3], shown: 3 });
     }
     (still.from, still.size, still.table, still.seen) = ([0.0; 2], [6, 1], (1..7).collect(), vec![63; 6]);
     still.views = vec!["view".into(), "mirror".into()];
@@ -305,9 +315,8 @@ fn a_stream_has_what_shows_from_a_place_and_no_more_than_fits() {
     assert_eq!((still.portion(), still.place(&[&[0, 1]]), still.place(&[&[1]])), (64, 24, 8));
     assert_eq!((still.nearest([9.0, 0.0, 0.0]), still.nearest([-50.0, 0.0, 9.0]), still.nearest([50.0, 0.0, 0.0])), (2, 0, 5));
     let (still, room) = (Arc::new(still), Room(Arc::new(std::sync::Mutex::new([vec![Vec::new(); 3], vec![Vec::new(); 2]]))));
-    let source = std::io::Cursor::new;
-    assert!(Stream::new(Arc::new(strip()), source(Vec::new()), vec![], &[&[0]], room.clone(), [1, 1]).is_err());
-    let stream = Stream::new(still.clone(), source(file), vec![source(told)], &[&[0, 1]], room.clone(), [3, 2]).unwrap();
+    assert!(Stream::new(Arc::new(strip()), Vec::new(), vec![], &[&[0]], room.clone(), [1, 1]).is_err());
+    let stream = Stream::new(still.clone(), file, vec![told], &[&[0, 1]], room.clone(), [3, 2]).unwrap();
     let mut choice = Choice::default();
     for n in [0usize, 1, 3, 5, 4, 0] {
         let place = stream.place(&[(n, 0), ((n + 1) % 6, 0)], |_| None).unwrap();
@@ -336,7 +345,7 @@ fn a_stream_has_what_shows_from_a_place_and_no_more_than_fits() {
     // Two portions for a place that needs two, but somebody has another one that needs one of them.
     let (still, file, told) = row();
     let still = Arc::new(still);
-    let stream = Stream::new(still.clone(), source(file), vec![source(told)], &[&[0, 1]], room, [1, 1]).unwrap();
+    let stream = Stream::new(still.clone(), file, vec![told], &[&[0, 1]], room, [1, 1]).unwrap();
     assert!(stream.place(&[(0, 0)], |_| None).is_err(), "two portions in the room of one");
 }
 
@@ -361,6 +370,25 @@ fn a_picture_adapts_to_its_light() {
     }
     let seen: std::collections::HashSet<_> = (0..200).flat_map(|n| Meter::places([960, 544], n)).collect();
     assert!(seen.iter().all(|p| p[0] < 960 && p[1] < 544) && seen.len() > 50_000);
+}
+
+#[test]
+fn words_are_corners_of_quads() {
+    let mut app = App::default();
+    let quad: Quad = [640.0, 360.0, 320.0, 180.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.5, 0.0, 1.0];
+    app.submit(5, &[quad, quad].concat().iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>());
+    assert_eq!(app.quads, [quad; 2]);
+    let mut out = Vec::new();
+    letters(&app.quads, &mut out);
+    assert_eq!(out.len(), 2 * 4 * LETTER);
+    let last = &out[3 * LETTER..4 * LETTER];
+    let number = |n: usize| i16::from_le_bytes([last[2 * n], last[2 * n + 1]]) as f32;
+    let place = |row: usize| FLAT[4 * row] * number(0) + FLAT[4 * row + 1] * number(1) + FLAT[4 * row + 3];
+    // Its low right corner, three quarters of the way across and down.
+    assert_eq!(([place(0), place(1)], [number(4), number(5)].map(|v| v / 32000.0), &last[12..]), ([0.5, -0.5], [0.75, 1.0], &[255, 128, 0, 255][..]));
+    assert_eq!(corners()[6..12], [4, 5, 6, 6, 5, 7]);
+    app.submit(5, &[]);
+    assert!(app.quads.is_empty());
 }
 
 #[test]
@@ -391,14 +419,23 @@ fn a_scripts_numbers_arrive() {
         assert_eq!(seen(world), clip[3] >= 0.0 && clip[0].abs() <= clip[3] && clip[1].abs() <= clip[3], "{p:?} {clip:?}");
         assert!(clip[2] < 0.9981 * clip[3].abs());
     }
+    // The other way: a glance at the picture that had this number.
+    view[31] = 7.0;
+    app.submit(1, &bytes(&view));
+    let mut into = [9u8; 8];
+    assert_eq!((app.receive(0, &mut into), app.number), (0, 7.0));
+    app.see(app.number, [[1, 2, 3], [4, 5, 6]].into_iter());
+    assert_eq!((app.receive(0, &mut into), into), (8, [255, 1, 2, 3, 255, 4, 5, 6]));
+    assert_eq!((app.receive(1, &mut into[..4]), &into[..4]), (4, &7f32.to_ne_bytes()[..]));
+    assert_eq!(app.receive(2, &mut into), 0);
     assert!(!app.leave);
     app.submit(255, &[]);
     assert!(app.leave);
 }
 
-/// bodies.bin with one model: two levels of a triangle and its shade.
+/// bodies.bin with one model: two levels of a triangle that has two poses, and its shade.
 fn body() -> Vec<u8> {
-    let mut out = b"BOD1".to_vec();
+    let mut out = b"BOD2".to_vec();
     let word = |out: &mut Vec<u8>, n: u32| out.extend(n.to_le_bytes());
     let text = |out: &mut Vec<u8>, s: &str| {
         out.extend((s.len() as u32).to_le_bytes());
@@ -406,28 +443,29 @@ fn body() -> Vec<u8> {
         out.resize(out.len().next_multiple_of(4), 0);
     };
     word(&mut out, 1);
-    text(&mut out, "0.0");
+    text(&mut out, "0");
     [0.0f32, 1.0, 0.0, 2.0].iter().for_each(|v| out.extend(v.to_le_bytes()));
     word(&mut out, 2);
     [0.0f32, 0.05].iter().for_each(|v| out.extend(v.to_le_bytes()));
     word(&mut out, 2);
-    for (material, levels) in [("body", [[36, 6], [48, 3]]), ("shade", [[48, 3], [48, 3]])] {
+    for (material, poses, levels) in [("bent", 2, [[36, 6], [48, 3]]), ("shade", 0, [[48, 3], [48, 3]])] {
         text(&mut out, material);
         [0.5f32, 0.0, 0.0, 0.25].iter().for_each(|v| out.extend(v.to_le_bytes()));
-        [12, 0, 3].iter().for_each(|&n| word(&mut out, n));
+        [12, 0, 3, poses, 56].iter().for_each(|&n| word(&mut out, n));
         levels.as_flattened().iter().for_each(|&n| word(&mut out, n));
     }
-    word(&mut out, 54);
+    word(&mut out, 56 + 72);
     out.extend([0; 36]);
-    [0u16, 1, 2, 2, 1, 0, 0, 1, 2].iter().for_each(|i| out.extend(i.to_le_bytes()));
+    [0u16, 1, 2, 2, 1, 0, 0, 1, 2, 0].iter().for_each(|i| out.extend(i.to_le_bytes()));
+    out.extend([0; 72]);
     out
 }
 /// A quarter turn about y, and 10 m along x.
 const TURNED: [[f32; 4]; 3] = [[0.0, 0.0, 1.0, 10.0], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]];
 fn moving(place: f32, hidden: bool) -> App {
     let mut app = App::default();
-    app.models = vec!["0.0".into()];
-    app.nodes = vec![Node { model: 0, hidden: [hidden; 2], matrix: TURNED, value: [[0.0; 4]; 4] }];
+    app.models = vec!["0".into()];
+    app.nodes = vec![Node { model: 0, pose: None, hidden: [hidden; 2], high: 0.5, matrix: TURNED, value: [[0.0; 4]; 4] }];
     app.nodes[0].matrix[0][3] = place;
     app
 }
@@ -435,7 +473,7 @@ fn moving(place: f32, hidden: bool) -> App {
 fn a_body_has_the_level_that_its_distance_asks_for() {
     let bytes = body();
     let (bodies, data) = Bodies::read(&bytes).unwrap();
-    assert_eq!((bodies.meshes.len(), data.len(), bodies.meshes[1].blends), (2, 54, true));
+    assert_eq!((bodies.meshes.len(), data.len(), bodies.meshes[1].blends), (2, 128, true));
     let mut out = Vec::new();
     // 5 cm are 1/1000 of 50 m, from the nearest of it: its radius is 2.
     for (place, count) in [(10.0, 6), (51.0, 6), (53.0, 3), (900.0, 3)] {
@@ -451,6 +489,24 @@ fn a_body_has_the_level_that_its_distance_asks_for() {
     assert_eq!(out.len(), 2);
     bodies.choose(&moving(10.0, true), [0.0; 3], &[], 0.001, false, &mut out);
     assert!(out.is_empty());
+}
+#[test]
+fn a_body_that_bends_says_where_its_poses_are() {
+    let bytes = body();
+    let (bodies, mut app) = (Bodies::read(&bytes).unwrap().0, moving(10.0, false));
+    let rows = |app: &App, mesh: usize| bodies.meshes[mesh].rows(app.pose(&app.nodes[0]));
+    // Nothing said is its first pose, and what is stiff has none.
+    assert_eq!((rows(&app, 0), rows(&app, 1), app.pose(&app.nodes[0]).shares), (Some([56; 4]), None, [1.0, 0.0, 0.0, 0.0]));
+    // What a script says, and a pose too many is the last.
+    let mut node = [0.0f32; 32];
+    node[1] = 1.0;
+    let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>();
+    app.submit(7, &bytes(&[[0.0; 8], [1.0, 0.0, 1.0, 9.0, 0.5, 0.25, 0.25, 0.0]].concat()));
+    app.submit(4, &bytes(&node));
+    assert_eq!((rows(&app, 0), app.pose(&app.nodes[0]).shares), (Some([92, 56, 92, 92]), [0.5, 0.25, 0.25, 0.0]));
+    node[1] = -1.0;
+    app.submit(4, &bytes(&node));
+    assert_eq!(app.nodes[0].pose, None);
 }
 #[test]
 fn what_blends_comes_last_and_from_the_back() {
@@ -513,13 +569,53 @@ fn a_mirror_has_no_panes_and_nothing_that_hides_from_it() {
     assert_eq!(out.iter().map(|m| m.count).collect::<Vec<_>>(), [6, 3]);
 }
 #[test]
+fn shadows_lie_where_the_script_looks_down_from_above() {
+    let bytes = body();
+    let (bodies, mut app, mut above) = (Bodies::read(&bytes).unwrap().0, moving(12.0, false), Above::default());
+    let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>();
+    // Nothing without a script that says where.
+    above.look(&app, &bodies, 0.001);
+    assert!(above.marks.is_empty() && !above.touches([0.0; 3], [100.0; 3]));
+    // An eye 2 m over the ground at x = 5, and 20 m around x = 10.
+    app.submit(0, b"p_over0\0p_over1\0p_over2\0\0");
+    let mut view = [0.0f32; 40];
+    (view[9], view[10]) = (5.0, 2.0);
+    app.submit(1, &bytes(&view));
+    app.submit(2, &bytes(&[0.05, 0.0, 0.0, 0.25, 0.0, 0.0, 0.05, 0.5, 0.0, 1.0, 0.0, 2.0]));
+    above.look(&app, &bodies, 0.001);
+    // The body before its shade.
+    assert_eq!(above.marks.iter().map(|m| m.mesh).collect::<Vec<_>>(), [0, 1]);
+    let (node, clip) = (app.nodes[0], |m: [f32; 16], p: Vec3| -> [f32; 4] { std::array::from_fn(|r| m[4 * r] * p[0] + m[4 * r + 1] * p[1] + m[4 * r + 2] * p[2] + m[4 * r + 3]) });
+    for p in [[0.0, 0.0, 0.0], [1.0, 0.5, -2.0], [-0.3, 1.7, 0.4]] {
+        let (at, own) = (node.place(p), clip(above.matrix(&node, [0.5, 0.0, 0.0], 0.25), [(p[0] - 0.5) * 4.0, p[1] * 4.0, p[2] * 4.0]));
+        [(at[0] - 10.0) * 0.1, -at[2] * 0.1, 0.0, 1.0].iter().zip(own).for_each(|(a, b)| assert!((a - b).abs() < 1e-5, "{own:?}"));
+    }
+    // On the ground beside it, not on a wall above that, nor on ground that is far away.
+    assert!(above.touches([14.0, 0.0, 0.0], [0.5; 3]) && !above.touches([14.0, 4.0, 0.0], [0.5; 3]) && !above.touches([30.0, 0.0, 0.0], [0.5; 3]));
+    // One that has none, and one that is outside.
+    for (place, high) in [(12.0, -1.0), (40.0, 0.0)] {
+        app.nodes = moving(place, false).nodes;
+        app.nodes[0].high = high;
+        above.look(&app, &bodies, 0.001);
+        assert!(above.marks.is_empty(), "{place} {high}");
+    }
+}
+#[test]
 fn a_material_says_which_programs_draw_it() {
-    let look = |name| { let l = Look::of(name); (l.view, l.dry, l.mirrored, l.map) };
-    assert_eq!(look("plain"), ("plain", "plain", Some("plain.m".to_string()), None));
-    assert_eq!(look("mapped:wall"), ("mapped", "mapped", Some("mapped.m".to_string()), Some("wall")));
-    assert_eq!(look("wet"), ("wet", "plain", None, None));
-    assert_eq!(look("mappedwet:road"), ("mappedwet", "mapped", None, Some("road")));
-    assert_eq!(look("rain"), ("rain", "rain", None, None));
+    let look = |name| {
+        let Look { view, dry, mirrored, above, near, map } = Look::of(name);
+        let text = |name: &Option<String>| name.clone().unwrap_or("-".into());
+        [view.unwrap_or("-").into(), dry.unwrap_or("-").into(), text(&mirrored), text(&above), text(&near[0]), text(&near[1]), map.unwrap_or("-").into()].join(" ")
+    };
+    assert_eq!(look("plain"), "plain plain plain.m - plain.n plain.n -");
+    assert_eq!(look("mapped:wall"), "mapped mapped mapped.m - mapped.n mapped.n wall");
+    assert_eq!(look("gloss"), "gloss gloss gloss.m - - - -");
+    assert_eq!(look("wet"), "wet plain - - wet.n plain.n -");
+    assert_eq!(look("mappedwet:road"), "mappedwet mapped - - mappedwet.n mapped.n road");
+    assert_eq!(look("mappedbent:coat"), "mappedbent mappedbent mappedbent.m mappedbent.s - - coat");
+    assert_eq!(look("shade"), "- - - shade - - -");
+    assert_eq!(look("rain"), "rain rain - - - - -");
+    assert_eq!(look("water"), "water - - - water.n - -");
 }
 #[test]
 fn bodies_that_lead_nowhere_are_refused() {
@@ -527,8 +623,56 @@ fn bodies_that_lead_nowhere_are_refused() {
     assert!(Bodies::read(&good[..good.len() - 1]).is_err());
     // An index of a fourth vertex.
     let mut bad = good.clone();
-    let last = bad.len() - 2;
+    let last = bad.len() - 72 - 4;
     bad[last] = 3;
     assert!(Bodies::read(&bad).is_err());
-    assert!(Bodies::read(b"BOD1\0\0\0\0\0\0\0\0").unwrap().0.meshes.is_empty());
+    assert!(Bodies::read(b"BOD2\0\0\0\0\0\0\0\0").unwrap().0.meshes.is_empty());
+}
+#[test]
+fn a_game_that_runs_apart_says_what_the_script_asks_for() {
+    let mut app = App::default();
+    app.far = vec![1, 2, 3, 4, 5];
+    // Its head first, then all of it.
+    let mut into = [0u8; 5];
+    assert_eq!((app.receive(2, &mut into[..2]), into), (2, [1, 2, 0, 0, 0]));
+    assert_eq!((app.receive(2, &mut into), into), (5, [1, 2, 3, 4, 5]));
+}
+/// A ring of the sky at the horizon: `count` cells of two triangles, seen from inside.
+fn horizon(count: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = [2 * count as u32, 8, 6 * count as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+    for n in 0..count {
+        let (s, c) = (n as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
+        for y in [0i16, 3200] {
+            out.extend([(c * 32000.0) as i16, y, (s * 32000.0) as i16, 0].iter().flat_map(|v| v.to_le_bytes()));
+        }
+    }
+    let at = |n: usize, up: usize| (2 * (n % count) + up) as u16;
+    out.extend((0..count).flat_map(|n| [at(n, 0), at(n, 1), at(n + 1, 0), at(n + 1, 0), at(n, 1), at(n + 1, 1)]).flat_map(|n| n.to_le_bytes()));
+    out
+}
+#[test]
+fn only_the_sky_near_the_sun_has_its_program() {
+    let bytes = horizon(48);
+    let dome = Dome::read(&bytes).unwrap();
+    assert_eq!((dome.vertices.len(), dome.stride, dome.count, dome.indices.end), (96 * 8, 8, 288, bytes.len()));
+    let all = |lists: &[Vec<(u32, u32)>; 2]| lists.iter().flatten().map(|(_, n)| n).sum::<u32>();
+    // Twelve triangles are 45 degrees of it. The sun is in the middle of the first of those, and its glare 10 degrees wide.
+    let (s, c) = 22.5f32.to_radians().sin_cos();
+    let near = dome.split([c, 0.0, s], 10f32.to_radians().cos());
+    assert_eq!((&near[0][..], all(&near)), (&[(0, 36)][..], 288));
+    // Where it is close to a neighbour that has it too, and all around it when it is as wide as the sky.
+    assert_eq!(dome.split([1.0, 0.0, 0.0], 0.99)[0], [(0, 36), (252, 36)]);
+    assert_eq!(dome.split([c, 0.0, s], -1.0), [vec![(0, 288)], vec![]]);
+    // A sun of which one sees nothing, and one that is on the other side of the world.
+    assert_eq!(dome.split([c, 0.0, s], 2.0), [vec![], vec![(0, 288)]]);
+    assert_eq!(dome.split([0.0, -1.0, 0.0], 0.99)[0], []);
+    assert!(Dome::read(&bytes[..bytes.len() - 1]).is_err());
+}
+#[test]
+fn the_script_says_which_lights_are_on() {
+    let mut app = App::default();
+    assert_eq!((app.hours(), app.sun()), (0, None));
+    app.submit(0, b"p_lit\0p_towards\0\0");
+    app.submit(2, &[2.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.9].iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>());
+    assert_eq!((app.hours(), app.sun()), (2, Some(([0.0, 1.0, 0.0], 0.9))));
 }

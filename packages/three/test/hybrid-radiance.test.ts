@@ -5,7 +5,7 @@ import { float, vec4 } from "three/tsl";
 import type { RenderGraph } from "../src/hybrid/graph/graph.ts";
 import { RadianceCache, radianceBytes } from "../src/hybrid/lighting/radiance.ts";
 import { TemporalFilter } from "../src/hybrid/lighting/temporal.ts";
-import { emptyStats } from "../src/hybrid/settings/options.ts";
+import { emptyStats, planRayGrid } from "../src/hybrid/settings/options.ts";
 import type { FeatureView } from "../src/hybrid/view/feature.ts";
 import { MotionTable } from "../src/hybrid/view/motion.ts";
 import { ViewParams } from "../src/hybrid/view/view.ts";
@@ -130,4 +130,16 @@ test("the cache traces for itself, and only the rays that read it have its table
   // Diagnostics cost nothing unless somebody asks for them.
   assert.match(cells, /atomicAdd\(&rayCounts/);
   for (const code of Object.values(shadersOf({ ...cached, counters: undefined }))) assert.doesNotMatch(code, /rayCounts/);
+});
+
+test("a cell sends half as many rays where the picture does", () => {
+  for (const [diffuseRayScale, rays, inMirrors] of [[0.5, 8, 2], [1, 16, 1]] as const) {
+    const cells = shadersOf({ paths: () => "// secondary lighting", motion: true, radianceCache: true,
+      grid: planRayGrid({ diffuseSamples: 1, diffuseRayScale }) })["radiance cache"]!;
+    assert.ok(cells.includes(`k < ${rays}u; k++`));
+    // A mirror shows the noise of a cell, so there it has 16 rays with either grid.
+    assert.ok(cells.includes(`select(1u, ${inMirrors}u, gathers && (marks & KEEPS_MIRROR) != 0u)`));
+    // A workgroup traces for as many cells as fit into it.
+    assert.ok(cells.includes(`group.x * ${64 / rays}u + lane / ${rays}u`));
+  }
 });

@@ -216,13 +216,15 @@ fn readAround(first: vec2i, index: i32, size: vec2i, strength: f32) {
     around[i] = seen;
   }
 }
-// Without the corners of five by five.
-fn surroundings(at: vec2i) -> Surroundings {
+// Without the corners of five by five. In a mirror pixels differ in what they show and hardly in noise, so it looks at those
+// next to it: farther ones would let more of the past pass.
+fn surroundings(at: vec2i, rough: f32) -> Surroundings {
+  let apart = select(APART,1,rough < MIRROR_WIDTH);
   var sum = vec4f(0);
   var squares = vec3f(0);
   for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
     if (abs(x*y) == 4) { continue; }
-    let c = around[(at.y+(y+2)*APART)*AROUND+at.x+(x+2)*APART];
+    let c = around[(at.y+2*APART+y*apart)*AROUND+at.x+2*APART+x*apart];
     sum += c;
     squares += c.xyz*c.xyz;
   } }
@@ -281,7 +283,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u, @builtin(loca
       let strength = 0.1*params.exposure;
       let unit = 1.0/params.exposure;
       let own = all(p == gridPixel(p/reflectionStride,size,reflectionStride));
-      var near = surroundings(vec2i(local.xy));
+      var near = surroundings(vec2i(local.xy),rough);
       // A pixel without a ray of its own has its light from its neighbours, so they say less about it.
       near.extent *= select(2.0,1.0,own);
       let a = toLumaChroma(compressLight(surface.rgb,strength));
