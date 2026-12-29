@@ -11,7 +11,7 @@ import { resolveDevPath } from "../src/dev.ts";
 import { init, titleOf, idOf } from "../src/init.ts";
 import { parseArgs } from "../threert.ts";
 import { desktopArgs } from "../src/desktop.ts";
-import { packageProject } from "../src/package.ts";
+import { beyond, packageProject } from "../src/package.ts";
 import { fileName } from "../src/macos.ts";
 
 test("desktop markup resolves relative to the project and still needs an application", () => {
@@ -71,19 +71,12 @@ test("desktop can build the Vulkan FSR runtime and select the SDK upscaler", () 
   assert.deepEqual(desktopArgs(parseArgs(["build", "desktop", ...sdk])), sdk);
 });
 
-test("half-rate coverage repair stays optional and accepts no value", () => {
-  const opts=["build","desktop","--renderer","hybrid"];
-  assert.deepEqual(desktopArgs(parseArgs(opts)),["--renderer","hybrid"]);
-  assert.deepEqual(desktopArgs(parseArgs([...opts,"--coverage-repair"])),["--renderer","hybrid","--coverage-repair"]);
-  assert.throws(()=>desktopArgs(parseArgs([...opts,"--coverage-repair=no"])),/takes no value/);
-});
-
-test("prewarming is opt-in and cannot consume the application path", () => {
+test("a switch cannot consume the application path or take a value", () => {
   const opts = ["build","game.ts","--renderer","hybrid"];
-  assert.ok(!desktopArgs(parseArgs(opts)).includes("--prewarm"));
-  const args = desktopArgs(parseArgs([...opts,"--prewarm","--js-only"]));
-  assert.ok(args.includes("--prewarm") && args.includes("--js-only"));
-  assert.throws(()=>desktopArgs(parseArgs([...opts,"--prewarm=false"])),/takes no value/);
+  assert.ok(!desktopArgs(parseArgs(opts)).includes("--analyze"));
+  const args = desktopArgs(parseArgs([...opts,"--analyze","--js-only"]));
+  assert.ok(args.includes("--analyze") && args.includes("--js-only"));
+  assert.throws(()=>desktopArgs(parseArgs([...opts,"--analyze=false"])),/takes no value/);
 });
 
 test("analyze supports a positional hybrid entry and rejects conflicting paths", () => {
@@ -220,8 +213,48 @@ test("init --template widget makes a project for the desktop, and it fits that h
   const { plan } = await import("../src/macos.ts"), made = await plan(m);
   assert.deepEqual([made.viewport.size, made.viewport.fixed], [[320, 340], true]);
   await assert.rejects(plan({ ...m, requires: ["input.gamepad.haptics.none"] } as typeof m), /does not fit macos-widget/);
-  assert.throws(() => init(join(parent, "x"), { template: "poster" }), /No template poster: game, widget/);
+  assert.throws(() => init(join(parent, "x"), { template: "poster" }), /No template poster: game, raytraced, widget/);
   rmSync(parent, { recursive: true, force: true });
+});
+
+test("init --template raytraced makes a project for an iPhone app of its own", async () => {
+  const parent = mkdtempSync(join(tmpdir(), "threert-init-")), dir = join(parent, "night-train");
+  const log = console.log;
+  let said = "";
+  console.log = (line: string) => { said += line; };
+  try { init(dir, { template: "raytraced" }); } finally { console.log = log; }
+  assert.match(said, /threert run ios --team/);
+  const m = loadManifest(dir);
+  assert.deepEqual([m.name, m.id, m.renderer], ["Night Train", "com.example.nighttrain", "hybrid"]);
+  const { out } = await packageProject(dir, m);
+  assert.ok(existsSync(join(out, "assets/room.json")) && existsSync(join(out, "game.js")));
+  rmSync(parent, { recursive: true, force: true });
+});
+
+test("an app leaves out the files that its devices never read", async () => {
+  const root = project({ "src/main.ts": "console.log(1);", "scene/a.bin": "a", "scene/light0.bin": "b", "scene/light1.bin": "c", "scene/deep/light2.bin": "d" }, { assets: "scene", renderer: "hybrid" });
+  const m = loadManifest(root), staged = join(root, "app");
+  await packageProject(root, m, { out: staged, exclude: beyond({ ...m, needs: { "scene/light*.bin": { watts: 20 }, "scene/a.bin": { watts: 5 } } }, 8) });
+  assert.ok(existsSync(join(staged, "scene/a.bin")) && existsSync(join(staged, "scene/deep/light2.bin")), "* stays within a folder");
+  assert.ok(!existsSync(join(staged, "scene/light0.bin")) && !existsSync(join(staged, "scene/light1.bin")));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(staged, "files.json"), "utf8")).files).filter(f => f.includes("light")), ["scene/deep/light2.bin"]);
+  await assert.rejects(packageProject(root, m, { out: staged, exclude: ["scene/gone.bin"] }), /Nothing in scene to exclude at scene\/gone.bin/);
+  const problems = (needs: unknown) => validateManifest({ ...JSON.parse(readFileSync(join(root, "threert.json"), "utf8")), needs }, root);
+  assert.deepEqual(problems({ "scene/light*.bin": { watts: 20 } }), []);
+  assert.match(problems({ "../x": { watts: 20 } }).join(), /needs: \.\.\/x is not a path inside the project/);
+  assert.match(problems({ "scene/a.bin": { watts: 0 } }).join(), /needs\["scene\/a\.bin"\]/);
+  assert.match(problems(["scene/a.bin"]).join(), /needs must be an object/);
+});
+
+test("an iPhone app asks for what signs it before it builds anything", { skip: process.platform !== "darwin" }, async () => {
+  const ios = await import("../src/ios.ts"), root = project({ "src/main.ts": "" }), team = process.env.THREERT_TEAM;
+  delete process.env.THREERT_TEAM;
+  try {
+    await assert.rejects(ios.build(root, { ...loadManifest(root), renderer: "hybrid" }, {}), /--team/);
+    await assert.rejects(ios.build(root, { ...loadManifest(root), renderer: "hybrid" }, { team: "ABCDE12345", identity: "x" }), /signed by Xcode/);
+    await assert.rejects(ios.build(root, loadManifest(root), { archive: true }), /for ray traced games/);
+  } finally { if (team !== undefined) process.env.THREERT_TEAM = team; }
+  assert.ok(!existsSync(join(root, ".threert")));
 });
 
 test("the templates have the same types", () => {
@@ -259,11 +292,11 @@ test("projects for the desktop clients describe a hybrid renderer, a web page an
   const root = project({ "web/main.ts": "", "web/page.html": "", "web/scene/a.bin": "", "poster.webp": "" });
   const problems = (extra: Record<string, unknown>) => validateManifest({ name: "G", id: "com.example.g", version: "1", build: 1, entry: "web/main.ts", input, ...extra }, root);
   assert.deepEqual(problems({ description: "A street.", root: "web", html: "web/page.html", assets: "web/scene", renderer: "hybrid",
-    hybrid: { quality: "medium", renderScale: 0.75, maxShadowLights: 11, diffuseBounces: 2, coverageRepair: true, prewarm: false }, poster: "poster.webp", web: "https://example.com/play/", package: "https://example.com/threert/" }), []);
+    hybrid: { quality: "medium", renderScale: 0.75, maxShadowLights: 11, diffuseBounces: 2, shadows: false }, poster: "poster.webp", web: "https://example.com/play/", package: "https://example.com/threert/" }), []);
   assert.match(problems({ renderer: "webgl2" }).join(), /renderer/);
   assert.match(problems({ hybrid: { quality: "medium" } }).join(), /hybrid/);
   assert.match(problems({ renderer: "hybrid", hybrid: { sparkle: 1 } }).join(), /hybrid\.sparkle/);
-  for (const key of ["coverageRepair", "prewarm"]) {
+  for (const key of ["reflections", "shadows"]) {
     for (const value of [1, "true", null]) {
       assert.ok(problems({ renderer: "hybrid", hybrid: { [key]: value } }).includes(`hybrid.${key} must be a boolean`));
     }
@@ -293,11 +326,11 @@ test("package bundles one module, keeps assets under the site root and lists eve
   assert.deepEqual(Object.keys(plan.files).sort(), ["game.js", "index.html", "scene/a.bin"]);
   assert.equal(plan.renderer, "hybrid");
   assert.deepEqual(plan.hybrid, {
-    renderScale: 2 / 3, rayScale: 0.5, shadowSamples: 4, aoSamples: 0,
+    renderScale: 2 / 3, rayScale: 0.5, shadowSamples: 1, aoSamples: 0,
     diffuseSamples: 2, reflectionSamples: 2, reflectionBounces: 1,
     maxTransparentLayers: 4, maxTransmissionCrossings: 4,
   });
-  assert.equal(plan.hybridV2, undefined);
+  assert.deepEqual(plan.hybridV2, { shadowRayScale: 1 });
   assert.equal(plan.files["scene/a.bin"].sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   const code = readFileSync(join(result.out, "game.js"), "utf8");
   assert.equal(plan.modules["game.js"].length, code.length);

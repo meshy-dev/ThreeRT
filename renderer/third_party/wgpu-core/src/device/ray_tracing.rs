@@ -249,7 +249,16 @@ impl Device {
         self: &Arc<Self>,
         desc: &resource::TlasDescriptor,
     ) -> (Arc<resource::Tlas>, Option<CreateTlasError>) {
-        let (tlas, error) = match self.create_tlas_inner(desc) {
+        self.create_tlas_in(desc, None)
+    }
+
+    /// ThreeRT patch: keeps the instances in `instances`, if any, where shaders can place them (PATCH.md).
+    pub fn create_tlas_in(
+        self: &Arc<Self>,
+        desc: &resource::TlasDescriptor,
+        instances: Option<Arc<resource::Buffer>>,
+    ) -> (Arc<resource::Tlas>, Option<CreateTlasError>) {
+        let (tlas, error) = match self.create_tlas_inner(desc, instances) {
             Ok(tlas) => (tlas, None),
             Err(e) => (resource::Tlas::invalid(Arc::clone(self), desc), Some(e)),
         };
@@ -269,6 +278,7 @@ impl Device {
     pub(crate) fn create_tlas_inner(
         self: &Arc<Self>,
         desc: &resource::TlasDescriptor,
+        instances: Option<Arc<resource::Buffer>>,
     ) -> Result<Arc<resource::Tlas>, CreateTlasError> {
         self.check_is_valid()?;
         self.require_acceleration_structures()?;
@@ -294,6 +304,21 @@ impl Device {
             .contains(wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
         {
             self.require_features(Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)?;
+        }
+
+        let instance_buffer_size = self
+            .alignments
+            .raw_tlas_instance_size
+            .checked_mul(desc.max_instances.max(1))
+            .expect("max_tlas_instance_count should not allow excessive buffer size");
+        if let Some(buffer) = &instances {
+            buffer.check_is_valid()?;
+            buffer.same_device(self)?;
+            buffer.check_usage(wgt::BufferUsages::TLAS_INPUT | wgt::BufferUsages::COPY_DST)?;
+            let size = u64::from(instance_buffer_size);
+            if buffer.size < size {
+                return Err(CreateTlasError::InstanceBufferSize(size, buffer.size));
+            }
         }
 
         let size_info = unsafe {
@@ -322,21 +347,21 @@ impl Device {
         }
         .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
 
-        let instance_buffer_size = self
-            .alignments
-            .raw_tlas_instance_size
-            .checked_mul(desc.max_instances.max(1))
-            .expect("max_tlas_instance_count should not allow excessive buffer size");
-        let (instance_buffer, _) = unsafe {
-            self.raw().create_buffer(&hal::BufferDescriptor {
-                label: hal_label(Some("(wgpu-core) instances_buffer"), self.instance_flags),
-                size: u64::from(instance_buffer_size),
-                usage: wgt::BufferUses::COPY_DST
-                    | wgt::BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT,
-                memory_flags: hal::MemoryFlags::PREFER_COHERENT,
-            })
-        }
-        .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
+        let instance_buffer = if let Some(buffer) = instances {
+            resource::TlasInstanceBuffer::Shared(buffer)
+        } else {
+            let (buffer, _) = unsafe {
+                self.raw().create_buffer(&hal::BufferDescriptor {
+                    label: hal_label(Some("(wgpu-core) instances_buffer"), self.instance_flags),
+                    size: u64::from(instance_buffer_size),
+                    usage: wgt::BufferUses::COPY_DST
+                        | wgt::BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT,
+                    memory_flags: hal::MemoryFlags::PREFER_COHERENT,
+                })
+            }
+            .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
+            resource::TlasInstanceBuffer::Own(buffer)
+        };
 
         Ok(Arc::new(resource::Tlas {
             state: ResourceState::Valid(resource::TlasState {

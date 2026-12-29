@@ -385,7 +385,25 @@ export type HybridAttribute = {
   instanced: boolean;
   /** Explicit bufferAttribute(...) input. Named inputs resolve on the current geometry. */
   source?: import("three").BufferAttribute | import("three").InterleavedBufferAttribute;
+  /** The attribute itself where compute shaders write it, so that only the GPU has its values. */
+  storage?: import("three").BufferAttribute;
 };
+
+/** What a hybrid vertex program reads of the GPU. */
+export interface VertexResource {
+  /** The variable of the program. */
+  name: string;
+  type: string;
+  /** For a buffer. */
+  space?: "storage,read" | "uniform";
+  /** Its `value` is the attribute, array or texture. An application can put in another one at any time. */
+  node: { value: any };
+  /** The attribute of the geometry with this name, instead of the value of the node. */
+  attribute?: string;
+}
+
+/** A buffer that a surface reads at a hit. An application can put another attribute into the node at any time. */
+export type StorageInput = Pick<VertexResource, "node" | "attribute">;
 
 /** A node material's surface slots as a material function (`@threert/three/tsl`, docs/MATERIAL_FUNCTIONS.md). */
 export interface CompiledNodeMaterial {
@@ -402,8 +420,8 @@ export interface CompiledNodeMaterial {
   params(frame: NodeMaterialFrame): number[];
   /** The function's textures, up to eight on the path ABI or sixteen with extended hybrid bindings. */
   textures: import("three").Texture[];
-  /** Read-only storage nodes used by the hybrid surface, in shader order. */
-  storage?: import("three").BufferAttribute[];
+  /** The storage buffers that the hybrid surface reads, by their number in the shader. */
+  storage?: StorageInput[];
   /** The slots compiled. */
   used: string[];
   /**
@@ -442,8 +460,10 @@ export interface CompiledNodeMaterial {
    */
   vertex: {
     name: string; code: string; helpers: string; params(frame: NodeMaterialFrame): number[];
-    /** Hybrid compute bindings. Path vertex programs receive no sampled images. */
-    textures?: import("three").Texture[];
+    /** Hybrid compute bindings. Path vertex programs receive none. */
+    resources?: VertexResource[];
+    /** The program also gives the normal of the vertex, in the mesh's own space. */
+    normal?: boolean;
     /** Width of the hybrid vertex uniform block, in vec4 rows. */
     parameterSlots?: number;
     /** The camera still needs the authored position graph's varyingProperty writes. */
@@ -480,8 +500,8 @@ export interface CompiledParticleFunction {
   code: string;
   /** Module-scope WGSL the body calls. */
   helpers: string;
-  /** The 32 parameter floats as the uniforms are now, for the object in `frame.object`. */
-  params(frame: NodeMaterialFrame): number[];
+  /** The 32 parameter floats as the uniforms are now, for the object in `frame.object`. It can write over earlier ones. */
+  params(frame: NodeMaterialFrame, out?: number[], next?: boolean): number[];
   /** Native hybrid placement inputs, addressed by the source instance or point index. */
   attributes?: HybridAttribute[];
   /** vec4s of data a particle has (`engine.particleData`): the attributes that are a value of each instance. 0: none. */
@@ -500,6 +520,10 @@ export interface CompiledParticleFunction {
   own: boolean;
 }
 
+/** What a hit knows of the pixel: enough for the "levels" of textures, or also to estimate the derivatives of pure
+ * position and attribute expressions. "rgb" confines these to RGB independent of an explicit opacity graph. */
+export type SurfaceFootprint = boolean | "rgb" | "levels";
+
 /** What a compile is told of the object the material is on. */
 export interface NodeMaterialContext {
   /** Hit program for the native WebGPU secondary pass, using its texture
@@ -508,15 +532,16 @@ export interface NodeMaterialContext {
     /** A hit-property table with three direct parameter blocks after the inline
      * block. extraResources also allows indexed access to longer contiguous arrays. */
     extraParameters?: boolean;
-    /** Extended texture table and read-only WebGPU storage bindings for secondary surfaces. */
+    /** Extended texture table and WebGPU storage bindings, only for reading, for secondary surfaces. */
     extraResources?: boolean;
-    /** Estimate derivatives of pure position and attribute expressions.
-     * "rgb" confines this to RGB independent of an explicit opacity graph. */
-    surfaceFootprint?: boolean | "rgb";
-    unavailable?: ReadonlySet<import("three").Texture>;
+    surfaceFootprint?: SurfaceFootprint;
+    unavailable?: ReadonlySet<import("three").Texture | import("three").BufferAttribute>;
+    /** Whether the device filters textures of 32-bit floats. */
+    float32Filterable?: boolean;
     attribute?: (name: string, source?: HybridAttribute["source"], instanced?: boolean) => HybridAttribute | undefined;
-    /** Whether the mesh has a pose of its skin or morph targets, or a matrix of each instance. */
-    mesh?: (has: "pose" | "instances") => boolean;
+    /** Whether the mesh has a pose of its skin or morph targets, a matrix of each instance, or a color of each instance
+     * or each object of a batch. */
+    mesh?: (has: "pose" | "instances" | "instanceColor" | "batchColor") => boolean;
   };
   /**
    * The geometry's attributes that are a value of each instance (`InstancedBufferAttribute`), by name, with their

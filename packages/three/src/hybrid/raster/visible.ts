@@ -14,6 +14,7 @@ import type { RayChunks } from "../scene/chunks.ts";
 import type { RenderGraph } from "../graph/graph.ts";
 import { Shader } from "../graph/shader.ts";
 import { f32, struct, u32, vec2u, vec3f } from "../graph/struct.ts";
+import { ListedTriangles } from "./listed.ts";
 
 /** Triangles are marked and drawn in groups that follow each other in the index. */
 const GROUP = 1;
@@ -32,7 +33,7 @@ const MIN_TRIANGLES = 64;
 
 // What a TLAS slot is to a camera ray. Zero lets the ray pass. The slot of a chunk (scene/chunks.ts) holds its number
 // instead, and the triangle's origin names the mesh.
-const SOLID = 1, FRONT = 2, BACK = 4, MIRRORED = 8, MOVING = 16, ID_SHIFT = 5;
+const SOLID = 1, FRONT = 2, BACK = 4, MOVING = 8, ID_SHIFT = 4;
 const CHUNK = 0x8000_0000;
 
 const View = struct("View", {
@@ -142,7 +143,8 @@ fn seen(pixel: vec2u) -> vec3u {
       slot = slots[view.members + origins[chunk + 1u] + (origin >> 20u)];
       triangle = origin & 0xfffffu;
     }
-    let front = hit.front_face != ((slot & ${MIRRORED}u) != 0u);
+    // The face is that of the mesh in its own space: one that is mirrored keeps it, as in the raster.
+    let front = hit.front_face;
     if ((slot & ${SOLID}u) != 0u && !((slot & ${FRONT}u) != 0u && !front) && !((slot & ${BACK}u) != 0u && front)) {
       return vec3u(slot >> ${ID_SHIFT}u, triangle, slot & ${MOVING}u);
     }
@@ -210,15 +212,7 @@ type Entry = {
   frame: number;
 };
 
-type Pass = {
-  drawIndexed(...args: number[]): void;
-  draw(...args: number[]): void;
-};
-type Sets = { index: unknown };
-type RenderObject = { object: T.Object3D; group: unknown; geometry: T.BufferGeometry; camera: T.Camera };
-type Backend = { _draw?(ro: RenderObject, ...rest: unknown[]): void };
-
-export class VisibleTriangles {
+export class VisibleTriangles extends ListedTriangles {
   private readonly renderer: T.WebGPURenderer;
   private readonly device: GPUDevice;
   private readonly rays: RayScene;
@@ -238,31 +232,14 @@ export class VisibleTriangles {
   private size = [0, 0];
   private readonly view = View.create();
   private camera?: T.Camera;
-  private readonly passes = new WeakMap<object, Pass>();
-  private offset = 0;
-  private sets?: Sets;
 
   constructor(renderer: T.WebGPURenderer, device: GPUDevice, rays: RayScene, chunks?: RayChunks) {
+    super(renderer);
     this.renderer = renderer;
     this.device = device;
     this.rays = rays;
     this.chunks = chunks;
-    // The one place where r188 turns a render object into a draw call.
-    const backend = renderer.backend as unknown as Backend, draw = backend._draw;
-    if (typeof draw !== "function") return;
-    backend._draw = (ro, ...rest) => {
-      const id = ro.group ? undefined : this.drawn(ro.object, ro.geometry, ro.camera);
-      if (id === undefined) return draw.call(backend, ro, ...rest);
-      // info, context data, pipeline, bindings, vertex buffers, parameters, pass, state
-      this.offset = this.drawOffset(id);
-      this.sets = rest[7] as Sets;
-      rest[6] = this.indirect(rest[6] as Pass);
-      draw.call(backend, ro, ...rest);
-    };
-    this.supported = true;
   }
-
-  readonly supported: boolean = false;
 
   // --- The scene, while the renderer collects its ray instances.
 
@@ -282,12 +259,10 @@ export class VisibleTriangles {
 
   /** What the instances of a mesh are to a camera ray. A whole mesh with one
    * material keeps its triangle numbers and can be drawn from the list. */
-  kind(o: T.Mesh, m: T.Material, geometry: T.BufferGeometry, camera: T.Camera, solid: boolean, whole: boolean) {
+  kind(o: T.Mesh, m: T.Material, geometry: T.BufferGeometry, camera: T.Camera, solid: boolean, whole: boolean, turned = false) {
     if (!solid || !m.depthTest || !m.depthWrite || !o.layers.test(camera.layers)) return 0;
     let kind = SOLID;
-    if (m.side === T.FrontSide) kind |= FRONT;
-    else if (m.side === T.BackSide) kind |= BACK;
-    if (o.matrixWorld.determinant() < 0) kind |= MIRRORED;
+    if (m.side !== T.DoubleSide) kind |= (m.side === T.FrontSide) !== turned ? FRONT : BACK;
     const position = geometry.getAttribute("position"), index = geometry.index;
     const count = index?.count ?? position.count, triangles = count / 3;
     const { start, count: limit } = o.geometry.drawRange;
@@ -401,7 +376,6 @@ export class VisibleTriangles {
 
   end() { this.camera = undefined; }
 
-  /** The number of a mesh whose visible triangles this view has, or undefined. */
   drawn(o: T.Object3D, geometry: T.BufferGeometry, camera: T.Camera) {
     if (camera !== this.camera) return;
     const e = this.entries.get(o);
@@ -412,26 +386,7 @@ export class VisibleTriangles {
   get indexBuffer() { return this.buffers.indices!; }
   get drawBuffer() { return this.buffers.draws!; }
 
-  private indirect(pass: Pass) {
-    let p = this.passes.get(pass);
-    if (!p) {
-      const target = pass as unknown as GPURenderPassEncoder;
-      const draw = () => {
-        target.setIndexBuffer(this.buffers.indices!, "uint32");
-        target.drawIndexedIndirect(this.buffers.draws!, this.offset);
-        this.sets!.index = null;
-      };
-      p = Object.create(pass) as Pass;
-      p.draw = p.drawIndexed = draw;
-      this.passes.set(pass, p);
-    }
-    return p;
-  }
-
   private capacity = 0;
-
-  /** Changes with the buffers a recorded draw refers to. */
-  revision = 0;
 
   private storage(name: string, size: number, extra = 0) {
     this.buffers[name]?.destroy();

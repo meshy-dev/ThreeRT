@@ -12,7 +12,7 @@ For a material audit, add `--analyze` to run the native app and inspect frame 1,
 
 [Nightline 04](../webgpu/sample/nightline.ts) uses a stock `RenderPipeline` with `pass`, bloom, a second attachment and `await view.compileAsync(renderer)`. Build it with `node cli/threert.ts build webgpu/sample/nightline.ts --renderer hybrid --quality medium --reflection-samples 4 --ray-sampling sobol --render-scale 1 --out out/nightline --analyze-frames 4`. Use 1–3 for the cameras, 4 for the tour, N for normals, L for cabin lights, Space to pause and F6 to compare raster with hybrid lighting.
 
-For games that hitch when materials first enter a view, add `--prewarm` to the build. It submits eligible node materials with zero vertices at the start of each real camera view. This adds startup work. Compare `firstUs`, tail frame times and synchronous node builds with `node tools/profile-hybrid-cpu.ts --app out/bloom --warmup 40 --frames 224`. See [eligibility and opt-out](../webgpu/HYBRID.md#program-sharing-and-startup).
+The first frame of a scene prepares all of its objects, in the picture or not. Await `renderer.compileAsync(scene, camera)` behind a loading screen to do most of that work ahead. Compare `firstUs`, tail frame times and synchronous node builds with `node tools/profile-hybrid-cpu.ts --app out/bloom --warmup 40 --frames 224`. See [what is prepared and when](../webgpu/HYBRID.md#objects-outside-the-picture).
 
 For another project, use `--project ../my-game --entry src/main.ts --assets assets`. The default output is `.threert/desktop` inside the project. This adapter targets a single native canvas, direct WebGPURenderer draws, eligible post-processing views and either on-demand or continuous rendering. Run `npm run check:hybrid -- --app <output-directory> --window` from the repository to inspect the actual application and its fallbacks. See the [desktop guide](../webgpu/HYBRID.md) for prerequisites, optional reconstruction providers and the supported browser APIs.
 
@@ -40,6 +40,17 @@ threert build android --release
 threert build ios --release
 ```
 
+A **ray traced** game starts from another template, and its iPhone app is ready to publish:
+
+```sh
+threert init night-train --template raytraced
+cd night-train
+threert run ios --team <your Apple team's id>      # on the connected iPhone
+threert build ios --team … --archive               # for TestFlight and the App Store
+```
+
+[One game as its own app](../iphone/README.md#one-game-as-its-own-app) says what is in it.
+
 ## Set up
 
 The CLI drives the native builds in this repository, so it runs from a ThreeRT checkout.
@@ -52,7 +63,7 @@ threert doctor                 # what this machine has for each platform
 ```
 
 - **Android:** the SDK, NDK, JDK 17, JavaScriptCore libraries, a signing key and the `aarch64-linux-android` Rust target, as in [android/SETUP.md](../android/SETUP.md). No Gradle or Android Studio. An arm64 device or emulator for `run` and `dev`.
-- **iOS:** a Mac with Xcode and the `aarch64-apple-ios-sim` Rust target (`aarch64-apple-ios` for iPhones). No Xcode project. See [ios/README.md](../ios/README.md).
+- **iOS:** a Mac with Xcode and the `aarch64-apple-ios-sim` Rust target (`aarch64-apple-ios` for iPhones). No Xcode project. See [ios/README.md](../ios/README.md). A ray traced game needs an iPhone or iPad, [xcodegen](https://github.com/yonaskolb/XcodeGen) and an Apple developer team.
 - **Node** 22.18 or newer runs the CLI's TypeScript directly. The repository uses Node 24.
 
 ## A project
@@ -80,7 +91,8 @@ star-hop/
 | `hud` | The file of its HUD, a page (`.html`) or components (`.tsx`), or a list of them: [docs/HUD.md](../docs/HUD.md). |
 | `splash` | What shows from launch to the game's first frame. Without it, the ThreeRT mark turns on a dark screen. See [Splash](#splash). |
 | `resolution` | Height of the image the game draws: 540, 720 (default), 900 or 1080. The shell scales it to the screen. |
-| `renderer` | Select `"webgpu"` (default) or `"hybrid"` for downloadable projects. |
+| `renderer` | `"webgpu"` (default), or `"hybrid"` for ray tracing: downloadable projects, and apps of their own. |
+| `needs` | What a device must have to read some files of `assets`: `{ "assets/whole*.bin": { "watts": 20 } }`, with the number of the game's quality plan ([docs/STATS.md](../docs/STATS.md)). An app for devices that never have it leaves the files out. Paths in the project, `*` within a name. |
 | `rendererRequirements` | Optional features and preferences the runtime checks before starting the game. |
 | `input` | How the game is played and what each way needs, as in [android/INPUT.md](../android/INPUT.md) |
 
@@ -133,12 +145,12 @@ build, catalog and download commands.
 
 | Command | |
 | --- | --- |
-| `threert init <dir> [--name N] [--id I] [--template game\|widget]` | A new project from [templates/game](../templates/game), or a thing on the desktop from [templates/widget](../templates/widget) |
+| `threert init <dir> [--name N] [--id I] [--template game\|raytraced\|widget]` | A new project from [templates/game](../templates/game), a ray traced one from [templates/raytraced](../templates/raytraced), or a thing on the desktop from [templates/widget](../templates/widget) |
 | `threert dev android\|ios` | Installs a development app once, then serves the game from this computer and relaunches it on every save |
 | `threert run android\|ios\|macos` | Builds, installs and launches the standalone app |
 | `threert build web` | `.threert/web`, a folder for any web server: the page, `game.js`, the assets and a HUD of components. `--out <dir>`, `--release` |
 | `threert run web` | The same, and serves it on `127.0.0.1`. `--port <n>` (8642) |
-| `threert build android\|ios\|macos` | `build/android/<Name>.apk`, `build/ios/<Name>.app` for the simulator, or `build/macos/<Name>.app`, a widget ([docs/WIDGETS.md](../docs/WIDGETS.md)) |
+| `threert build android\|ios\|macos` | `build/android/<Name>.apk`, `build/ios/<Name>.app` for the simulator (a ray traced game: `build/iphone/<Name>.app`, for a device), or `build/macos/<Name>.app`, a widget ([docs/WIDGETS.md](../docs/WIDGETS.md)) |
 | `threert check [--host H]` | `threert.json`, and which hosts it fits ([docs/HOSTS.md](../docs/HOSTS.md)) |
 | `threert bundle` | Only the script and files, staged in `.threert/bundle` |
 | `threert package [--out D]` | The package ThreeRT for macOS, Windows and iPhone downloads to play the project from GitHub: `.threert/package` ([docs/PROJECTS.md](../docs/PROJECTS.md)) |
@@ -170,7 +182,10 @@ A release build ignores dev servers: it reads only the files inside the app.
 - **iOS Simulator:** `build/ios/<Name>.app`, signed ad hoc.
 - **iPhone and iPad:** `threert build ios --release --iphone --identity "Apple Development: …" --profile <file.mobileprovision>`
   writes `build/iphone/<Name>.app`. The profile must cover the app's id. Install it with
-  `xcrun devicectl device install app --device <id> build/iphone/<Name>.app`. App Store packaging is not automated yet.
+  `xcrun devicectl device install app --device <id> build/iphone/<Name>.app`. For the App Store see the next point: these apps have no archive yet.
+- **A ray traced game for iPhone and iPad:** `threert build ios --team <id>` writes `build/iphone/<Name>.app`, signed by Xcode,
+  and `--archive` an `.xcarchive` to distribute from Xcode's Organizer. `--bundle-id <id>` builds it under another id, for a
+  test beside the published app. ([iphone/README.md](../iphone/README.md#one-game-as-its-own-app))
 
 ## ThreeRT for macOS, Windows and iPhone
 
@@ -201,7 +216,7 @@ The game runs in a JavaScriptCore realm, not a browser. It has:
   a development build with `adb shell am start -S -n <id>/dev.threert.play.MainActivity --es capabilities input.touch`;
   in the simulator pass `-threertInput touch`.
 
-A ray traced game (`renderer: "hybrid"`) is the exception on Android: it runs as its package does in the ThreeRT app, so it
+A ray traced game (`renderer: "hybrid"`) is the exception: it runs as its package does in the ThreeRT app, so it
 has what [docs/PROJECTS.md](../docs/PROJECTS.md) lists for a project: the browser-shaped DOM, sound, `navigator.getGamepads()`
 and no HUD hooks.
 
@@ -225,7 +240,9 @@ three.js game.
   game menu (on a second screen when there is one) and its Quit button closes the app.
   A game with `renderer: "hybrid"` is staged as `threert package` writes it, with `app.json` and the images beside
   `files.json`. Its files are stored in the APK uncompressed, and large ones are mapped from there instead of read into
-  memory. `threert build ios` has no ray traced games yet.
+  memory.
 - **iOS** ([ios/README.md](../ios/README.md)): the native page in `android/native` is built as a static library for
   iOS and linked into a small UIKit shell. wgpu renders into a `CAMetalLayer`. The shell handles touches, game
   controllers, a hardware keyboard, the game's files and `localStorage`.
+  A game with `renderer: "hybrid"` is its package in the player of ThreeRT for iPhone, without the library and with its
+  scripts as machine code ([iphone/README.md](../iphone/README.md#one-game-as-its-own-app)).

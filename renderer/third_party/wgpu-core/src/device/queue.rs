@@ -641,6 +641,7 @@ impl PendingWrites {
                     list: vec![cmd_buf],
                     device: device.clone(),
                     is_open: false,
+                    is_cut: false,
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
                 },
@@ -2226,12 +2227,27 @@ impl Queue {
 
         let src_raw = blas.try_raw(&snatch_guard)?;
 
+        // ThreeRT: the build before may be in the same batch of work, and a TLAS build that refers to the copy
+        // (or a trace) may follow in it. Nothing else waits for the copy.
         unsafe {
+            cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
+                usage: hal::StateTransition {
+                    from: hal::AccelerationStructureUses::BUILD_OUTPUT,
+                    to: hal::AccelerationStructureUses::COPY_SRC,
+                },
+            });
             cmd_buf_raw.copy_acceleration_structure_to_acceleration_structure(
                 src_raw,
                 raw.as_ref(),
                 wgt::AccelerationStructureCopy::Compact,
-            )
+            );
+            cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
+                usage: hal::StateTransition {
+                    from: hal::AccelerationStructureUses::COPY_DST,
+                    to: hal::AccelerationStructureUses::BUILD_INPUT
+                        | hal::AccelerationStructureUses::SHADER_INPUT,
+                },
+            });
         };
 
         let handle = unsafe {

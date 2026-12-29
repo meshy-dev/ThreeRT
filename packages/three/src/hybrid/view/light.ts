@@ -35,11 +35,14 @@ export const Light = struct("Light", {
 });
 export interface Light extends View<typeof Light> {}
 
+/** The bit in `kind` of a light that only its nodes know the reach of. */
+export const nodesKnowReach = 65536;
+
 export const lightWGSL = /* wgsl */ `
 ${Object.entries(lightKind).map(([name, kind]) => `const ${name.toUpperCase()}_LIGHT = ${kind}u;`).join("\n")}
 fn lightKind(light: Light) -> u32 { return light.kind & 255u; }
 fn lightCasters(light: Light) -> u32 { return (light.kind >> 8u) & 255u; }
-fn unknownReach(light: Light) -> bool { return (light.kind & 65536u) != 0u; }
+fn unknownReach(light: Light) -> bool { return (light.kind & ${nodesKnowReach}u) != 0u; }
 fn towardsLight(light: Light, p: vec3f) -> vec3f {
   return light.position - select(p, vec3f(0), lightKind(light) == DISTANT_LIGHT);
 }

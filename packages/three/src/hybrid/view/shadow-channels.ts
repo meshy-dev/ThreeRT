@@ -19,19 +19,21 @@ export const maskLayers = (slots: number) => Math.ceil((slots + 1) / 4);
 /** Of the texture that says which lights are in the slots, with a word for each layer of the mask. */
 export const slotFormat = (slots: number) => (["r32uint", "rg32uint", "rgba32uint"] as const)[maskLayers(slots) - 1];
 
-const lightsAt = (name: string, texture: string) => /* wgsl */ `
+/** With `stillOcclusion` the third channel is no light's: this stands in its place, and two lights are the most. */
+const LAMPS_HIDDEN = 254;
+const lightsAt = (name: string, texture: string, still: boolean) => /* wgsl */ `
 @group(0) var ${texture}: texture_2d<u32>;
-fn ${name}(p: vec2i) -> vec4u { return textureLoad(${texture}, p, 0) | vec4u(0xff000000u, 0u, 0u, 0u); }`;
+fn ${name}(p: vec2i) -> vec4u { return ${still ? `vec4u((textureLoad(${texture}, p, 0).x & 0xffffu) | ${0xff000000 + LAMPS_HIDDEN * 0x10000}u, 0u, 0u, 0u)` : `textureLoad(${texture}, p, 0) | vec4u(0xff000000u, 0u, 0u, 0u)`}; }`;
 const fixed = (name: string) => `fn ${name}(p: vec2i) -> vec4u { return vec4u(0xff020100u, 0u, 0u, 0u); }`;
 
 /** For the passes on the mask: `lightsNow` and `lightsBefore` have the lights in the channels of a pixel, in this frame
  * and in the last one. Without slots these are the first three, everywhere. */
-export const slotsWGSL = (slots: number) => /* wgsl */ `
+export const slotsWGSL = (slots: number, still = false) => /* wgsl */ `
 const SLOTS = ${slots || fixedLights}u;
 const LAYERS = ${maskLayers(slots || fixedLights)}u;
 // Also in the place of the occlusion.
 const NO_LIGHT = 255u;
-${slots ? lightsAt("lightsNow", "lightSlots") + lightsAt("lightsBefore", "lastLightSlots") : `${fixed("lightsNow")}\n${fixed("lightsBefore")}`}
+${slots ? lightsAt("lightsNow", "lightSlots", still) + lightsAt("lightsBefore", "lastLightSlots", still) : `${fixed("lightsNow")}\n${fixed("lightsBefore")}`}
 fn slotChannel(slot: u32) -> u32 { return select(slot + 1u, slot, slot < ${fixedLights}u); }
 fn lightIn(lights: vec4u, channel: u32) -> u32 { return (lights[channel >> 2u] >> (8u * (channel & 3u))) & 255u; }
 

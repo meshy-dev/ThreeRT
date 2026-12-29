@@ -626,38 +626,16 @@ final class Library: ObservableObject {
     /// What the page needs to open an installed project.
     func launch(_ p: Project) throws -> Launch {
         guard let filesURL = p.installedURL ?? p.filesURL, let data = try? Data(contentsOf: Library.filesCopy(p)) else { throw Failure("\(p.name) is not installed") }
-        let files = try PackageFiles.parse(data)
-        guard let index = URL(string: files.html ?? "index.html", relativeTo: filesURL)?.absoluteURL else { throw Failure("Invalid package") }
-        var pins: [URL: String] = [:]
-        for (path, file) in files.files {
-            if let u = URL(string: path, relativeTo: filesURL)?.absoluteURL, u.host == filesURL.host { pins[u] = file.sha256 }
-        }
-        for (path, plan) in files.modules {
-            if let plan = plan as? [String: Any], let sha = plan["sha256"] as? String, let u = URL(string: path, relativeTo: index)?.absoluteURL { pins[u] = sha }
-        }
-        var game: [String: Any] = [
-            "slug": p.id, "id": p.id, "title": p.name, "author": p.owner, "entry": files.entry,
-            "renderer": files.renderer ?? p.renderer,
-            "revision": ["modules": files.modules],
-        ]
-        if let input = files.input ?? p.input?.json { game["input"] = input }
-        if let hybrid = files.hybrid { game["hybrid"] = hybrid }
-        if let hybridV2 = files.hybridV2 { game["hybridV2"] = hybridV2 }
-        var package = files.about.merging(["source": "GitHub", "files": filesURL.absoluteString]) { $1 }
+        var launch = try Launch(PackageFiles.parse(data), at: filesURL, id: p.id, title: p.name, renderer: p.renderer, source: "GitHub",
+                                author: p.owner, input: p.input?.json, resolution: p.resolution ?? 0)
         // Whether this copy is the published one, for the compatibility report.
         if let now = p.published, now.url == p.filesURL {
             var said: [String: Any] = ["digest": now.digest, "checked": ISO8601DateFormatter().string(from: now.checked)]
             said["version"] = now.version
             said["problem"] = now.problem
-            package["published"] = said
+            launch.package["published"] = said
         }
-        var origin = URLComponents()
-        origin.scheme = "https"
-        origin.host = filesURL.host
-        origin.path = "/"
-        return Launch(kind: .package, id: p.id, title: p.name, game: game, url: index, renderer: files.renderer ?? p.renderer,
-                      scope: .package(origin: origin.url!, root: filesURL.deletingLastPathComponent()), pins: pins, resolution: files.resolution ?? p.resolution ?? 0,
-                      bytes: files.total, package: package)
+        return launch
     }
 
     /// Bytes the downloaded packages and pinned files take.

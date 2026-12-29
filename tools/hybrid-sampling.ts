@@ -30,7 +30,7 @@ export function run(scene: string, mode: string, probe: Run) {
     frame: ["--bench"], capture: ["--sequence",frameDir(scene,mode)],
   };
   const args = ["--scene", scene, "--reflection-mode", "hardware", "--size", settings.size,
-    "--live", "--ray-scale", spatial ? "1" : "0.5", "--upscaler", "off",
+    "--live", "--upscaler", "off", ...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, spatial ? "1" : "0.5"]),
     "--quality", references.includes(mode) ? "ultra" : "medium",
     "--denoiser", spatial ? "spatial" : "temporal",
     "--bounces", String(settings.bounces), "--ray-sampling", sampling, "--reflection-samples", count,
@@ -49,7 +49,7 @@ export function run(scene: string, mode: string, probe: Run) {
   assert.equal(stats[0]?.historyFrames,spatial ? 0 : 1);
   assert.ok(last.active && last.bounce && last.upscaler === "off");
   assert.ok(spatial ? last.denoiser === "spatial" : last.historyFrames > 1 && last.denoiser === "temporal");
-  assert.deepEqual([last.renderWidth,last.renderHeight,last.rayWidth,last.rayHeight], spatial ? [1920,1080,1920,1080] : [1920,1080,960,540]);
+  assert.deepEqual([last.renderWidth,last.renderHeight,last.reflectionRayWidth,last.reflectionRayHeight], spatial ? [1920,1080,1920,1080] : [1920,1080,960,540]);
   assert.equal(last.reflectionMode, "hardware");
   assert.equal(last.raySampling, sampling);
   assert.equal(log.includes("[log] reflection-counters "),probe === "counts");

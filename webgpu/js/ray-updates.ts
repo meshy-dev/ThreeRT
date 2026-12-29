@@ -4,10 +4,13 @@ export const RAY_STRIDE = 21;
 export const RAY_REBOUND = 1 << 30;
 const REMOVE = 0x8000_0000;
 const DEFORMING = 1 << 29;
+const POSED = 1 << 28;
+/** `skin`: it bends, and its triangles stay beside each other. Its tree is built again less often. */
+export type Deforming = boolean | "skin";
 // Older runtimes return only commands. Newer ones include per-scene counters.
 type BuildResult = number | readonly [
-  commands: number, refits: number, live: number, topRefit: boolean,
-  qualityRebuilds?: number, sampled?: number, retainedUpdates?: number,
+  commands: number, refits: number, live: number, unused?: unknown,
+  qualityRebuilds?: number, alsoUnused?: unknown, retainedUpdates?: number,
 ];
 const MAX = 1 << 20;
 
@@ -15,7 +18,6 @@ const MAX = 1 << 20;
 // all of its live slots without writing a stamp for each copy.
 interface BoundBatch {
   id: number;
-  count: number;
   live: number;
   highest: number;
   frame: number;
@@ -34,8 +36,12 @@ export class RayUpdates {
   private readonly batches = new WeakMap<Int32Array, BoundBatch>();
   private readonly owners: (BoundBatch | undefined)[] = [];
   private readonly moving: BoundBatch[] = [];
+  /** Slots of retained groups whose copies are gone in this frame. */
+  private readonly left = new Set<number>();
   private batchIds = new Uint32Array(16);
   private readonly slots = new Map<number, number>();
+  /** The key of each slot that has one. (A key can be negative.) A frame that lost something looks through it. */
+  private readonly keys: (number | undefined)[] = [];
   private readonly free: number[] = [];
   // New keys are provisional until the native scene accepts this build.
   private readonly added: number[] = [];
@@ -57,9 +63,7 @@ export class RayUpdates {
   changes = 0;
   refits = 0;
   qualityRebuilds = 0;
-  sampled = 0;
   live = 0;
-  topRefit = false;
 
   abort() {
     // Rewind both allocation sources in reverse order, including slots
@@ -68,18 +72,21 @@ export class RayUpdates {
       const key = this.added[i];
       const slot = this.slots.get(key)!;
       this.slots.delete(key);
+      this.keys[slot] = undefined;
       if (slot < this.committedHigh) this.free.push(slot);
     }
     this.high = this.committedHigh;
     this.added.length = 0;
     this.count = this.visited = this.moving.length = 0;
     this.changed.clear();
+    this.left.clear();
   }
 
   begin() {
     if (this.added.length) this.abort();
     this.count = this.visited = this.moving.length = 0;
     this.changed.clear();
+    this.left.clear();
     if (++this.frame === 0xffff_ffff) {
       this.seen.fill(0);
       for (const owner of this.owners) if (owner) owner.frame = owner.individual = 0;
@@ -91,7 +98,7 @@ export class RayUpdates {
   // the source array alive after the owning mesh leaves the scene.
   bindBatch(id: number, slots: Int32Array, count: number): boolean {
     if (count > slots.length) return false;
-    const group: BoundBatch = { id, count, live: 0, highest: -1, frame: 0, individual: 0, valid: true, stale: false };
+    const group: BoundBatch = { id, live: 0, highest: -1, frame: 0, individual: 0, valid: true, stale: false };
     for (let i = 0; i < count; i++) {
       const slot = slots[i];
       if (slot === -1) continue;
@@ -109,9 +116,22 @@ export class RayUpdates {
     return group.valid;
   }
 
-  retainBatch(id: number, slots: Int32Array, count: number, moved: boolean): number | undefined {
+  /** Whether nothing but the batch itself has touched its slots since they were bound. */
+  holds(id: number, slots: Int32Array) {
     const group = this.batches.get(slots);
-    if (!group?.valid || group.id !== id || group.count !== count) return;
+    return !!group?.valid && group.id === id;
+  }
+
+  /** The copy at `slot` is gone, and the others of its retained batch are not. */
+  leave(slot: number) {
+    if (this.owners[slot]?.frame !== this.frame || this.left.has(slot)) throw new Error("Not a copy of a retained batch");
+    this.left.add(slot);
+    this.visited--;
+  }
+
+  retainBatch(id: number, slots: Int32Array, moved: boolean): number | undefined {
+    const group = this.batches.get(slots);
+    if (!group?.valid || group.id !== id) return;
     if (group.frame === this.frame || group.individual === this.frame) throw new Error("Duplicate ray instance");
     group.frame = this.frame;
     this.visited += group.live;
@@ -170,7 +190,7 @@ export class RayUpdates {
 
   add(key: number, position: number, vertices: number, positionVersion: number,
       index: number, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming = false): number {
+      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming: Deforming = false): number {
     return this.append(key, position, vertices, positionVersion, index, indices, indexSize, indexVersion,
       mask, world, undefined, sections, deforming);
   }
@@ -178,7 +198,7 @@ export class RayUpdates {
   /** Fast path when the caller already has a row-major 3×4 transform in `world3x4[offset..offset+12]`. */
   addRowMajor(key: number, position: number, vertices: number, positionVersion: number,
       index: number, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming = false): number {
+      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming: Deforming = false): number {
     return this.append(key, position, vertices, positionVersion, index, indices, indexSize, indexVersion,
       mask, world3x4, offset, sections, deforming);
   }
@@ -187,12 +207,13 @@ export class RayUpdates {
   private append(key: number, position: number, vertices: number, positionVersion: number,
       index: number, indices: number, indexSize: number, indexVersion: number,
       mask: number, world: ArrayLike<number>, rowOffset: number | undefined,
-      sections: Uint32Array | undefined, deforming: boolean): number {
+      sections: Uint32Array | undefined, deforming: Deforming): number {
     let slot = this.slots.get(key);
     if (slot === undefined) {
       if (this.high >= MAX && !this.free.length) throw new RangeError("Ray scene too large");
       slot = this.free.pop() ?? this.high++;
       this.slots.set(key, slot);
+      this.keys[slot] = key;
       this.added.push(key);
       if (slot === this.seen.length) {
         const prior = new Uint32Array(this.previous.length * 2);
@@ -207,7 +228,7 @@ export class RayUpdates {
 
     this.reserve();
     const i = this.count, w = this.words;
-    w[i] = deforming ? slot | DEFORMING : slot;
+    w[i] = deforming ? slot | DEFORMING | (deforming === "skin" ? POSED : 0) : slot;
     w[i + 1] = position; w[i + 2] = vertices; w[i + 3] = positionVersion;
     w[i + 4] = index; w[i + 5] = indices; w[i + 6] = indexSize; w[i + 7] = indexVersion;
     w[i + 8] = mask;
@@ -261,8 +282,10 @@ export class RayUpdates {
     // gather or a rejected transaction must be retried in full next frame.
     const writes = this.count;
     const removed: number[] = [];
-    if (this.visited < this.slots.size) for (const [key, slot] of this.slots) {
-      if (this.seen[slot] === this.frame || this.owners[slot]?.frame === this.frame) continue;
+    if (this.visited < this.slots.size) for (let slot = 0; slot < this.high; slot++) {
+      const key = this.keys[slot];
+      if (key === undefined) continue;
+      if (this.seen[slot] === this.frame || this.owners[slot]?.frame === this.frame && !this.left.has(slot)) continue;
       removed.push(key);
       if (!this.previous[slot * RAY_STRIDE + 1]) continue;
       this.reserve();
@@ -283,14 +306,13 @@ export class RayUpdates {
     }
     this.committedHigh = this.high;
     this.added.length = 0;
+    this.left.clear();
     for (const group of this.moving) group.stale = true;
     this.moving.length = 0;
     this.changes = this.count / RAY_STRIDE + (typeof report === "number" ? 0 : report[6] ?? 0);
     const result = typeof report === "number" ? report : report[0];
     this.refits = typeof report === "number" ? 0 : report[1];
     this.qualityRebuilds = typeof report === "number" ? 0 : report[4] ?? 0;
-    this.sampled = typeof report === "number" ? 0 : report[5] ?? 0;
-    this.topRefit = typeof report !== "number" && report[3];
     if (typeof report !== "number") this.live = report[2];
     for (let i = 0; i < this.count; i += RAY_STRIDE) {
       const slot = this.words[i] & (MAX - 1);
@@ -306,7 +328,9 @@ export class RayUpdates {
       for (let j = 0; j < RAY_STRIDE; j++) this.previous[base + j] = this.words[i + j];
     }
     for (const key of removed) {
-      this.free.push(this.slots.get(key)!);
+      const slot = this.slots.get(key)!;
+      this.free.push(slot);
+      this.keys[slot] = undefined;
       this.slots.delete(key);
     }
     if (result & RAY_REBOUND) this.version++;

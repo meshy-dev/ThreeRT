@@ -622,6 +622,10 @@ pub(crate) struct InnerCommandEncoder {
     /// [`wgpu_hal::CommandEncoder`]: hal::CommandEncoder
     pub(crate) is_open: bool,
 
+    /// True if something may yet be inserted behind the last element of `list`, so that the next encoding must not
+    /// continue it. See [`hal::CommandEncoder::continue_encoding`].
+    pub(crate) is_cut: bool,
+
     /// Tracks which API is being used to encode commands.
     ///
     /// Mixing the wgpu encoding API with access to the raw hal encoder via
@@ -768,6 +772,7 @@ impl InnerCommandEncoder {
             unsafe { self.raw.begin_encoding(hal_label) }
                 .map_err(|e| self.device.handle_hal_error(e))?;
             self.is_open = true;
+            self.continue_last();
         }
 
         Ok(self.raw.as_mut())
@@ -782,6 +787,7 @@ impl InnerCommandEncoder {
             unsafe { self.raw.begin_encoding(hal_label) }
                 .map_err(|e| self.device.handle_hal_error(e))?;
             self.is_open = true;
+            self.continue_last();
         }
 
         Ok(self.raw.as_mut())
@@ -807,6 +813,39 @@ impl InnerCommandEncoder {
         self.is_open = true;
 
         Ok(self.raw.as_mut())
+    }
+
+    /// Begin recording a new command buffer for a render, compute or ray tracing pass, as [`open_pass`][op] does.
+    ///
+    /// `prepared` says that the pass may need commands before it (see [`close_and_swap`][cs]) that are more than
+    /// transitions and resets of queries. Without them, the pass may share a native command buffer with what was
+    /// recorded before it.
+    ///
+    /// [op]: InnerCommandEncoder::open_pass
+    /// [cs]: InnerCommandEncoder::close_and_swap
+    pub(crate) fn open_pass_after(
+        &mut self,
+        label: Option<&str>,
+        prepared: bool,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+        self.open_pass(label)?;
+        if prepared {
+            self.is_cut = false;
+        } else {
+            self.continue_last();
+        }
+
+        Ok(self.raw.as_mut())
+    }
+
+    /// Tell the encoder, just opened, that its commands run right after the last element of [`self.list`][l].
+    ///
+    /// [l]: InnerCommandEncoder::list
+    fn continue_last(&mut self) {
+        let is_cut = mem::replace(&mut self.is_cut, false);
+        if let (false, Some(last)) = (is_cut, self.list.last()) {
+            unsafe { self.raw.continue_encoding(last.as_ref()) };
+        }
     }
 }
 
@@ -930,6 +969,7 @@ impl CommandEncoder {
                         list: Vec::new(),
                         device: device.clone(),
                         is_open: false,
+                        is_cut: false,
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
                     },

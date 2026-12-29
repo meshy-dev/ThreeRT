@@ -51,6 +51,51 @@ bundle id of its own.
 The simulator shows the library and the player's controls, but Metal there has no indirect command buffers, so the
 games themselves only run on a device.
 
+## One game as its own app
+
+A ray traced game (`"renderer": "hybrid"` in `threert.json`) becomes an app that anybody can publish under their own name:
+its icon, its id, its package inside. A tap opens the game itself. There is no library, and it needs no network.
+
+```sh
+threert init my-game --template raytraced        # templates/raytraced: a room, a lamp, touch
+cd my-game
+threert run ios --team <your Apple team's id>    # built, installed and opened on the connected iPhone
+threert build ios --team … --archive             # build/iphone/<Name>.xcarchive
+```
+
+The archive opens in Xcode's Organizer: **Distribute App** sends it to TestFlight and the App Store with your account.
+It is a usual Xcode project (`.threert/iphone/<Name>.xcodeproj`, made anew by each build), for Instruments and the debugger.
+
+- **Machine code.** iOS lets no app make machine code, and an iPhone's JavaScriptCore only interprets scripts. The build
+  therefore compiles the player's scripts and the game's ahead of time with [tsn](../tools/tsn/build.ts) 0.7.0, which it
+  fetches once. So a change to a script is a new build and, for players, a new version of the app. `--interpreted` leaves the
+  compiler out, for a look at a game that does not compile: several times slower.
+- **What the compiled game cannot do:** `eval` and `new Function`, page workers, PocketJS interfaces, and running twice in
+  a process. After a failure the app asks to be opened again.
+- **Files.** The asset folder is in the app and is read from there. What only a stronger device
+  reads stays out: `"needs": { "scene/whole*.bin": { "watts": 20 } }` in `threert.json`.
+- **Ray tracing** needs an iPhone 15 Pro, an iPhone 16 or later, or an iPad with M3 or later. Elsewhere three.js draws the
+  game without it. The app shows no switch: a game that wants one sets `renderer.rayTracing.enabled`, and the app keeps the
+  choice. Try a phone without ray queries with `THREERT_HWRT=0` in the environment.
+- **On a device only.** The simulator's GPU has no ray queries, and leaves out things that a real one draws.
+- [game.ts](game.ts) builds it from [Game/](Game) and the player this client has too ([Page.swift](ThreeRT/Page.swift)).
+  The log has `[page] compiled ahead of time: …` with the scripts' names. `node tools/tsn/test.ts` tests the backend
+  ([runtime/crates/jsc](../runtime/crates/jsc/src/tsn_backend.rs)).
+
+## Speed
+
+- EdinburghRT, compiled, on an iPhone 17 Pro Max with every ray traced effect on: 30 fps at 810 lines, scaled up to 1080 by
+  MetalFX. After some minutes the phone gets hot and mostly draws 584 lines, still at 30.
+- The page's commands go to Metal on a thread of their own, and what the page has recorded goes to the GPU before the
+  frame waits for its picture on the display.
+- A phone has one budget of power for processor and GPU. A frame therefore begins on the small cores and moves to the big
+  ones only for the part that would be late there ([webgpu/src/pace.rs](../webgpu/src/pace.rs)).
+- iOS picks the clock of the GPU so that it is busy for about nine tenths of a frame. Its time per frame at 60 fps is
+  thus always about 15 ms and says nothing about what is left. Compare two versions on a phone that has rested.
+- After a minute or two of hard work iOS holds the big cores at a third of their clock. What a game needs then is few
+  instructions per frame, not a fast GPU.
+- The first run of a new build makes its Metal pipelines on the way, with a few stalls of half a second.
+
 ## Test hooks
 
 [Hooks.swift](../macos/ThreeRT/Hooks.swift) reads `THREERT_OPEN`, `THREERT_DRIVE`, `THREERT_STATE`, `THREERT_QUIT`,

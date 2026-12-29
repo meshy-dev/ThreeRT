@@ -3876,7 +3876,27 @@ pub(crate) struct TlasIntersectionType {
 #[derive(Debug)]
 pub(crate) struct TlasState {
     pub(crate) raw: Snatchable<Box<dyn hal::DynAccelerationStructure>>,
-    pub(crate) instance_buffer: Box<dyn hal::DynBuffer>,
+    pub(crate) instance_buffer: TlasInstanceBuffer,
+}
+
+/// ThreeRT patch: where a TLAS keeps its instances between builds (PATCH.md).
+#[derive(Debug)]
+pub(crate) enum TlasInstanceBuffer {
+    Own(Box<dyn hal::DynBuffer>),
+    /// The caller's, whose shaders write poses into it.
+    Shared(Arc<Buffer>),
+}
+
+impl TlasInstanceBuffer {
+    pub(crate) fn raw<'a>(
+        &'a self,
+        guard: &'a SnatchGuard,
+    ) -> Result<&'a dyn hal::DynBuffer, DestroyedResourceError> {
+        match self {
+            Self::Own(buffer) => Ok(buffer.as_ref()),
+            Self::Shared(buffer) => buffer.try_raw(guard),
+        }
+    }
 }
 
 /// A sparse upload can only patch the table that it was recorded against.
@@ -3958,7 +3978,9 @@ impl Drop for Tlas {
         if let Some(structure) = state.raw.take() {
             unsafe { self.device.raw().destroy_acceleration_structure(structure) };
         }
-        unsafe { self.device.raw().destroy_buffer(state.instance_buffer) };
+        if let TlasInstanceBuffer::Own(buffer) = state.instance_buffer {
+            unsafe { self.device.raw().destroy_buffer(buffer) };
+        }
     }
 }
 

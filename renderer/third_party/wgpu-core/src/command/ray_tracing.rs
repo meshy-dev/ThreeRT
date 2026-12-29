@@ -108,6 +108,9 @@ impl SubmissionAsBuilds {
     }
 }
 
+/// ThreeRT patch: the bytes of a pose at the start of an instance, on every backend.
+const TRANSFORM_SIZE: u64 = 48;
+
 struct TlasStore<'a> {
     internal: UnsafeTlasStore<'a>,
     /// ThreeRT patch: the staging buffer's runs of changed slots and where each goes in the instance buffer.
@@ -393,6 +396,10 @@ pub(crate) fn build_acceleration_structures(
             .iter()
             .flat_map(|r| r.start as usize..(r.end as usize).min(total));
         let mut copies: Vec<hal::BufferCopy> = Vec::new();
+        let shared = matches!(
+            tlas.state()?.instance_buffer,
+            crate::resource::TlasInstanceBuffer::Shared(_)
+        );
         for (k, instance) in slots_of.zip(instances) {
             if let Some(instance) = &instance {
                 if instance.custom_data >= (1u32 << 24u32) {
@@ -502,6 +509,16 @@ pub(crate) fn build_acceleration_structures(
                     instance_buffer_staging_source.resize(at + size, 0);
                 }
             }
+            if shared && instance.as_ref().is_some_and(|i| i.placed) {
+                // A shader has written the transform, which every backend has first.
+                let len = (instance_buffer_staging_source.len() - at) as u64;
+                copies.push(hal::BufferCopy {
+                    src_offset: at as u64 + TRANSFORM_SIZE,
+                    dst_offset: k as u64 * len + TRANSFORM_SIZE,
+                    size: wgt::BufferSize::new(len - TRANSFORM_SIZE).unwrap(),
+                });
+                continue;
+            }
             put(&mut copies, &instance_buffer_staging_source, at, k);
         }
         // The TLAS's first BLAS has come: the slots that were empty before it were written as nothing (the builds
@@ -586,7 +603,7 @@ pub(crate) fn build_acceleration_structures(
                 tlas: tlas.clone(),
                 entries: hal::AccelerationStructureEntries::Instances(
                     hal::AccelerationStructureInstances {
-                        buffer: Some(tlas.state()?.instance_buffer.as_ref()),
+                        buffer: Some(tlas.state()?.instance_buffer.raw(state.snatch_guard)?),
                         offset: 0,
                         count: instance_count,
                     },
@@ -710,12 +727,42 @@ pub(crate) fn build_acceleration_structures(
             copies,
         } in &tlas_storage
         {
+            let instances = &tlas.state()?.instance_buffer;
+            let buffer = instances.raw(state.snatch_guard)?;
+            if let crate::resource::TlasInstanceBuffer::Shared(shared) = instances {
+                // Shaders write to it as well, so its state is tracked like that of any other buffer.
+                state.buffer_memory_init_actions.extend(
+                    shared.initialization_status.read().create_action(
+                        shared,
+                        0..shared.size,
+                        MemoryInitKind::NeedsInitializedMemory,
+                    ),
+                );
+                if !copies.is_empty() {
+                    let pending = state.tracker.buffers.set_single(shared, BufferUses::COPY_DST);
+                    let barrier = pending.map(|p| p.into_hal(shared, state.snatch_guard));
+                    unsafe {
+                        raw_encoder.transition_buffers(barrier.as_slice());
+                        raw_encoder.copy_buffer_to_buffer(
+                            staging_buffer.as_ref().unwrap().raw(),
+                            buffer,
+                            copies,
+                        );
+                    }
+                }
+                let pending = state
+                    .tracker
+                    .buffers
+                    .set_single(shared, BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT);
+                instance_buffer_barriers
+                    .extend(pending.map(|p| p.into_hal(shared, state.snatch_guard)));
+                continue;
+            }
             if copies.is_empty() {
                 continue;
             }
-            let tlas_state = tlas.state()?;
             instance_buffer_barriers.push(hal::BufferBarrier::<dyn hal::DynBuffer> {
-                buffer: tlas_state.instance_buffer.as_ref(),
+                buffer,
                 usage: hal::StateTransition {
                     from: BufferUses::COPY_DST,
                     to: BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT,
@@ -723,7 +770,7 @@ pub(crate) fn build_acceleration_structures(
             });
             unsafe {
                 raw_encoder.transition_buffers(&[hal::BufferBarrier::<dyn hal::DynBuffer> {
-                    buffer: tlas_state.instance_buffer.as_ref(),
+                    buffer,
                     usage: hal::StateTransition {
                         from: BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT,
                         to: BufferUses::COPY_DST,
@@ -731,7 +778,7 @@ pub(crate) fn build_acceleration_structures(
                 }]);
                 raw_encoder.copy_buffer_to_buffer(
                     staging_buffer.as_ref().unwrap().raw(),
-                    tlas_state.instance_buffer.as_ref(),
+                    buffer,
                     copies,
                 );
             }

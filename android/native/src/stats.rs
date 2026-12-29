@@ -278,7 +278,8 @@ fn film(now: Instant) {
         Some(due)
     });
     let (Some(Some((name, shrink))), Some(folder)) = (due, std::env::var_os("THREERT_SHOTS")) else { return };
-    let path = std::path::Path::new(&folder).join(name);
+    // A path without a leading slash is in the home folder, which is an iPhone app's container.
+    let path = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(folder).join(name);
     webgpu::overlay::shoot(Box::new(move |w, h, rgba| {
         std::thread::spawn(move || {
             if let Err(e) = std::fs::write(&path, png(w as usize, h as usize, shrink, &rgba)) {

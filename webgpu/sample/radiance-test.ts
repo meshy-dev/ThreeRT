@@ -62,6 +62,8 @@ async function main() {
     view.pass.dispose();
     return value;
   };
+  // A cell takes the share of the gloss from the diffuse light of a surface by the angle of the ray, a full path by the
+  // angle of each lamp. On a rough surface that is no metal this makes the cells up to 3% brighter with every bounce.
   const near = (name: string, value: number[], expected: number[], tolerance: number) => {
     const error = mean(value.map((v, i) => Math.abs(v - expected[i]!))) / Math.max(mean(expected), 1e-6);
     console.log("radiance", name, value.map(v => v.toFixed(4)).join(" "), "/", expected.map(v => v.toFixed(4)).join(" "),
@@ -95,7 +97,7 @@ async function main() {
   check(!cold.hits && cold.lookups && cold.updates, "first frame " + JSON.stringify(cold.counts));
   const warm = await view.draw(camera, 40);
   check(warm.hits > 0.8, "cache never filled " + warm.hits);
-  near("settled", await read(box), lit, 0.05);
+  near("settled", await read(box), lit, 0.08);
 
   // Cells belong to the world, so a cut keeps them. A reset doesn't.
   const other = camera.clone();
@@ -103,6 +105,19 @@ async function main() {
   check((await view.draw(other)).hits > 0.7, "a camera cut emptied the cache");
   view.pass.resetHistory();
   check(!(await view.draw(camera)).hits, "a reset kept old light");
+  // Rays land around the camera whatever its lens. If a long one made the cells finer, they would fill the table.
+  {
+    const box = new T.Mesh(new T.BoxGeometry(60, 20, 60), new T.MeshStandardMaterial({ color: 0x909090, side: T.BackSide }));
+    const counted = [];
+    for (const angle of [60, 6]) {
+      const lens = new T.PerspectiveCamera(angle, 1, 0.1, 200), inside = setup(new T.Scene().add(box));
+      lens.position.set(0, 0, 25);
+      counted.push((await inside.draw(lens, 20)).counts!.cacheCells);
+      inside.pass.dispose();
+    }
+    console.log("radiance cells through a wide and a long lens", ...counted);
+    check(counted[0]! > 1000 && counted[1]! < 1.5 * counted[0]!, "a long lens makes finer cells " + counted);
+  }
   await view.draw(camera, 40);
 
   // Nothing announces a new colour on a surface off screen.
@@ -125,7 +140,7 @@ async function main() {
       weak.intensity = i % 2 ? 0 : 0.02;
       await view.draw(camera, 2);
     }
-    near("flicker " + range, await read(box), lit, 0.05);
+    near("flicker " + range, await read(box), lit, 0.08);
   }
   scene.remove(weak);
   await view.draw(camera, 40);
@@ -150,7 +165,7 @@ async function main() {
   const sheen = await reference(scene, camera, box, noMirror);
   const glossy = setup(scene, noMirror);
   await glossy.draw(camera, 60);
-  near("glossy panel", await read(box), sheen, 0.23);
+  near("glossy panel", await read(box), sheen, 0.12);
   glossy.pass.dispose();
   panel.material = rough;
 
@@ -178,7 +193,7 @@ async function main() {
   for (const [name, options] of Object.entries<HybridOptions>({
     sorted: { materialBinning: true, samplingCounters: false },
     adaptive: { raySampling: "adaptive" },
-    half: { rayScale: 0.5, coverageRepair: true },
+    half: { rayScale: 0.5 },
     diffuse: unglossy,
     "hit reuse": { reflectionMode: "hit-reuse" },
     "screen first": { reflectionMode: "screen-first" },
@@ -188,14 +203,14 @@ async function main() {
     check(variant.pass.stats.radianceCache, name + " without a cache");
     check(!state.counts || state.hits > 0.8, name + " never filled the cache " + state.hits);
     if (name === "sorted") check(variant.pass.stats.materialBinning, "inline " + variant.pass.stats.materialBinningReason);
-    near(name, await read(box), options === unglossy ? matteOnly : lit, 0.04);
+    near(name, await read(box), options === unglossy ? matteOnly : lit, 0.07);
     variant.pass.dispose();
   }
 
-  // One room is lit. A thin wall keeps the next one dark, floor and all. It
-  // cuts through cells, which are large in such a small view.
+  // One room is lit. A thin wall keeps the next one dark, floor and all.
   const rooms = new T.Scene();
-  const white = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1, side: T.DoubleSide });
+  // Walls that take nothing away would add up the least leak for ever.
+  const white = new T.MeshStandardMaterial({ color: new T.Color(0.8, 0.8, 0.8), roughness: 1, side: T.DoubleSide });
   const block = (w: number, h: number, d: number, x: number, y: number, z: number) => {
     const mesh = new T.Mesh(new T.BoxGeometry(w, h, d), white);
     mesh.position.set(x, y, z);
@@ -205,7 +220,8 @@ async function main() {
   block(8.2, 0.1, 4.2, 0, -0.05, 0);
   block(8.2, 0.1, 4.2, 0, 3.05, 0);
   block(8.2, 3, 0.1, 0, 1.5, -2.05);
-  for (const x of [-4.05, 0.1, 4.05]) block(Math.abs(x) > 1 ? 0.1 : 0.04, 3, 4.2, x, 1.5, 0);
+  // The dark side of the thin wall lies on a border between cells. A lookup that steps over it finds a cell of the lit room.
+  for (const x of [-4.05, -0.02, 4.05]) block(Math.abs(x) > 1 ? 0.1 : 0.04, 3, 4.2, x, 1.5, 0);
   block(8.2, 3, 0.1, 0, 1.5, 2.05);
   const polish = new T.Mesh(new T.PlaneGeometry(1, 2), new T.MeshStandardMaterial({ metalness: 1, roughness: 0 }));
   polish.position.set(2.5, 1.2, -1.98);
@@ -229,13 +245,15 @@ async function main() {
   await leak.draw(inside, 60);
   const foot = mean(await read(all));
   console.log("radiance rooms", bright.toFixed(4), dark.toFixed(6), foot.toFixed(6));
-  check(bright > 0.1 && dark < 0.015 * bright && foot < 0.015 * bright, "light passed through a wall");
+  check(bright > 0.1 && dark < 0.006 * bright && foot < 0.006 * bright, "light passed through a wall");
   leak.pass.dispose();
 
   // A mirror needs more detail than a cell holds. It still finds the bounced
   // light of what it shows, here a floor behind the camera without any lamp.
+  // The room is grey: the reference ends after four segments, and in a bright room much light bounces on. It has no
+  // gloss, as a cell only knows how much light arrives, and at such a flat angle it matters from where.
   const hall = new T.Scene();
-  const shell = new T.Mesh(new T.BoxGeometry(8, 4, 8), new T.MeshStandardMaterial({ color: 0xbbbbbb, roughness: 1, side: T.DoubleSide }));
+  const shell = new T.Mesh(new T.BoxGeometry(8, 4, 8), new T.MeshPhysicalMaterial({ color: 0x888888, roughness: 1, specularIntensity: 0, side: T.DoubleSide }));
   shell.position.y = 2;
   shell.castShadow = shell.receiveShadow = true;
   const uplight = new T.SpotLight(0xffffff, 60, 0, 0.6, 0.3);
@@ -250,13 +268,13 @@ async function main() {
   visitor.lookAt(0, 1.2, -4);
   const behind: Box = [0.3, 0.45, 0.7, 0.6];
   const reflected = await reference(hall, visitor, behind);
-  check(mean(reflected) > 0.01, "dark reference " + reflected);
+  check(mean(reflected) > 0.005, "dark reference " + reflected);
   for (const [name, options] of Object.entries<HybridOptions>({
-    mirror: {}, "mirror sorted": { materialBinning: true, samplingCounters: false }, "mirror half": { rayScale: 0.5, coverageRepair: true },
+    mirror: {}, "mirror sorted": { materialBinning: true, samplingCounters: false }, "mirror half": { rayScale: 0.5 },
   })) {
     const variant = setup(hall, options);
     await variant.draw(visitor, 80);
-    near(name, await read(behind), reflected, 0.12);
+    near(name, await read(behind), reflected, 0.05);
     // Nothing but bounced light is left here, and it fades from cell to cell.
     uplight.intensity = 0;
     await variant.draw(visitor, 120);

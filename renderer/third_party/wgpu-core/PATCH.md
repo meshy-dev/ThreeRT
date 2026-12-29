@@ -1,7 +1,7 @@
 # wgpu 31.0.1 and wgpu-core 31.0.1, patched for ThreeRT
 
 These are wgpu 31.0.1 (`third_party/wgpu`), wgpu-core 31.0.1 (this directory) and wgpu-hal 31.0.1 (`third_party/wgpu-hal`)
-from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes nine changes.
+from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes twelve changes.
 1. **a TLAS build writes only the instances that changed since the last one** (below);
 2. **display-compositor timed presentation** (`src/present.rs` `Surface::present_after`, `Queue::present_after` and
    `Surface::supports_timed_present`, see `../wgpu-hal/PATCH.md`).
@@ -26,6 +26,19 @@ from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes nine
 9. **Free command encoders are used last in, first out, and those a burst of work left behind are dropped**
    (`src/command/allocator.rs` `FreeEncoders`). Each keeps the memory of the largest work it recorded: a game that
    uploads its scene through many submissions was left with 1918 chunks of 128 KiB (240 MB) on an Adreno 740, now 151.
+10. **The copy that compacts a BLAS has a barrier before and after it** (`src/device/queue.rs` `compact_blas_inner`).
+   Upstream has none, so a TLAS build that refers to the copy had to wait for the queue to be idle. With them the copy
+   and the build go out in one submission.
+11. **Passes that need nothing but transitions between them can share a native command buffer** (`src/command/mod.rs`
+   `open_pass_after`, `continue_last` and `is_cut`, used in `src/command/{render,compute,ray_tracing_pass}.rs`). Upstream
+   ends the encoding at each pass, to put what the pass needs before it. The backend is told when that is no more than
+   transitions and resets of queries (`continue_encoding`, see `../wgpu-hal/PATCH.md`). Only Metal makes use of it.
+12. **Shaders can place instances** (`src/resource.rs` `TlasInstanceBuffer`, `src/device/ray_tracing.rs`
+   `create_tlas_in`, `../wgpu/src/api/device.rs` `Device::create_tlas_in`). A TLAS can keep its instances in a buffer of
+   the caller's, which is tracked like any other. The transform is the first 48 bytes of an instance on every backend:
+   rows of 3x4 on Vulkan and DirectX 12, columns on Metal. A build leaves the transforms of those instances alone that
+   are `TlasInstance::placed` (`Tlas::leave_to_shader`) and writes the rest of them as ever, so a pose never has to come
+   to the host. Nothing checks what a shader writes elsewhere in that buffer.
 
 The renderer and native host workspaces select the same patches through `[patch.crates-io]`.
 

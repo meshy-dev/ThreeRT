@@ -28,7 +28,11 @@ const FILES = [".png", ".jpg", ".jpeg", ".webp", ".ktx2", ".glb", ".gltf", ".bin
 /** The page reads one script of up to this size. */
 const MAX_SCRIPT = 32 << 20;
 
-export interface PackageOptions { out?: string; release?: boolean }
+export interface PackageOptions {
+  out?: string; release?: boolean;
+  /** Files of the asset folder to leave out, by their path in the project; `*` stands for any part of a name. */
+  exclude?: string[];
+}
 
 /** The page of a project that has none. */
 export const blankPage = (name: string) => `<!doctype html>
@@ -61,12 +65,24 @@ function builtWith() {
 
 const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
+/** The files that no device reads which can cool away so much (`needs` in threert.json, docs/STATS.md). */
+export const beyond = (m: AppManifest, watts: number) => Object.entries(m.needs ?? {}).filter(([, need]) => need.watts > watts).map(([path]) => path);
+
 /** Copies the asset folder to where the page finds it: its place below `root`, the site root. */
-export function stageAssets(project: string, m: AppManifest, out: string) {
+export function stageAssets(project: string, m: AppManifest, out: string, exclude: string[] = []) {
   if (!m.assets) return;
   const from = resolve(project, m.assets), at = relative(resolve(project, m.root ?? "."), from);
   if (at.startsWith("..")) throw new Error("assets must be inside root");
-  cpSync(from, join(out, at), { recursive: true, dereference: true, filter: src => !src.split(/[\\/]/).pop()!.startsWith(".") });
+  const left = exclude.map(path => ({ path, used: false, is: new RegExp("^" + path.replace(/^\.\//, "").split("*").map(s => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "$") }));
+  cpSync(from, join(out, at), { recursive: true, dereference: true, filter(src) {
+    if (src.split(/[\\/]/).pop()!.startsWith(".")) return false;
+    const found = left.find(({ is }) => is.test(relative(project, src).split(sep).join("/")));
+    if (found) found.used = true;
+    return !found;
+  } });
+  // A name that is no longer there would let its successor into the app unnoticed.
+  const stale = left.filter(({ used }) => !used);
+  if (stale.length) throw new Error(`Nothing in ${m.assets} to exclude at ${stale.map(({ path }) => path).join(", ")}`);
 }
 
 export async function packageProject(project: string, m: AppManifest, opts: PackageOptions = {}) {
@@ -122,7 +138,7 @@ export async function packageProject(project: string, m: AppManifest, opts: Pack
   if (exports.length) throw new Error(`${m.entry} exports ${exports.slice(0, 3).join(", ")}: the entry must be the game itself`);
   if (Buffer.byteLength(code) > MAX_SCRIPT) throw new Error(`game.js is ${(Buffer.byteLength(code) / 1048576).toFixed(1)} MiB; keep it under ${MAX_SCRIPT >> 20} MiB and fetch data from the assets folder`);
   writeFileSync(join(out, "index.html"), m.html ? readFileSync(resolve(project, m.html), "utf8") : blankPage(m.name));
-  stageAssets(project, m, out);
+  stageAssets(project, m, out, opts.exclude);
 
   const files: Record<string, { bytes: number; sha256: string }> = {};
   for (const path of walk(out)) {

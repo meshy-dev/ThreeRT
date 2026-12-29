@@ -125,7 +125,8 @@ for (const trial of [0, 1]) {
     const args = [profile ? "--cpu-profile" : "--bench", "--size", size, "--timeout", "180",
       "--fps", "1000", "--frames", String(frames), "--duration", String(frames / 60),
       "--mode", mode === "raster" ? "raster" : "hybrid"];
-    if (!app) args.push("--live", "--upscaler", "off", "--ray-scale", mode === "half-rays" || sampling || reflections ? "0.5" : "1");
+    if (!app) args.push("--live", "--upscaler", "off",
+      ...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, mode === "half-rays" || sampling || reflections ? "0.5" : "1"]));
     if (grid || skin) args.push("--script", join(out, scene + ".js"));
     else if (!app) args.push("--scene", scene, "--at", scene === "kaleido" ? "4.2" : "0");
     if (sampling && mode !== "raster") {
@@ -200,8 +201,7 @@ for (const trial of [0, 1]) {
       assert.ok(points.some(s => s.js.views > 0));
     }
     const sampled = times.slice(warmup, -1);
-    // Retain initial work separately. An opt-in prewarm may improve the tail
-    // by moving node and pipeline creation to the first rendered frame.
+    // The first frame makes the shaders of the whole scene. Keep it apart.
     runs.push({scene, mode, trial, profile, firstUs:times[0], firstBuilds:points[0]?.js.nodeBuilds,
       controlUs: profile ? [] : sampled, points: points.slice(warmup, -1)});
     console.log("[cpu]", trial + 1, scene, mode, profile ? "profile" : "normal", quantiles(sampled).p50 / 1000,

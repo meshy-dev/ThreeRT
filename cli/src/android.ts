@@ -4,7 +4,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { bundle, REPO, stageIdentity } from "./bundle.ts";
-import { packageProject } from "./package.ts";
+import { beyond, packageProject } from "./package.ts";
 import type { AppManifest } from "./manifest.ts";
 
 export const ACTIVITY = "dev.threert.play.MainActivity";
@@ -14,11 +14,14 @@ export function fileName(m: AppManifest, release: boolean) {
   return `${m.name.replace(/[^A-Za-z0-9]+/g, "") || "Game"}${release ? "" : "-dev"}.apk`;
 }
 
+/** The most that one of these devices cools away, a handheld with a fan (HybridProfile.java tells each its own). */
+const WATTS = 10;
+
 /** Bundles the game and builds its APK. Returns the APK's path. */
 export async function build(project: string, m: AppManifest, opts: { release?: boolean }) {
   const release = !!opts.release;
   // A ray traced game is its package (docs/PROJECTS.md): the APK plays it as the library plays a project.
-  const staged = m.renderer === "hybrid" ? await packageProject(project, m, { release, out: join(project, ".threert", "bundle") })
+  const staged = m.renderer === "hybrid" ? await packageProject(project, m, { release, out: join(project, ".threert", "bundle"), exclude: beyond(m, WATTS) })
     : await bundle(project, m, { release });
   if (m.renderer === "hybrid") stageIdentity(project, m, staged.out);
   const apk = join(project, "build", "android", fileName(m, release));

@@ -1,0 +1,6 @@
+{
+  "wall": "#cfc4b2",
+  "floor": "#4a453d",
+  "lamp": { "color": "#ffdcb4", "candela": 48, "height": 1.5 },
+  "exposure": 1.1
+}

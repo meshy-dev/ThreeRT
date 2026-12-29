@@ -5,6 +5,7 @@ import type { Resources } from "../graph/graph.ts";
 import { mutePrepassCallbacks, NormalMaterials, paneMRT } from "./prepass.ts";
 import { mapRadiance } from "../view/receiver.ts";
 import type { DeformationPass } from "../scene/deform.ts";
+import type { CameraDraws } from "../view/camera-draws.ts";
 import type { Feature, FeatureScene, FeatureSetup } from "../view/feature.ts";
 import type { EffectShader, ViewProgram } from "../view/program.ts";
 import type { ViewRecording } from "../view/recording.ts";
@@ -25,8 +26,8 @@ export class PaneReflections implements Feature {
   static readonly stays = "running";
 
   /** The reflections of the last picture know only the solid surfaces. */
-  static create({ plan, diffuse, reflections }: FeatureSetup) {
-    return diffuse && reflections && !plan.reuseMode ? new PaneReflections() : undefined;
+  static create({ plan, reflections }: FeatureSetup) {
+    return reflections && !plan.reuseMode ? new PaneReflections() : undefined;
   }
 
   // The filter makes the roughness of the glass, also without a denoiser.
@@ -38,7 +39,7 @@ export class PaneReflections implements Feature {
   private readonly normals = new NormalMaterials(true);
   /** Has nothing but the panes, so that a large scene is not gone through again for a few of them. */
   private readonly stage = new THREE.Scene();
-  private guide?: ReturnType<typeof normalTarget>;
+  private readonly guide = normalTarget();
 
   constructor() {
     this.stage.matrixWorldAutoUpdate = false;
@@ -49,16 +50,19 @@ export class PaneReflections implements Feature {
   wanted({ glass }: FeatureScene) { return glass; }
   allowed() { return true; }
 
-  /** A joint provider knows only the solid surfaces. The two textures are those that the materials always leave free. */
-  reserve({ joint, limits, outputs, textures, guides }: FeatureScene) {
-    return !joint && limits.maxStorageTexturesPerShaderStage > outputs && textures.reserveGuides(guides);
+  /** The two textures are those that the materials always leave free. */
+  reserve({ limits, outputs, textures, guides }: FeatureScene) {
+    return limits.maxStorageTexturesPerShaderStage > outputs && textures.reserveGuides(guides);
+  }
+
+  resize(width: number, height: number) {
+    this.guide.setSize(width, height);
   }
 
   /** Changes the target and the outputs of the renderer, which the caller puts back. */
-  draw(renderer: THREE.WebGPURenderer, camera: THREE.Camera, width: number, height: number, { draws, mapped }: Panes,
-    discards: ReadonlySet<THREE.Material>, deformations: DeformationPass) {
-    const guide = this.guide ??= normalTarget();
-    guide.setSize(width, height);
+  draw(renderer: THREE.WebGPURenderer, { panes: { draws, mapped }, discards }: CameraDraws, deformations: DeformationPass,
+    render: (stage: THREE.Scene, draw: Draw) => void) {
+    const { guide } = this;
     renderer.setMRT(paneMRT);
     renderer.setRenderTarget(guide);
     this.normals.begin(guide.layout, { reflectionSurfaces: mapped }, true);
@@ -75,19 +79,18 @@ export class PaneReflections implements Feature {
         restore?.();
       }
     };
-    renderer.setRenderObjectFunction(draw);
     this.stage.children = [...draws.keys()];
     try {
-      renderer.render(this.stage, camera);
+      render(this.stage, draw);
     } finally {
       this.stage.children = [];
-      this.normals.end();
+      this.normals.end(() => new Set([...draws.values()].flatMap(materials => [...materials])));
     }
   }
 
   /** What the rays read and write. */
   record(view: ViewRecording): Resources {
-    const { reflectionRayWidth, reflectionRayHeight } = view.stats, guide = this.guide!;
+    const { reflectionRayWidth, reflectionRayHeight } = view.stats, { guide } = this;
     this.radiance.setSize(reflectionRayWidth, reflectionRayHeight, 1);
     return {
       thinDepth: view.attachment("pane depth", guide.depthTexture!), thinGuide: view.attachment("pane normals", guide.texture),
@@ -130,7 +133,7 @@ export class PaneReflections implements Feature {
 
   dispose() {
     this.radiance.dispose();
-    this.guide?.dispose();
+    this.guide.dispose();
     this.normals.dispose();
   }
 }

@@ -1,6 +1,6 @@
 import { depthWGSL } from "./depth.ts";
 import { decodeNormal, reflectionGuide, shownWGSL } from "./guide.ts";
-import { lightWGSL } from "./light.ts";
+import { Light, lightWGSL } from "./light.ts";
 import { decodeMotion } from "./motion.ts";
 import { unpackReceiver } from "./receiver.ts";
 import { groupedPhasesWGSL, interleavedPhaseWGSL, samplingWGSL } from "./sampling.ts";
@@ -18,20 +18,24 @@ fn receiver(p: vec2i) -> vec4f {
   return vec4f(n, lobeWidth(m.w));
 }
 fn receiverUse(p: vec2i) -> u32 { return lightUse(textureLoad(normals, p, 0).w); }
+fn receiverKnown(p: vec2i) -> bool { return lightKnown(textureLoad(normals, p, 0).w); }
 `;
 
 /** What every pass of a view starts from: the pixels of the picture, the surfaces on them, and the grids on which the
  * rays leave them. */
-export function pixelsWGSL({ library, grid, motion, guide, sampling, paths }: ViewProgram) {
+export function pixelsWGSL({ library, oneSided, grid, motion, guide, sampling, paths }: ViewProgram) {
   const interleave = grid.hasHalf && motion && !!paths;
   return /* wgsl */ `
 const PI: f32 = 3.14159265358979;
 // Three's minimum width is 0.045. Include its nearest binary16 value.
 const MIRROR_WIDTH = 0.0451;
 ${ViewParams.wgsl}${lightWGSL}@group(0) var<uniform> params: ViewParams;
-@group(0) var depth: texture_depth_2d;
+${Light.loader("shadowLight", "params.lights[i]", "i: u32")}${Light.loader("sunNow", "params.sun")}@group(0) var depth: texture_depth_2d;
 @group(0) var normals: texture_2d<f32>;
 ${library}
+// The ray flag that culls the triangles facing away. The instances say which side is which (facesOf in gather.ts), and
+// those with both sides are never culled. Light is blocked from both sides of any surface: shadow rays go without it.
+const DRAWN_SIDES = ${oneSided ? "0x10u" : "0u"};
 // Metres that the first ray of a path passes before it meets anything, see threeRTRayStart.
 var<private> rayStart: f32;
 ${samplingWGSL(sampling)}
@@ -81,6 +85,7 @@ fn receiverBias(world: vec4f, n: vec3f, size: vec2u) -> f32 {
 
 // The same mapping is used when generating and when filtering the rays.
 const stride = ${grid.dispatch}i;
+const receiverStride = ${grid.receivers}i;
 const shadowStride = ${grid.shadow}i;
 const diffuseStride = ${grid.diffuse}i;
 const reflectionStride = ${grid.reflection}i;
@@ -97,3 +102,40 @@ fn sourcePixel(cell: vec2i, size: vec2u) -> vec2i {
 }
 `;
 }
+
+/** The start of a pass with rays: `id`, the cell of the invocation `thread` in the texture `output`, and its `pixel`.
+ * Without an output the pass keeps to a tile by itself. */
+export const cellWGSL = (output: string | undefined, { grid }: Pick<ViewProgram, "grid">) => /* wgsl */ `
+  ${output ? `if (any(thread.xy >= textureDimensions(${output}))) { return; }` : ""}
+  let id = ${grid.mixed && output ? "groupRayPhases(thread, size)" : "thread"};
+  let pixel = sourcePixel(vec2i(id.xy), size);${grid.mixed ? `
+  let selected = all(pixel == gridPixel(pixel / 2, size, 2));` : ""}`;
+
+/** Whether a cell has rays of an effect with this spacing. */
+export const cellTraces = ({ grid }: Pick<ViewProgram, "grid">, spacing: 1 | 2) => grid.mixed && spacing === 2 ? "selected" : "true";
+
+/** How much a ray on another pixel says about this one, and whether there is any that says something. */
+export const sameSurfaceWGSL = /* wgsl */ `
+// Test the distance to the local tangent plane rather than raw depth, so that a grazing floor can take rays from several
+// pixels away without the shadows behind a silhouette. \`plane\` is that distance in pixels.
+fn sameSurface(plane: f32, facing: f32) -> f32 { return exp2(-4.0 * plane * plane) * pow(max(facing, 0.0), 32.0); }
+// The rays on other surfaces count for so little that they only matter where there is none on this one.
+const OTHER_SURFACE = 0.0025;
+
+// Whether this frame has a ray on the surface of a pixel. Something narrower than a cell has none in some frames.
+fn rayHere(p: vec2i, size: vec2u) -> bool {
+  let here = unproject(p, size, textureLoad(depth, p, 0));
+  let n = receiver(p).xyz;
+  let slope = f32(size.y) / max(0.001, here.w);
+  for (var i = 0; i < 9; i++) {
+    // Begin with the cell of the pixel, which nearly always has one.
+    let side = (i + 4) % 9;
+    let q = gridPixel(clamp(p / 2 + vec2i(side % 3, side / 3) - 1, vec2i(0), (vec2i(size) - 1) / 2), size, 2);
+    let z = textureLoad(depth, q, 0);
+    let other = receiver(q);
+    if (z < 1.0 && other.w >= 0.0 &&
+        sameSurface(dot(unproject(q, size, z).xyz - here.xyz, n) * slope, dot(n, other.xyz)) > OTHER_SURFACE) { return true; }
+  }
+  return false;
+}
+`;

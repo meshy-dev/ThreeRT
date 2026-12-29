@@ -65,12 +65,14 @@ function action(reason: string) {
   if (reason === "custom-blend") return "混合依赖目标缓冲区、特殊排序或未启用世界特效。保留主视图，二次光线跳过该绘制。";
   if (reason === "blend-rgb") return "光线按距离合成自定义 RGB 混合因子。独立 Alpha 方程和屏幕排序仅在主视图生效。";
   if (reason === "overlay" || reason === "camera-layers") return "保留独立合成。若需要被光线命中，请提供主视图中的世界空间表面。";
+  if (reason === "outline") return "这是另一个网格的描边外壳，只由主相机绘制，否则会挡住该网格的环境光。需要让光线命中时，将 userData.threeRTTraced 设为 true。";
   if (reason === "transparent" || reason === "depthWrite") return "保留透明排序。镂空面片可用不透明材质加 alphaTest，贴花可显式标记 threeRTDecal。";
   if (reason === "volume") return "体积沿有界光线分段采样，最多 64 步。二次光使用点光、聚光及自发光，屏幕深度只在主视图生效。";
   if (reason === "volume-input") return "体积需要可逆的球或盒体边界和可重算的世界空间散射。检查体积数、贴图、灯光与自定义输出。";
   if (reason === "effect-coverage") return "二次射线在交点处计算透明度和裁剪。主视图的 MSAA 多采样边缘不会复制到倒影。";
   if (reason === "effect-input") return "检查粒子槽位和缓冲区。每个面片读取同一粒子的属性，支持直接按实例索引的浮点存储缓冲。依赖屏幕或任意跨粒子寻址的效果保留光栅结果。";
   if (reason === "effect-range") return "检查粒子 drawRange 和索引。每个效果对象最多可寻址 1,048,576 个实例。";
+  if (reason === "effect-count") return "未声明的特效超过 32768 个粒子，不进入光线。用 threeRTEffect 声明后没有这个上限。";
   if (reason === "effect-visibility") return "开启反射或间接光后，光线才会采样特效。";
   if (reason === "effect-blend") return "特效需要深度测试。支持普通、加法及预乘的乘法与减法混合。屏幕叠加请用 threeRTComposite。";
   if (reason === "blend") return "主视图保留原透明排序。光线按命中距离合成，层数可用 maxTransparentLayers 设置。彩色阴影使用薄片透光近似。";
@@ -111,7 +113,7 @@ export function problem(reason: string, slot?: string, needs?: string[]): Hybrid
   return { reason, slot, needs, action: action(reason) };
 }
 
-const safeRaster = new Set(["transparent", "depthWrite", "custom-blend", "wireframe", "lines", "transmission", "decal-visibility","effect-visibility","effect-blend"]);
+const safeRaster = new Set(["transparent", "depthWrite", "custom-blend", "wireframe", "lines", "transmission", "decal-visibility","effect-visibility","effect-blend","effect-count"]);
 
 function objectPath(object: THREE.Object3D) {
   const path: string[] = [];
@@ -161,6 +163,12 @@ export class HybridInspector {
     if (!list) this.lookup.set(o, list = new Map());
     list.set(m, row);
     return row;
+  }
+
+  /** Only the camera draws this, as it should be. */
+  keep(row: HybridDraw, reason: string) {
+    this.reject(row, reason);
+    row.coverage = "raster";
   }
 
   reject(row: HybridDraw, reason: string) {

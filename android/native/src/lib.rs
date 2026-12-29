@@ -2,7 +2,9 @@
 //! NativeHost in Java serializes all JNI calls. A page can outlive its Surface;
 //! renderer resources are retired before the corresponding JS context is dropped.
 use jsc::{Ctx, Value};
-use pocket_host::{HostConfig, UiHost};
+#[cfg(not(feature = "tsn"))]
+use pocket_host::HostConfig;
+use pocket_host::UiHost;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 
@@ -101,6 +103,7 @@ impl Viewport {
 // its WebGPU canvas and its retained UI. No PocketJS host, text slots or UI
 // pipeline are allocated for catalog games or the scene-only reference trial.
 enum Guest {
+    #[cfg_attr(feature = "tsn", allow(dead_code))]
     Ui { host: Box<UiHost>, overlay: bool },
     Script(jsc::Context),
 }
@@ -134,6 +137,26 @@ impl Guest {
             }
             return Ok(Self::Script(cx));
         }
+        // PocketJS brings JavaScriptCore with it.
+        #[cfg(feature = "tsn")]
+        {
+            let _ = (format, pak);
+            Err("A page compiled ahead of time has no PocketJS UI: open the package itself".into())
+        }
+        #[cfg(not(feature = "tsn"))]
+        Self::with_ui(view, format, config, runtime, ui, pak, overlay)
+    }
+
+    #[cfg(not(feature = "tsn"))]
+    fn with_ui(
+        view: Viewport,
+        format: wgpu::TextureFormat,
+        config: serde_json::Value,
+        runtime: String,
+        ui: &str,
+        pak: &[u8],
+        overlay: bool,
+    ) -> Result<Self, String> {
         let settings = HostConfig {
             host_id: "android".into(),
             logical: view.logical(),
@@ -163,7 +186,10 @@ impl Guest {
     fn ctx(&self) -> Result<Ctx, String> {
         match self {
             Self::Script(cx) => Ok(cx.ctx()),
+            #[cfg(not(feature = "tsn"))]
             Self::Ui { host, .. } => host.realm().ctx().ok_or_else(|| "PocketJS lost context".into()),
+            #[cfg(feature = "tsn")]
+            Self::Ui { .. } => Err("no PocketJS in this build".into()),
         }
     }
 
@@ -309,6 +335,15 @@ fn install(c: Ctx, boot: &serde_json::Value, runtime: &str) -> Result<(), String
     for name in ["shell", "exit", "shot", "closeWindow"] {
         def(name, c.function(|c, _, _| Ok(c.undefined())));
     }
+    // The modules of a page compiled ahead of time, by their text (android/runtime/modules.ts).
+    #[cfg(feature = "tsn")]
+    def(
+        "compiled",
+        c.function(|c, _, a| match a {
+            [body, name, ..] => c.compiled(&body.to_string(c), &name.to_string(c)),
+            _ => Err("TypeError: compiled(body, name)".into()),
+        }),
+    );
     page_data::install(c, sys, boot);
     canvas2d::install(c, native);
     net::install(c, native);
@@ -401,7 +436,7 @@ fn drain_completions(c: Ctx) -> Result<bool, String> {
             let mut turn = now;
             for _ in 0..8 {
                 WAKE_AT.set(f64::INFINITY);
-                call(c, "timers", &[c.num(turn)])?;
+                rt::run_timers(c, turn)?;
                 if !PUMP_TIMERS.get() || !WAKE_AT.get().is_finite() { break; }
                 turn = rt::page_now();
                 if turn - now >= 1.5 || WAKE_AT.get() > turn { break; }
@@ -435,7 +470,7 @@ fn advance(c: Ctx, timestamp: f64) -> Result<(), String> {
         let mut turn = now;
         for _ in 0..16 {
             WAKE_AT.set(f64::INFINITY);
-            call(c, "timers", &[c.num(turn)])?;
+            rt::run_timers(c, turn)?;
             if !PUMP_TIMERS.get() || !WAKE_AT.get().is_finite() { break; }
             turn = rt::page_now();
             if turn - now >= 2.0 || WAKE_AT.get() > turn { break; }

@@ -88,6 +88,9 @@ pub struct TlasInstance {
     /// The flags on the instance. If both [AccelerationStructureInstanceFlags::FORCE_OPAQUE] and
     /// [AccelerationStructureInstanceFlags::FORCE_NO_OPAQUE] are both specified the `TlasInstance` becomes invalid.
     pub flags: AccelerationStructureInstanceFlags,
+    /// ThreeRT patch: of a TLAS made with [`Device::create_tlas_in`](crate::Device::create_tlas_in). The transform is
+    /// what a shader has written into the instance buffer. A build leaves it alone, and `transform` counts for nothing.
+    pub placed: bool,
 }
 
 impl TlasInstance {
@@ -145,6 +148,7 @@ impl TlasInstance {
             mask,
             intersection_index,
             flags,
+            placed: false,
         }
     }
 

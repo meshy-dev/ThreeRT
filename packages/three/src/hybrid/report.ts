@@ -8,7 +8,7 @@ export function reportMaterials(stats: HybridStats, hits: BounceMaterials) {
   stats.materialUploadBytes = hits.uploadBytes;
   stats.cubeTextures = textures.cubes;
   stats.volumeTextures = textures.volumes;
-  stats.sampledTextures = textures.count + textures.cubes + textures.volumes;
+  stats.sampledTextures = textures.count + textures.cubes + textures.own.length;
   stats.packedTextures = textures.packed;
   stats.textureCopies = textures.copies;
   stats.skippedTextures = textures.skipped;
@@ -42,10 +42,8 @@ export function reportBuilds(stats: HybridStats, rays: RayScene, builds: number)
   stats.blasBuilds = Math.max(0, builds);
   stats.blasRefits = rays.blasRefits ?? 0;
   stats.blasQualityRebuilds = rays.blasQualityRebuilds ?? 0;
-  stats.blasSampled = rays.blasSampled ?? 0;
   stats.blasRebuilds = stats.blasBuilds - stats.blasRefits;
   stats.blasReused = (rays.blasCount ?? stats.blasBuilds) - stats.blasBuilds;
-  stats.tlasRefit = rays.tlasRefit ?? false;
   stats.instanceUpdates = rays.changes;
   stats.tlasBuilt = builds >= 0 && rays.blasCount !== 0;
 }

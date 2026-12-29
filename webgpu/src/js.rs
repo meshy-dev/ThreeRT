@@ -22,11 +22,11 @@ use crate::{STATE, State, WINDOW, completions, flush_writes_now, token};
 type F = fn(Ctx, &[Value]) -> NativeResult;
 
 fn arg(a: &[Value], i: usize) -> Value {
-    #[cfg(feature = "v8")]
+    #[cfg(any(feature = "v8", feature = "tsn"))]
     {
         a.get(i).copied().unwrap_or_else(Value::none)
     }
-    #[cfg(not(feature = "v8"))]
+    #[cfg(not(any(feature = "v8", feature = "tsn")))]
     {
         a.get(i).copied().unwrap_or(Value(std::ptr::null()))
     }
@@ -135,7 +135,6 @@ fn install_reconstruction(c: Ctx, o: Value) {
 }
 
 /// The elements of a typed array of exactly this kind, valid until the next call into the engine.
-#[cfg(feature = "ray-query")]
 fn elements<'a, T: Copy>(c: Ctx, v: Value, kind: TypedArrayType) -> Option<&'a mut [T]> {
     if v.typed_kind(c) != kind {
         return None;
@@ -143,6 +142,77 @@ fn elements<'a, T: Copy>(c: Ctx, v: Value, kind: TypedArrayType) -> Option<&'a m
     let bytes = args::view(c, v)?;
     // SAFETY: a typed array is aligned to its element, `kind` names T's layout, and no other slice of it is live.
     Some(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size_of::<T>()) })
+}
+
+/// Files of the page's folder on their way to the GPU (stream.rs), for a host that has them on a drive. Call after
+/// `install`. A request returns a ticket. `streamPoll` hands over what has arrived, one request a call.
+pub fn install_streams(c: Ctx, native: Value, directory: std::path::PathBuf) {
+    use crate::stream::{Kind, Mesh, Shape, Step, Streams};
+    let o = native.get(c, "gpu");
+    let streams = std::rc::Rc::new(std::cell::RefCell::new(None::<Streams>));
+    let bytes_of = |c: Ctx, a: &[Value], i: usize| usize::try_from(u64a(c, a, i)).map_err(|e| e.to_string());
+    let s = streams.clone();
+    // (name) → number of the file. Throws where there is no such file.
+    o.set(c, "streamOpen", c.function(move |c, _, a| {
+        let mut s = s.borrow_mut();
+        if s.is_none() {
+            *s = Some(Streams::new(directory.clone(), gpu()?.device.clone()));
+        }
+        Ok(args::num_val(c, s.as_mut().unwrap().open(&string(c, a, 0))? as f64))
+    }));
+    let s = streams.clone();
+    // (file, offset, bytes, steps: before and then each as vertices, clusters, refs, at, ranges: at, count, errorScale) → ticket
+    o.set(c, "streamMesh", c.function(move |c, _, a| {
+        let words = |i| elements::<u32>(c, arg(a, i), TypedArrayType::Uint32).map(|w| w.to_vec()).ok_or("streamMesh: expected a Uint32Array");
+        let (steps, ranges) = (words(3)?, words(4)?);
+        let mut steps = steps.as_chunks::<4>().0.iter().map(|w| w.map(|n| n as usize)).map(|[vertices, clusters, refs, at]| Step { vertices, clusters, refs, at });
+        let before = steps.next().ok_or("streamMesh: no steps")?;
+        let mesh = Mesh { before, steps: steps.collect(), ranges: ranges.as_chunks::<2>().0.iter().map(|r| (r[0], r[1])).collect(), error_scale: num(c, a, 5) as f32 };
+        let ticket = s.borrow_mut().as_mut().ok_or("no file is open")?.request(u(c, a, 0) as usize, u64a(c, a, 1), bytes_of(c, a, 2)?, Kind::Mesh(mesh))?;
+        Ok(args::num_val(c, ticket as f64))
+    }));
+    let s = streams.clone();
+    // (file, offset, bytes, [vertices, indices, bytes of an index, where the colours, the indices and the positions begin],
+    // [least x, y, z, size x, y, z], tables, keep) → ticket
+    o.set(c, "streamShape", c.function(move |c, _, a| {
+        let counts = elements::<u32>(c, arg(a, 3), TypedArrayType::Uint32).and_then(|w| <[u32; 6]>::try_from(&*w).ok()).ok_or("streamShape: expected six counts")?;
+        let [vertices, indices, wide, bytes_at, index_at, position_at] = counts.map(|n| n as usize);
+        let bounds = elements::<f64>(c, arg(a, 4), TypedArrayType::Float64).and_then(|w| <[f64; 6]>::try_from(&*w).ok()).ok_or("streamShape: expected six bounds")?;
+        let tables = elements::<f32>(c, arg(a, 5), TypedArrayType::Float32).and_then(|w| <[f32; 512]>::try_from(&*w).ok()).ok_or("streamShape: expected two tables of 256")?;
+        let [x, y, z, sx, sy, sz] = bounds;
+        let shape = Shape { vertices, indices, wide, bytes_at, index_at, position_at, min: [x, y, z], size: [sx, sy, sz], tables: tables.into(), keep: args::truthy(c, arg(a, 6)) };
+        let ticket = s.borrow_mut().as_mut().ok_or("no file is open")?.request(u(c, a, 0) as usize, u64a(c, a, 1), bytes_of(c, a, 2)?, Kind::Shape(shape))?;
+        Ok(args::num_val(c, ticket as f64))
+    }));
+    let s = streams.clone();
+    o.set(c, "streamCancel", c.function(move |c, _, a| {
+        if let Some(s) = s.borrow().as_ref() {
+            s.cancel(u(c, a, 0));
+        }
+        Ok(args::undef(c))
+    }));
+    let s = streams.clone();
+    // () → null, or [ticket, buffer, its size, ArrayBuffer], or [ticket, 0, 0, what went wrong]
+    o.set(c, "streamPoll", c.function(move |c, _, _| {
+        let Some(loaded) = s.borrow().as_ref().and_then(Streams::finished) else { return Ok(args::null(c)) };
+        let ticket = args::num_val(c, loaded.ticket as f64);
+        let (buf, size, bytes) = match loaded.result {
+            Ok(r) => r,
+            Err(e) => return Ok(c.array(&[ticket, args::int_val(c, 0), args::int_val(c, 0), c.str(&e)])),
+        };
+        let usage = wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC;
+        let id = with(|st| {
+            let id = st.slab.insert(Res::Buffer(BufferRes { buf, size, usage, map: MapState::Unmapped, map_range: 0..size, map_write: false, map_token: 0.0, destroyed: false, arguments: Arguments::of(usage, size) }));
+            st.history.forget(id);
+            id
+        });
+        Ok(c.array(&[ticket, id_val(c, id), args::num_val(c, size as f64), jsc::array_buffer(c, bytes)]))
+    }));
+    // () → bytes read, milliseconds of all threads for reading, and for unpacking
+    o.set(c, "streamTimes", c.function(move |c, _, _| {
+        let t = streams.borrow().as_ref().map_or([0.; 3], Streams::times);
+        Ok(c.array(&t.map(|n| args::num_val(c, n))))
+    }));
 }
 
 // The hybrid's hit records packed natively (ray/pack.rs). Each returns 1, or 0
@@ -223,6 +293,7 @@ pub fn install(c: Ctx, native: Value) {
         o.set(c, "rayLibrary", c.str(crate::ray::SHADER_LIBRARY));
         o.set(c, "rayRadianceLibrary", c.str(crate::ray::RADIANCE_LIBRARY));
         o.set(c, "raySections", c.num(1.0));
+        o.set(c, "raySides", c.num(1.0));
         // Triangles of static meshes regrouped in space (ray/chunks.rs): add each mesh, sort, take every chunk, sort 0.
         o.set(c, "rayChunkAdd", c.function(|c, _, a| {
             use crate::ray::chunks::{Indices, with};
@@ -260,13 +331,41 @@ pub fn install(c: Ctx, native: Value) {
         }));
         o.set(c, "rayRefit", c.num(1.0));
         o.set(c, "rayWorldBatches", c.num(1.0));
-        if threert_rt_scene::UpdatePolicy::for_device(&g.device)
-            != threert_rt_scene::UpdatePolicy::Rebuild
-        {
-            o.set(c, "rayVertexInputLimit", c.function(|c, _, a| {
-                Ok(c.num(crate::ray::vertex::input_limit(&string(c, a, 0))))
-            }));
-        }
+        // Copies placed by the GPU: `world/placed.rs`.
+        o.set(c, "worldPlaces", c.function(|c, _, _| Ok(args::int_val(c, crate::ray::can_place(&gpu()?.device) as i32))));
+        // (scene, batch, balls, regions): how many copies have moved. `regions` begins with their number, or `!` of it if there
+        // was no room for all.
+        o.set(c, "worldMoved", c.function(|c, _, a| {
+            use crate::world::{PrimitiveId, placed::Ball};
+            let balls = elements::<f32>(c, arg(a, 2), TypedArrayType::Float32).ok_or("worldMoved: expected a Float32Array")?;
+            let regions = elements::<f64>(c, arg(a, 3), TypedArrayType::Float64).ok_or("worldMoved: expected a Float64Array")?;
+            let [count, known @ ..] = regions else { return Err("worldMoved: no regions".into()) };
+            let known = known.as_chunks_mut::<4>().0;
+            let mut found: Vec<_> = known.iter().take(*count as usize).map(|&[x, y, z, radius]| Ball { center: [x, y, z], radius }).collect();
+            let (moved, fits) = with_world(u(c, a, 0), None, |world| {
+                let (placed, batch) = (world.placed(), world.placed_batch(PrimitiveId(u(c, a, 1)))?);
+                Some((placed.moved(Some(batch)), placed.regions(batch, balls.as_chunks::<4>().0, &mut found, known.len())))
+            }).ok_or("worldMoved: not a batch of this frame")?;
+            for (to, Ball { center: [x, y, z], radius }) in known.iter_mut().zip(&found) {
+                *to = [*x, *y, *z, *radius];
+            }
+            let all = found.len() as i32;
+            *count = f64::from(if fits { all } else { !all });
+            Ok(args::int_val(c, moved as i32))
+        }));
+        o.set(c, "worldPoses", c.function(|c, _, a| {
+            let out = elements::<f32>(c, arg(a, 2), TypedArrayType::Float32).ok_or("worldPoses: expected a Float32Array")?;
+            Ok(args::int_val(c, with_world(u(c, a, 0), false, |world| world.poses(crate::world::PrimitiveId(u(c, a, 1)), out)) as i32))
+        }));
+        o.set(c, "worldWriteMotion", c.function(|c, _, a| {
+            let len = u(c, a, 4) as usize;
+            let rows = ids(c, arg(a, 3), len);
+            if rows.len() != len {
+                return Err("worldWriteMotion: truncated rows".into());
+            }
+            with(|st| crate::ray::follow(gpu()?, st, u(c, a, 0), u(c, a, 1), u(c, a, 2), &rows))?;
+            Ok(args::undef(c))
+        }));
         install_reconstruction(c, o);
         install_hit_records(c, o);
         o.set(
@@ -349,9 +448,9 @@ pub fn install(c: Ctx, native: Value) {
                         commands,
                         c.num(built.refits as f64),
                         c.num(built.live as f64),
-                        c.bool(built.top_refit),
+                        c.num(0.), // of values that are gone: the page finds the next ones by their place
                         c.num(built.quality_rebuilds as f64),
-                        c.num(built.sampled as f64),
+                        c.num(0.),
                         c.num(built.retained_updates as f64),
                     ])
                 } else {
@@ -633,7 +732,11 @@ fn info(c: Ctx, _a: &[Value]) -> NativeResult {
         "maxSampledTexturesPerShaderStage": l.max_sampled_textures_per_shader_stage,
         "maxSamplersPerShaderStage": l.max_samplers_per_shader_stage,
         "maxStorageBuffersPerShaderStage": l.max_storage_buffers_per_shader_stage,
+        "maxStorageBuffersInVertexStage": l.max_storage_buffers_in_vertex_stage,
+        "maxStorageBuffersInFragmentStage": l.max_storage_buffers_in_fragment_stage,
         "maxStorageTexturesPerShaderStage": l.max_storage_textures_per_shader_stage,
+        "maxStorageTexturesInVertexStage": l.max_storage_textures_in_vertex_stage,
+        "maxStorageTexturesInFragmentStage": l.max_storage_textures_in_fragment_stage,
         "maxUniformBuffersPerShaderStage": l.max_uniform_buffers_per_shader_stage,
         "maxUniformBufferBindingSize": l.max_uniform_buffer_binding_size,
         "maxStorageBufferBindingSize": l.max_storage_buffer_binding_size,
@@ -939,6 +1042,7 @@ fn write_buffer_core(
     src_off: usize,
     requested: Option<usize>,
 ) -> u32 {
+    crate::pace::check();
     let size = requested.unwrap_or_else(|| bytes.len().saturating_sub(src_off));
     if src_off > bytes.len() || size > bytes.len() - src_off {
         return 2;
@@ -1030,6 +1134,7 @@ fn write_buffers_core(
     data_bytes: &[u8],
     data_len: u32,
 ) -> u32 {
+    crate::pace::check();
     let op_count = op_count as usize;
     let data_len = data_len as usize;
     let Some(meta_need) = op_count.checked_mul(12) else {
@@ -1410,6 +1515,7 @@ fn create_bind_group(c: Ctx, a: &[Value]) -> NativeResult {
                 cv.deferred
                     && spec.entries.iter().any(|(_, r)| match r {
                         desc::BgResource::Object(id) => *id == cv.current || cv.direct_views.contains(id),
+                        desc::BgResource::Table(ids) => ids.iter().any(|id| cv.direct_views.contains(id)),
                         _ => false,
                     })
             })
@@ -1724,6 +1830,7 @@ fn ids(c: Ctx, v: Value, n: usize) -> Vec<u32> {
 }
 
 fn submit_one_core(id: u32) -> u32 {
+    crate::pace::check();
     let Some(g) = gpu::get() else {
         gpu::validation("no GPU device");
         return gpu::has_uncaptured() as u32;
@@ -1811,6 +1918,7 @@ extern "C" fn submit_one_fast(
 /// submit(ids, n): replay the command buffers into an encoder of their own, after the writes
 /// queued before them; the frame's command buffers reach the queue together at the next flush.
 fn submit(c: Ctx, a: &[Value]) -> NativeResult {
+    crate::pace::check();
     let g = gpu()?;
     let t0 = Instant::now();
     let list = ids(c, arg(a, 0), u(c, a, 1) as usize);
@@ -2377,6 +2485,9 @@ fn canvas_texture_core(id: u32) -> Result<u32, String> {
             .and_then(Option::as_ref)
             .is_some_and(|cv| cv.window && cv.config.is_some() && cv.width > 0 && cv.height > 0)
     });
+    if need_acquire {
+        crate::submit_before_acquire(g.as_ref());
+    }
     WINDOW.with(|w| {
         let mut w = w.borrow_mut();
         if need_acquire {
@@ -2625,7 +2736,7 @@ fn world_upsert_primitive(c: Ctx, a: &[Value]) -> NativeResult {
         object_id: u64a(c, a, 1),
         flags: crate::world::PrimFlags(u(c, a, 2)),
         layers: u(c, a, 3),
-        rt_mask: u(c, a, 4).min(u8::MAX as u32) as u8,
+        rt_mask: u(c, a, 4).min(u16::MAX as u32) as u16,
         mesh: crate::world::MeshId(u(c, a, 5)),
         material: crate::world::MaterialId(u(c, a, 6)),
         group_order: 0.0,

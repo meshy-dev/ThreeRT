@@ -1,7 +1,7 @@
 // Compile a graph against the resources of one material, vertex or particle
 // function. Keep resource allocation and rollback in the same builder.
 import * as THREE from "three/webgpu";
-import type { HybridAttribute, NodeMaterialContext } from "./types.ts";
+import type { HybridAttribute, NodeMaterialContext, StorageInput, VertexResource } from "./types.ts";
 import {
   Builder,
   OverrideContext,
@@ -21,8 +21,6 @@ import {
   ColorCheck,
   SurfaceOutputs,
   UniformRead,
-  StorageRead,
-  isStorageElement,
   isUniformElement,
 } from "./tsl-overrides.ts";
 import {
@@ -35,14 +33,16 @@ import {
   normalViewMatrix,
   vertexNormal,
   positionInputs,
+  screenInputs,
   type Carried,
   type Row,
 } from "./tsl-inputs.ts";
 import { ofEachObject, type Param } from "./tsl-bindings.ts";
+import { StorageRead, isStorageElement, isStorageMember, storageValue } from "./tsl-buffers.ts";
 import { TAKEN } from "./tsl-names.ts";
-import { gradientLevel, isFlat, numberedTextures, offsetUV, texture3D } from "./tsl-textures.ts";
+import { gradientLevel, isFlat, numberedTextures, offsetUV, ownType, readTable, texture3D } from "./tsl-textures.ts";
 
-const integerFormats = new Set<number>([THREE.RedIntegerFormat, THREE.RGIntegerFormat, THREE.RGBAIntegerFormat]);
+const onlyOnGPU = (a: Node) => a?.isStorageBufferAttribute === true || a?.isStorageInstancedBufferAttribute === true;
 
 // A surface read needs the binding during visibility and lighting. A
 // lighting-only read belongs to direct() or a post-lighting output.
@@ -54,7 +54,7 @@ export interface BindingReads {
 export class HitBuilder extends Builder {
   constructor(material: THREE.Material, kind: HitBuilder["kind"], hybrid?: NodeMaterialContext["hybrid"]) {
     // These objects supply input types for Three. The result can be shared across meshes.
-    super(new THREE.Mesh(new THREE.BoxGeometry(), material), builderRenderer(!!hybrid));
+    super(new THREE.Mesh(new THREE.BoxGeometry(), material), builderRenderer(!!hybrid, !!hybrid && kind === "hit"));
     this.camera = new THREE.PerspectiveCamera();
     this.scene = new THREE.Scene();
     this.setShaderStage("fragment");
@@ -93,15 +93,21 @@ export class HitBuilder extends Builder {
     time: false,
     particleDepth: false,
     litOutput: false,
+    viewNormal: false,
+    tint: false,
   };
   bindingsUsed?: BindingReads;
   private readsField = false;
   private readsStorage = false;
   readonly attributes: HybridAttribute[] = [];
-  readonly storage: THREE.BufferAttribute[] = [];
+  readonly storage: StorageInput[] = [];
+  /** Where `transformNormalToView` takes a normal of a vertex program. */
+  normalSpace?: Node;
+  /** What a hybrid vertex program reads of the GPU, each under a name of its own. */
+  readonly gpuReads: VertexResource[] = [];
   /** The parameters' array as the function names it: a material function's material's, a vertex or particle function's own. */
   mp = "m.mp";
-  /** What is built: a material function (at a hit), a vertex function, or a particle function. Hybrid vertex functions can sample 2D textures. */
+  /** What is built: a material function (at a hit), a vertex function, or a particle function. */
   readonly kind: "hit" | "vertex" | "particle";
   readonly hybrid?: NodeMaterialContext["hybrid"];
   /**
@@ -173,12 +179,24 @@ export class HitBuilder extends Builder {
     updates: new Set(),
   };
 
+  /** Whether three.js writes the reads of textures and buffers itself: a hybrid vertex program has them as resources. */
+  private get binds() {
+    return this.kind === "vertex" && !!this.hybrid;
+  }
+  protected override get filtersFloats() {
+    return !!this.hybrid?.float32Filterable;
+  }
+
   /** The nodes three.js updates as a frame, a render or an object begins, as the slots built have them. */
   override addNode(node: Node): void {
     super.addNode(node);
+    // The camera draws what the program has computed, so nothing of the graph itself runs before the draw.
+    if (this.binds && node.updateBeforeType && node.updateBeforeType !== "none")
+      this.missing(`a node that renders or computes before the draw (${node.type})`);
     const target = node.isAssignNode ? assignmentScope(node.targetNode, this) : undefined;
     this.colorCheck?.visit(node, target);
-    if (this.hybrid?.surfaceFootprint && target) this.assigned.add(target);
+    if (target) this.assigned.add(target);
+    if (target?.isStorageBufferNode && !this.binds) this.missing("a write to a storage buffer");
     if (this.directInputs) {
       // A TSL assignment target is resolved before overrideNodes replaces
       // the corresponding read with an immutable function parameter.
@@ -221,6 +239,7 @@ export class HitBuilder extends Builder {
       bindingsUsed: this.bindingsUsed && { ...this.bindingsUsed },
       attributes: this.attributes.length,
       storage: this.storage.length,
+      gpuReads: this.gpuReads.length,
       perObject: this.perObject,
       samples: h.samples,
       colors: h.colors,
@@ -239,6 +258,7 @@ export class HitBuilder extends Builder {
       this.bindingsUsed = kept.bindingsUsed;
       this.attributes.length = kept.attributes;
       this.storage.length = kept.storage;
+      this.gpuReads.length = kept.gpuReads;
       this.perObject = kept.perObject;
       h.samples = kept.samples;
       h.colors = kept.colors;
@@ -325,6 +345,20 @@ export class HitBuilder extends Builder {
     return cast === "" ? read : `${cast}(${read})`;
   }
   retryInline = false;
+  // What three.js writes of a `Fn` with a layout. All other functions are WGSL of the application, as it is.
+  private readonly written = new WeakSet<Node>();
+  private readonly verbatim = new WeakSet<object>();
+  override buildFunctionNode(shaderNode: Node): Node {
+    const fn = super.buildFunctionNode(shaderNode);
+    this.written.add(fn);
+    return fn;
+  }
+  override getCodeFromNode(node: Node, type: string) {
+    const code = super.getCodeFromNode(node, type);
+    if (!this.written.has(node)) this.verbatim.add(code);
+    return code;
+  }
+
   private readonly blocked = new Map<string, string>();
   private readonly excluded = new Set<{ code: string }>();
 
@@ -345,7 +379,8 @@ export class HitBuilder extends Builder {
   // A dropped slot can leave several includes in the builder. Exclude the
   // offending WGSL helper and its callers, while retaining other slots.
   private computeFlow(code: string) {
-    const reason = (text: string, helper: boolean) => {
+    // `own`: whatever such a function calls `hit` or `m` is its own. It cannot see a local of its caller.
+    const reason = (text: string, helper: boolean, own = false) => {
       const src = text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "");
       const op = /\b((?:dpdx|dpdy|fwidth)(?:Fine|Coarse)?|textureSample(?:Bias|Compare)?)\s*\(/.exec(src);
       if (op) return "fragment derivatives for " + op[1];
@@ -353,6 +388,7 @@ export class HitBuilder extends Builder {
         return "a fragment-stage discard in a helper or placement function";
       if (
         helper &&
+        !own &&
         /\b(?:(?:hit|vert)\.|m\.(?:mp|mt|spill)\b|litOutput\b|rt(?:Surface|Response|LightDirection|LightColor|ArrayElement|Storage)\b)/.test(
           src
         )
@@ -375,7 +411,7 @@ export class HitBuilder extends Builder {
       changed = false;
       for (const f of functions) {
         if (this.excluded.has(f)) continue;
-        const issue = reason(f.code, true);
+        const issue = reason(f.code, true, this.verbatim.has(f));
         if (!issue) continue;
         if (this.layouts && !this.inlineLayouts && this.kind === "hit") this.retryInline = true;
         for (const name of f.code.matchAll(/\bfn\s+(\w+)\s*\(/g)) this.blocked.set(name[1]!, issue);
@@ -417,10 +453,7 @@ export class HitBuilder extends Builder {
           if (!attr) return;
           const width = attr.a.size;
           const type = ["float", "vec2", "vec3", "vec4"][width - 1]!;
-          if (attr.a.instanced) {
-            const zero = T.expression(this.generateConst(type), type);
-            return [zero, zero];
-          }
+          if (attr.a.instanced) return this.same(attr.a);
           const p = this.column("position");
           if (!p || p.a.size !== 3 || p.a.instanced) return;
           const at = (axis: number) =>
@@ -432,7 +465,10 @@ export class HitBuilder extends Builder {
           return [at(0), at(1)];
         };
       }
+      if (this.hybrid && this.kind === "hit" && !this.directInputs && (this.carries || mode))
+        overrides.pixel = name => this.pixel(name);
       if (this.hybrid && !this.carries && this.kind === "hit") overrides.vertexNormal = () => vertexNormal(this);
+      overrides.vertexStage = this.binds;
       if (this.hybrid && this.carries && this.kind === "hit")
         overrides.depth = () => {
           this.approx("soft particle gap uses the next opaque hit along the secondary ray");
@@ -444,7 +480,7 @@ export class HitBuilder extends Builder {
       const context =
         this.hybrid && this.kind === "hit"
           ? { getAttribute, modelNormalViewMatrix: normalViewMatrix(this) }
-          : { getAttribute };
+          : { getAttribute, ...(this.normalSpace && { modelNormalViewMatrix: this.normalSpace }) };
       // A variable from outside of all functions is set in the outermost block.
       const block = T.stack();
       block.outputNode = value;
@@ -458,7 +494,8 @@ export class HitBuilder extends Builder {
       if ([...overrides.differentialLocals].some(modified)) this.missing("a screen derivative of a modified local");
       return result;
     };
-    const position = this.hybrid && this.kind === "hit" && this.material.positionNode;
+    const { positionNode, vertexNode } = this.material as THREE.NodeMaterial;
+    const position = this.hybrid && this.kind === "hit" && (positionNode || vertexNode);
     const back = position && this.keep();
     let flow = build(node);
     if (back && this.unboundVarying) {
@@ -466,7 +503,10 @@ export class HitBuilder extends Builder {
       // in a vertex attribute need not commute with interpolation.
       back();
       this.hit.missing = [];
-      flow = build(withPositionVaryings(new OverrideContext(positionInputs(this), position), node));
+      let written = node;
+      if (vertexNode) written = withPositionVaryings(new OverrideContext(screenInputs(this), vertexNode), written, "vec4");
+      if (positionNode) written = withPositionVaryings(new OverrideContext(positionInputs(this), positionNode), written);
+      flow = build(written);
       this.approx("varyingProperty is evaluated at the hit using interpolated vertex inputs");
     }
     if (this.hybrid) {
@@ -483,16 +523,31 @@ export class HitBuilder extends Builder {
     }
     return flow;
   }
-  /** Whether the hit is on a mesh with a matrix of each instance, or with a pose. */
-  has(trait: "instances" | "pose") {
+  /** What a pixel covers of an attribute that has one value on all of a surface. */
+  private same({ size }: HybridAttribute): [Node, Node] {
+    const type = ["float", "vec2", "vec3", "vec4"][size - 1]!;
+    const zero = T.expression(this.generateConst(type), type);
+    return [zero, zero];
+  }
+  /** What a pixel covers of an attribute, where the hits know that. */
+  private pixel(name: string): [Node, Node] | undefined {
+    const sides = (of: string): [Node, Node] => [T.expression(`${of}[0]`, "vec2"), T.expression(`${of}[1]`, "vec2")];
+    const a = name === "uv" && !this.vertices ? undefined : this.hybrid?.attribute?.(name);
+    if (a && (a.instanced || this.vertices)) return this.same(a);
+    if (name === "uv") return sides("uvPixel");
+    const column = !this.carries && a?.size === 2 && /^uv[1-3]$/.test(name) && this.column(name);
+    if (column) return sides(`attributePixel(hit,${column.index}u)`);
+  }
+  /** Whether the hit is on a mesh with a pose, or with a matrix or a color of each instance or object of a batch. */
+  has(trait: "instances" | "pose" | "instanceColor" | "batchColor") {
     return this.kind === "hit" && !this.carries && !!this.hybrid?.mesh?.(trait);
   }
   /** An attribute as the geometry has it, where the triangles that rays meet have another value of it. */
   original(name: "position" | "normal") {
     if (!this.hybrid || this.kind !== "hit" || this.carries) return;
-    const { positionNode, displacementMap } = this.material as THREE.MeshStandardNodeMaterial;
+    const { positionNode, vertexNode, displacementMap } = this.material as THREE.MeshStandardNodeMaterial;
     // Vertices moved by a program are in the triangles with the matrix of their instance, and so are their normals.
-    const moved = !!(positionNode || displacementMap) && (name === "position" || this.has("instances"));
+    const moved = !!(positionNode || vertexNode || displacementMap) && (name === "position" || this.has("instances"));
     if (moved || this.has("pose")) return this.extra(name);
   }
   // Resolve by the actual geometry rather than guessing a vec4 layout.
@@ -501,6 +556,9 @@ export class HitBuilder extends Builder {
   private column(name: string, source?: HybridAttribute["source"], instanced?: boolean) {
     const a = this.hybrid?.attribute?.(name, source, instanced);
     if (!a || a.size < 1 || a.size > 4) return;
+    if (a.storage && (this.binds || (a.instanced && this.bindsBuffers))) return { a, index: -1 };
+    // (The hits have the attributes of the CPU.)
+    if (a.storage instanceof THREE.StorageBufferAttribute || a.storage instanceof THREE.StorageInstancedBufferAttribute) return;
     let index = this.attributes.findIndex(k => k.name === name && k.source === a.source && k.instanced === a.instanced);
     if (index < 0) index = this.attributes.push(a) - 1;
     return { a, index };
@@ -510,6 +568,7 @@ export class HitBuilder extends Builder {
     if (!resolved) return;
     const a = resolved.a;
     let index = resolved.index;
+    if (index < 0) return this.stored(a.storage!, a.instanced, name);
     // Vertex and instance attributes have different divisors. Keep each
     // densely packed in its own buffer, including interleaved declarations.
     if (this.kind === "vertex")
@@ -528,15 +587,67 @@ export class HitBuilder extends Builder {
     );
   }
 
+  /** The value that a vertex or an instance has of an attribute which is only on the GPU. The geometry has it by `name`, if any. */
+  private stored(a: THREE.BufferAttribute, instanced: boolean, name = "", type?: string): Node {
+    const kind = a.array instanceof Uint32Array ? "u" : a.array instanceof Int32Array ? "i" : "";
+    type ??= a.itemSize > 1 ? `${kind}vec${a.itemSize}` : { u: "uint", i: "int", "": "float" }[kind];
+    const buffer = T.storage(a, type);
+    if (name) {
+      this.named.set(buffer, name);
+      this.perObject = true;
+    }
+    const divisor = (a as THREE.InstancedBufferAttribute).meshPerAttribute ?? 1;
+    if (!instanced) return buffer.element(T.vertexIndex);
+    return buffer.element(divisor > 1 ? T.instanceIndex.div(divisor) : T.instanceIndex);
+  }
+  private readonly named = new Map<Node, string>();
+
+  /** (`onObjectUpdate` gives every object a resource of its own.) */
+  private follow(resource: Node) {
+    if (resource.updateType === "object" && Object.hasOwn(resource, "update")) this.perObject = true;
+  }
+
+  /** Whether a hit has bindings for buffers, by the number of the instance or any other. */
+  private get bindsBuffers() {
+    return this.kind === "hit" && !this.carries && !!this.hybrid?.extraResources;
+  }
+  /** The number of a buffer that the program reads at a hit. */
+  private buffer(node: Node): number {
+    this.readsStorage = true;
+    const attribute = this.named.get(node);
+    const known = this.storage.findIndex(b => b.node.value === node.value && b.attribute === attribute);
+    if (known >= 0) return known;
+    if (this.storage.length >= 8) {
+      this.missing("more than eight storage buffers per surface");
+      return 0;
+    }
+    return this.storage.push({ node, attribute }) - 1;
+  }
+
+  /** The name of the array that a vertex program reads. */
+  private bufferOf({ node, type }: Uniform): string {
+    let found = this.gpuReads.find(r => r.node === node);
+    if (!found) {
+      this.follow(node);
+      const { valueType, access } = this._getBufferBindingTypes(node, type, "vertex");
+      const name = `vertexBuffer${this.gpuReads.filter(r => r.space).length}`;
+      found = { name, node, space: access ? "storage,read" : "uniform", type: valueType, attribute: this.named.get(node) };
+      this.gpuReads.push(found);
+    }
+    return found.name;
+  }
+
   /** What stands for the node of a buffer attribute (`Overrides`). */
   attributeBuffer(node: Node): Node {
     const type: string = node.getNodeType(this);
-    const zero = () => T.expression(this.generateConst(type), type);
+    const zero = () => T.expression((this as Node).getStructTypeNode(type) ? `${type}()` : this.generateConst(type), type);
     if (isUniformElement(node)) {
       const source = node.node,
         length = source.array.length;
       const element: string = source.elementType;
-      if (!this.hybrid || this.kind === "particle" || !/^(float|int|uint|vec[234]|color)$/.test(element) || !length) {
+      const known = /^(float|int|uint|vec[234]|color)$/.test(element);
+      if (this.binds && length && (!known || length > this.parameterLimit)) return node;
+      if (!this.hybrid || this.kind === "particle" || !known || !length) {
         this.missing(`a uniformArray of type ${element} in a ${this.kind} function`);
         return zero();
       }
@@ -579,60 +690,47 @@ export class HitBuilder extends Builder {
       );
       return integer || width === 4 ? read : read["xyzw".slice(0, width)];
     }
-    if (isStorageElement(node)) {
-      // Only a direct element is constant over the quad. An arbitrary
-      // gather can address a different particle and needs its own binding.
-      const input = node.node.value;
-      if (this.hybrid?.extraResources && this.kind === "hit" && !this.carries) {
-        const width = Number(type.at(-1)) || 1;
-        const component = type.startsWith("u") ? Uint32Array : type.startsWith("i") ? Int32Array : Float32Array;
-        if (
-          node.node.access !== "readOnly" ||
-          node.node.isAtomic ||
-          !/^(float|int|uint|[iu]?vec[234])$/.test(type) ||
-          !(input instanceof THREE.StorageBufferAttribute || input instanceof THREE.StorageInstancedBufferAttribute) ||
-          !(input.array instanceof component) ||
-          input.normalized ||
-          !input.count ||
-          (input.itemSize !== width && !(width === 3 && input.itemSize === 4))
-        ) {
-          this.missing("a read-only 32-bit scalar or vector storage buffer");
-          return zero();
-        }
-        return T.nodeObject(
-          new StorageRead(
-            node.indexNode,
-            () => {
-              this.readsStorage = true;
-              const binding = this.storage.indexOf(input);
-              if (binding >= 0) return binding;
-              if (this.storage.length >= 4) {
-                this.missing("more than four storage buffers per surface");
-                return 0;
-              }
-              return this.storage.push(input) - 1;
-            },
-            width,
-            type
-          )
-        );
+    const member = isStorageMember(node);
+    if (member || isStorageElement(node)) {
+      const element = member ? node.structNode : node;
+      const buffer = element.node;
+      if (this.binds) {
+        if (!buffer.isAtomic) return node;
+        this.missing("an atomic storage buffer (the vertex stage has none)");
+        return zero();
       }
+      // The direct element of a particle comes with it. It can be written
+      // by the particle pass itself, and takes no binding.
+      const input = buffer.value;
       if (
         this.hybrid &&
         this.carries &&
-        node.indexNode === (this.vertices ? T.vertexIndex : T.instanceIndex) &&
+        element.indexNode === (this.vertices ? T.vertexIndex : T.instanceIndex) &&
         input?.isBufferAttribute &&
         /^(float|vec[234])$/.test(type)
       ) {
         const v = this.extra("", input, !this.vertices);
         if (v) return type === "vec3" && input.itemSize === 4 ? v.xyz : v;
       }
-      this.missing("storage indexed directly by this particle");
+      if (!this.hybrid?.extraResources || this.kind !== "hit") {
+        this.missing("storage indexed directly by this particle");
+        return zero();
+      }
+      if (this.hybrid.unavailable?.has(input)) this.missing("more storage buffers than the device binds");
+      const value =
+        !buffer.isAtomic &&
+        storageValue(node, type, (index, stride, offset, part) =>
+          T.nodeObject(new StorageRead(index, () => this.buffer(buffer), stride, offset, part))
+        );
+      if (value) return value;
+      this.missing("a storage buffer of scalars, vectors, matrices or structs of these, without atomics");
       return zero();
     }
     if (this.hybrid?.attribute) {
       if (!node.attribute) node.setup(this);
       const a = node.attribute;
+      if (this.binds && onlyOnGPU(a)) return this.stored(a, node.instanced === true);
+      if (this.bindsBuffers && onlyOnGPU(a) && node.instanced === true) return this.stored(a, true, "", type);
       if (a && (FLOATS[type] === a.itemSize || (this.carries && type === "vec3" && a.itemSize === 4))) {
         const v = this.extra("", a, node.instanced === true);
         if (v) return v;
@@ -663,6 +761,7 @@ export class HitBuilder extends Builder {
 
   // -- uniforms: the function's parameter floats (8 vec4; a matrix takes a vec4 a column)
   override getPropertyName(node: Node, shaderStage: string = this.shaderStage): string {
+    if (this.binds && node.isNodeUniform === true && /buffer/i.test(node.type)) return this.bufferOf(node);
     if (node.isNodeUniform === true && !/texture/i.test(node.type)) return this.param(node);
     if (!this.hybrid || !node.isNodeUniform || !node.node?.isTextureNode) return super.getPropertyName(node, shaderStage);
     // (`bound` writes what this stands for. No parameter of a WGSL function has such a name.)
@@ -700,7 +799,7 @@ export class HitBuilder extends Builder {
       if (owner && this.hybrid && this.kind !== "particle") {
         // Do not probe a gameplay callback with synthetic objects. The
         // compute path can allocate a distinct output per mesh when needed.
-        if (owner.updateType === "object" && !owner.isTextureNode &&
+        if (owner.updateType === "object" && !owner.isTextureNode && !owner.isMaterialReferenceNode &&
             !(this.kind === "hit" && uniform.type === "mat3" && textureMatrixUniform(owner, this.textureUniforms.values()))) {
           this.perObject = true;
         }
@@ -711,13 +810,18 @@ export class HitBuilder extends Builder {
         );
         return this.generateConst(uniform.type);
       }
-      const columns = ({ mat3: 3, mat4: 4 } as Record<string, number>)[uniform.type];
+      const integers = Number(/^[iu]vec([234])$/.exec(uniform.type)?.[1]);
+      const columns = integers > 2 ? 2 : ({ mat3: 3, mat4: 4 } as Record<string, number>)[uniform.type];
       // (An integer is two floats, its halves of 16 bits: a float keeps 24 of its 32.)
-      const width = columns
-        ? 4
-        : ({ float: 1, int: 2, uint: 2, bool: 1, vec2: 2, vec3: 3, color: 3, vec4: 4 } as Record<string, number>)[
-            uniform.type
-          ];
+      const width =
+        columns || integers
+          ? 4
+          : (
+              { float: 1, int: 2, uint: 2, bool: 1, vec2: 2, vec3: 3, color: 3, vec4: 4, mat2: 4 } as Record<
+                string,
+                number
+              >
+            )[uniform.type];
       if (width === undefined) {
         this.missing(`a uniform of type ${uniform.type}`);
         return this.generateConst(uniform.type);
@@ -733,7 +837,7 @@ export class HitBuilder extends Builder {
         this.missing(`more than ${limit * 4} parameter floats`);
         return this.generateConst(uniform.type);
       }
-      p = { uniform, slot, at: this.hit.slots[slot]!, width, columns };
+      p = { uniform, slot, at: this.hit.slots[slot]!, width, columns, integers: integers || Number(uniform.type === "int" || uniform.type === "uint") };
       for (let c = 0; c < (columns ?? 1); c++) this.hit.slots[slot + c]! += width;
       this.hit.params.push(p);
     }
@@ -744,6 +848,13 @@ export class HitBuilder extends Builder {
         : s < 32
           ? `properties[u32(m.spill[${(s >> 3) - 1}])].mp[${s & 7}]`
           : `properties[u32(m.spill.x)+${(s >> 3) - 1}u].mp[${s & 7}]`;
+    const integer = /^([iu])vec([234])$/.exec(uniform.type);
+    if (integer) {
+      const [, sign, n] = integer, high = p.columns ? `${at(p.slot + 1)}.${"xyzw".slice(0, Number(n))}` : `${at(p.slot)}.zw`;
+      const low = `${at(p.slot)}.${"xyzw".slice(0, Number(n))}`;
+      return `vec${n}<${sign}32>(vec${n}<u32>(${low}) | (vec${n}<u32>(${high}) << vec${n}<u32>(16u)))`;
+    }
+    if (uniform.type === "mat2") return `mat2x2<f32>(${at(p.slot)}.xy, ${at(p.slot)}.zw)`;
     if (p.columns === 3) return `mat3x3<f32>(${at(p.slot)}.xyz, ${at(p.slot + 1)}.xyz, ${at(p.slot + 2)}.xyz)`;
     if (p.columns === 4) return `mat4x4<f32>(${at(p.slot)}, ${at(p.slot + 1)}, ${at(p.slot + 2)}, ${at(p.slot + 3)})`;
     const read = at(p.slot) + (p.width === 4 ? "" : "." + "xyzw".slice(p.at, p.at + p.width));
@@ -753,29 +864,33 @@ export class HitBuilder extends Builder {
   }
 
   // -- textures: the function's slots, the mip from the ray's footprint
-  /** The slot of a texture that the function reads, if it can. */
-  private slotOf(texture: SampledTexture, property: string): number | undefined {
-    if (this.kind === "vertex" && this.hybrid) {
-      if (
-        this.hybrid.unavailable?.has(texture) ||
-        texture.isCubeTexture ||
-        texture.is3DTexture ||
-        texture.isData3DTexture ||
-        texture.isDepthTexture ||
-        texture.isArrayTexture ||
-        texture.isRenderTargetTexture ||
-        texture.isVideoTexture ||
-        texture.isStorageTexture
-      ) {
-        this.missing("a vertex texture other than a sampled 2D image");
+  /** The WGSL type of a texture that has a binding of its own at a hit. three.js writes the reads of it, and `bound` turns
+   * them into calls that find the binding. */
+  private ownType(texture: SampledTexture) {
+    return this.hybrid && this.kind === "hit" ? ownType(texture, this.filtersFloats) : undefined;
+  }
+  /** The slot of a texture that the function reads, if it can. `sampled`: at coordinates, not only texels. */
+  private slotOf(texture: SampledTexture, property: string, sampled = true): number | undefined {
+    if (this.binds) {
+      if (this.hybrid!.unavailable?.has(texture) || texture.isVideoTexture || texture.isFramebufferTexture) {
+        this.missing("a video or a copy of the screen in a vertex program");
         return;
       }
-      let k = this.hit.textures.indexOf(texture);
-      if (k < 0) k = this.hit.textures.push(texture) - 1;
-      if (k >= 8) {
-        this.missing("more than 8 vertex textures");
+      // The live node: a texture can be swapped at any time, without a new version of the material.
+      const node = this.textureUniforms.get(property);
+      let k = this.fields.indexOf(node);
+      if (k >= 0) return k;
+      k = this.fields.length;
+      if (k >= 16) {
+        this.missing("more than 16 vertex textures");
         return;
       }
+      this.fields.push(node);
+      this.hit.textures.push(texture);
+      this.follow(node);
+      // (What a program loads from a storage texture, it can load from a sampled one.)
+      const type = this._getTextureBindingTypes({ value: texture }, "vertex").textureType;
+      this.gpuReads.push({ name: `vertexMap${k}`, node, type }, { name: `vertexSampler${k}`, node, type: "sampler" });
       return k;
     }
     if (this.kind !== "hit") {
@@ -793,15 +908,19 @@ export class HitBuilder extends Builder {
       this.missing("an unavailable texture or screen render target");
       return;
     }
-    const field = texture.is3DTexture || texture.isData3DTexture;
-    if ((!this.hybrid && (texture.isCubeTexture || field)) || texture.isDepthTexture || texture.isArrayTexture) {
+    const own = !!this.ownType(texture);
+    if (!this.hybrid && (texture.isCubeTexture || /3d|array|depth/.test(ownType(texture, true) ?? ""))) {
       this.missing("a cube, 3D, array or depth texture");
       return;
     }
     // Keep a live reference for ping-pong render targets as well as 3D
     // fields. The texture can change without a material version change.
-    const fieldNode =
-      (field || texture.isRenderTargetTexture) && this.hybrid ? this.textureUniforms.get(property) : undefined;
+    const node = this.hybrid && this.textureUniforms.get(property);
+    if (node instanceof THREE.ViewportTextureNode) {
+      this.missing("a copy of the screen");
+      return;
+    }
+    const fieldNode = own || texture.isRenderTargetTexture || texture.isStorageTexture ? node : undefined;
     let k = fieldNode ? this.fields.indexOf(fieldNode) : this.hit.textures.indexOf(texture);
     if (k < 0) k = this.hit.textures.push(texture) - 1;
     if (k >= this.mapLimit) {
@@ -810,8 +929,8 @@ export class HitBuilder extends Builder {
       return;
     }
     if (fieldNode) this.fields[k] = fieldNode;
-    if (this.hybrid && field) this.readsField = true;
-    else if (!this.hybrid || !texture.isCubeTexture) this.hit.samples++;
+    if (own) this.readsField = true;
+    else if (sampled && (!this.hybrid || !texture.isCubeTexture)) this.hit.samples++;
     return k;
   }
   /** (`lod` can be a function of the texture in the table.) */
@@ -826,9 +945,6 @@ export class HitBuilder extends Builder {
     if (k === undefined) return "vec4<f32>(0.0)";
     if (typeof lod === "function") lod = lod(this.mapAt(k));
     const level = lod ? "f32(" + lod + ")" : "0.0";
-    if (this.kind === "vertex") {
-      return `textureSampleLevel(vertexMap${k}, vertexSampler${k}, ${uv}, ${level}${offset ? `, ${offset}` : ""})`;
-    }
     if (this.hybrid && (texture.is3DTexture || texture.isData3DTexture)) {
       return texture3D(this.mapAt(k), uv, level, offset);
     }
@@ -843,10 +959,17 @@ export class HitBuilder extends Builder {
   }
   /** `code` with the textures and samplers that it hands to functions: a vertex program binds them, a hit has their slot. */
   private bound(code: string): string {
+    if (this.kind === "hit" && /\btexture[A-Z]\w*\s*\(/.test(code)) {
+      const types = [...this.textureUniforms].map(([property, { value }]) => [property, this.ownType(value) ?? "texture_2d<f32>"] as const);
+      code = readTable(code, new Map(types));
+      if (/\btexture[A-Z]\w*\s*\([^(]*?\brtTexture_/.test(code)) this.missing("a read of a texture that a hit does not have");
+    }
     return code.replace(/\b(rtTexture_\w+?)(_sampler)?\b/g, (_, property: string, sampler?: string) => {
       if (sampler && this.kind === "hit") return "0.0";
-      const k = this.slotOf(this.textureUniforms.get(property).value, property);
+      const texture = this.textureUniforms.get(property).value, k = this.slotOf(texture, property);
       if (k === undefined) return "0.0";
+      if (sampler && texture.type === THREE.FloatType && !this.filtersFloats)
+        this.missing("a sampler for 32-bit floats, which this device does not filter");
       return this.kind === "hit" ? this.mapAt(k) : `${sampler ? "vertexSampler" : "vertexMap"}${k}`;
     });
   }
@@ -860,109 +983,135 @@ export class HitBuilder extends Builder {
   needsToWorkingColorSpace(): boolean {
     return false;
   }
-  generateTexture(texture: SampledTexture, _property: string, uv: string, _depth?: string, offset?: string): string {
-    // (Without a level, three.js leaves the offset out in a vertex program.)
-    return this.sample(texture, uv, "", _property, this.kind === "vertex" ? undefined : offset);
+  override generateTexture(
+    texture: SampledTexture,
+    _property: string,
+    uv: string,
+    depth?: string,
+    offset?: string
+  ): string {
+    if (this.binds || this.reads(texture)) return super.generateTexture(texture, _property, uv, depth, offset, "vertex");
+    return this.sample(texture, uv, "", _property, offset);
   }
   generateTextureBias(
     texture: SampledTexture,
     _property: string,
     uv: string,
     bias: string,
-    _depth?: string,
+    depth?: string,
     offset?: string
   ): string {
     if (this.hybrid) this.approx("the bias of a texture read is taken as its level");
+    if (this.binds || this.reads(texture)) return super.generateTextureLevel(texture, _property, uv, bias, depth, offset);
     return this.sample(texture, uv, bias, _property, offset);
   }
-  generateTextureLevel(
+  override generateTextureLevel(
     texture: SampledTexture,
     _property: string,
     uv: string,
     level: string,
-    _depth?: string,
+    depth?: string,
     offset?: string
   ): string {
+    if (this.binds || this.reads(texture)) return super.generateTextureLevel(texture, _property, uv, level, depth, offset);
     if (!this.hybrid) this.approx("an explicit mip level is read as a bias on the ray's mip");
     return this.sample(texture, uv, level, _property, offset);
   }
-  generateTextureGrad(
+  override generateTextureGrad(
     texture: SampledTexture,
     _property: string,
     uv: string,
     [dx, dy]: [string, string],
-    _depth?: string,
+    depth?: string,
     offset?: string
   ): string {
+    if (this.reads(texture)) return super.generateTextureGrad(texture, _property, uv, [dx, dy], depth, offset, "fragment");
     const exact = this.hybrid && this.kind === "hit" && isFlat(texture);
     if (!exact) this.approx("explicit texture derivatives: the ray's footprint is used");
+    if (this.binds) return super.generateTexture(texture, _property, uv, depth, offset, "vertex");
     if (exact && !offset) {
       const k = this.slotOf(texture, _property);
       return k === undefined ? "vec4<f32>(0.0)" : `msample_grad(m, ${k}u, engine_uv(${uv}), mat2x2f(${dx}, ${dy}))`;
     }
     return this.sample(texture, uv, exact ? map => gradientLevel(map, dx, dy) : "", _property, offset);
   }
-  generateTextureLod(texture: SampledTexture, _property: string, uv: string): string {
+  override generateTextureLod(
+    texture: SampledTexture,
+    _property: string,
+    uv: string,
+    depth?: string,
+    offset?: string,
+    level?: string
+  ): string {
+    if (this.binds || this.reads(texture)) return super.generateTextureLod(texture, _property, uv, depth, offset, level);
     return this.sample(texture, uv, "", _property);
   }
-  private texelSource(t: SampledTexture) {
-    if (
-      !this.hybrid ||
-      this.kind === "particle" ||
-      this.hybrid.unavailable?.has(t) ||
-      !t?.isTexture ||
-      t.isCubeTexture ||
-      t.is3DTexture ||
-      t.isData3DTexture ||
-      t.isDepthTexture ||
-      t.isArrayTexture ||
-      t.isRenderTargetTexture ||
-      t.isVideoTexture ||
-      t.isStorageTexture ||
-      integerFormats.has(t.format)
-    )
-      return -1;
-    let k = this.hit.textures.indexOf(t);
-    if (k < 0 && this.hit.textures.length < this.mapLimit) k = this.hit.textures.push(t) - 1;
-    return k;
+  override generateTextureCompare(
+    texture: SampledTexture,
+    property: string,
+    uv: string,
+    compare: string,
+    depth?: string,
+    offset?: string
+  ): string {
+    return super.generateTextureCompare(texture, property, uv, compare, depth, offset, this.reads(texture) ? "fragment" : undefined);
   }
-  generateTextureSize(t: SampledTexture, _name: string, level: string) {
-    const k = this.texelSource(t);
-    if (k < 0) {
+  /** Whether three.js writes the reads of a texture at a hit, because it has a binding of its own there. A volume has some
+   * reads that are the same for all programs (`texture3D`). */
+  private reads(texture: SampledTexture) {
+    const type = this.ownType(texture);
+    return !!type && type !== "texture_3d<f32>";
+  }
+  /** three.js would keep the size in a variable, which the block of another slot does not see. */
+  override generateTextureDimension(texture: SampledTexture, property: string, level: string): string {
+    if (this.kind !== "hit") return super.generateTextureDimension(texture, property, level);
+    return `textureDimensions( ${property}, u32( ${level || "0u"} ) )`;
+  }
+  private texelSource(t: SampledTexture, name: string) {
+    return this.hybrid && this.kind === "hit" && t?.isTexture && isFlat(t) ? this.slotOf(t, name, false) : undefined;
+  }
+  override generateTextureSize(t: SampledTexture, _name: string, level: string) {
+    if (this.binds || (this.ownType(t) && isFlat(t))) return super.generateTextureSize(t, _name, level || "0u");
+    const k = this.texelSource(t, _name);
+    if (k === undefined) {
       this.missing("the dimensions of an unavailable texture");
       return "vec2u(1)";
     }
     const mip = "u32(" + (level || "0") + ")";
-    return this.kind === "vertex"
-      ? "textureDimensions(vertexMap" + k + ", " + mip + ")"
-      : "mapSize(" + this.mapAt(k) + ", " + mip + ")";
+    return "mapSize(" + this.mapAt(k) + ", " + mip + ")";
   }
-  generateTextureLoad(
+  override generateTextureLoad(
     t: SampledTexture,
     _name: string,
     p: string,
-    level?: string,
+    level?: string | null,
     depth?: string,
     offset?: string
   ): string {
-    const k = this.texelSource(t);
-    if (k < 0 || depth) {
+    if (this.binds || this.ownType(t)) return super.generateTextureLoad(t, _name, p, level ?? null, depth, offset);
+    const k = this.texelSource(t, _name);
+    if (k === undefined || depth) {
       this.missing("a texel read by its index");
       return "vec4<f32>(0.0)";
     }
     const texel = "vec2i(" + p + ")" + (offset ? " + vec2i(" + offset + ")" : "") + ", u32(" + (level || "0") + ")";
-    return this.kind === "vertex"
-      ? "textureLoad(vertexMap" + k + ", " + texel + ")"
-      : "loadAt(" + this.mapAt(k) + ", " + texel + ")";
+    return "loadAt(" + this.mapAt(k) + ", " + texel + ")";
   }
   override generateTextureGather(t: SampledTexture, ...args: string[]): string {
-    if (this.kind === "vertex") return super.generateTextureGather(t, ...args);
+    if (this.kind === "vertex" || this.hybrid) return super.generateTextureGather(t, ...args);
     this.missing("four texels gathered at once");
     return "vec4<f32>(0.0)";
   }
-  generateStorageTextureLoad(): string {
-    this.missing("a texel of a storage texture");
-    return "vec4<f32>(0.0)";
+  generateStorageTextureLoad(
+    t: SampledTexture,
+    name: string,
+    p: string,
+    level?: string | null,
+    depth?: string,
+    offset?: string
+  ): string {
+    // (A texture that a shader can load as storage, it can load as a sampled one.)
+    return this.generateTextureLoad(t, name, p, level, depth, offset);
   }
   isFlipY(): boolean {
     return false;
@@ -1033,9 +1182,9 @@ export function block(inner: string): string {
 // Run the authored position graph for its writes while retaining the
 // supplied output. Consuming the result prevents Three from pruning a
 // position expression or emitting a bare, invalid WGSL expression.
-export function withPositionVaryings(position: THREE.Node, output: THREE.Node) {
+export function withPositionVaryings(position: THREE.Node, output: THREE.Node, type = "vec3") {
   return T.Fn(() => {
-    T.property("vec3").assign(position);
+    T.property(type).assign(position);
     return output;
   })();
 }

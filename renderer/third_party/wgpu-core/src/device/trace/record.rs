@@ -442,6 +442,7 @@ impl IntoTrace for crate::ray_tracing::OwnedTlasInstance<ArcReferences> {
             mask: self.mask,
             intersection_index: self.intersection_index,
             flags: self.flags,
+            placed: self.placed,
         }
     }
 }

@@ -34,7 +34,15 @@ pub(crate) fn prepare(
             return Ok(status(v));
         }
     }
-    let view = View::new(&g.context, size, method).map_err(|e| e.to_string())?;
+    let mut last = scene.view.take();
+    if let Some(v) = &mut last {
+        v.park();
+    }
+    let parked = std::mem::replace(&mut scene.parked, last);
+    let view = match parked.filter(|v| v.matches(size, method)) {
+        Some(v) => v,
+        None => View::new(&g.context, size, method).map_err(|e| e.to_string())?,
+    };
     let result = status(&view);
     scene.view = Some(view);
     Ok(result)

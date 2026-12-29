@@ -49,13 +49,13 @@ const executable = (app.name as string).replace(/[^A-Za-z0-9]/g, "") || "Game";
 const clang = read("xcrun", ["-sdk", sdk, "-f", "clang"]);
 const sysroot = read("xcrun", ["-sdk", sdk, "--show-sdk-path"]);
 run(clang, ["-isysroot", sysroot, "-target", `arm64-apple-ios${minimum}${device ? "" : "-simulator"}`, "-fobjc-arc", "-O2",
-  ...(release ? [] : ["-DTHREERT_DEV=1"]), "-I", join(root, "ios/Shell"), join(root, "ios/Shell/Shell.m"), library,
+  ...(release ? [] : ["-DTHREERT_DEV=1"]), "-I", join(root, "ios/Shell"), join(root, "ios/Shell/Shell.m"), join(root, "ios/Shell/Splash.m"), library,
   ...["UIKit", "Foundation", "Metal", "QuartzCore", "GameController", "JavaScriptCore", "CoreGraphics", "CoreFoundation",
-    "Security", "SystemConfiguration", "IOSurface", "CoreText", "ImageIO"].flatMap(f => ["-framework", f]),
+    "Security", "SystemConfiguration", "IOSurface", "CoreText", "ImageIO", "AudioToolbox", "CoreAudio", "AVFAudio"].flatMap(f => ["-framework", f]),
   "-lc++", "-liconv", "-lresolv", "-dead_strip", "-o", join(output, executable)]);
 for (const file of ["runtime.js", "three.js"]) copyFileSync(join(js, "assets", file), join(output, file));
 writeFileSync(join(output, "renderer.sha256"), await nativeHostDigest(triple + "-" + profile,
-  [library, join(root, "ios/Shell/Shell.m"), join(root, "ios/Shell/MarkShape.h")]));
+  [library, ...["Shell.m", "Splash.m", "MarkShape.h"].map(f => join(root, "ios/Shell", f))]));
 cpSync(appDir, join(output, "app"), { recursive: true });
 cpSync(join(js, "assets/licenses"), join(output, "licenses"), { recursive: true });
 

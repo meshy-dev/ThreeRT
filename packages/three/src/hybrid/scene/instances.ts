@@ -9,8 +9,13 @@ export const SYNC_WORLD_UNCHANGED = 1 << 2;
 export const SYNC_HAS_COLORS = 1 << 3;
 // Paired with world.rs. Only opt-in hosts return flags alongside the count.
 export const SYNC_RAY_BATCH = 1 << 4;
+export const SYNC_PLACE = 1 << 5;
+export const SYNC_POSES = 1 << 6;
+export const RAY_BATCH_STOPPED = 1 << 27;
+export const RAY_BATCH_PLACED = 1 << 28;
 export const RAY_BATCH_READY = 1 << 29;
 export const RAY_BATCH_MOVED = 1 << 30;
+const ENTRIES = (1 << 21) - 1;
 export const DIRTY_VALID = 1 << 0;
 export const DIRTY_MOVED = 1 << 1;
 export const DIRTY_STOPPED = 1 << 2;
@@ -274,22 +279,25 @@ class Batch {
     outU32: Uint32Array,
     history?: object,
     sections?: Uint32Array,
-    groups?: ReadonlyMap<THREE.Material, object>
-  ): number {
+    groups?: ReadonlyMap<THREE.Material, object>,
+    reshaped = false,
+    poses = false
+  ): Pick<NativeSyncResult, "dirty" | "placed"> | undefined {
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
     const material = mesh.material;
     const version = Array.isArray(material) ? undefined : material.version;
     const b = this.bindings;
     const meshSame = !!b && b.world === world && b.geometry === geometry && b.positions === positions && b.position === p &&
-      b.pv === p.version && b.vertices === p.count && b.indices === indices && b.index === idx &&
+      b.pv === pv && b.vertices === p.count && b.indices === indices && b.index === idx &&
       b.iv === idx?.version && b.elements === idx?.count && b.width === idx?.array.BYTES_PER_ELEMENT;
     const matSame = !!b && b.world === world && b.material === material && b.version === version;
-    const bound = meshSame && matSame && b!.mask === mask && b!.sections === sections &&
-      b!.history === history && b!.matrix === mesh.instanceMatrix && b!.color === mesh.instanceColor;
+    // What rays meet, and how it looks.
+    const met = meshSame && b!.mask === mask && b!.sections === sections && b!.matrix === mesh.instanceMatrix;
+    const bound = met && matSame && b!.history === history && b!.color === mesh.instanceColor;
     if (!bound) {
       this.bindings = {
-        world, mask, geometry, sections, positions, position: p, pv: p.version, vertices: p.count,
+        world, mask, geometry, sections, positions, position: p, pv, vertices: p.count,
         indices, index: idx, iv: idx?.version, elements: idx?.count, width: idx?.array.BYTES_PER_ELEMENT,
         material, version, history, matrix: mesh.instanceMatrix, color: mesh.instanceColor,
       };
@@ -310,18 +318,18 @@ class Batch {
     }
     if (!h.meshId || !meshSame) {
       const id = world.upsertMesh(h.meshId, positions, pv, p.count, indices, iv, idx?.count ?? 0, idx?.array.BYTES_PER_ELEMENT ?? 0);
-      if (!id) return 0xffff_ffff;
+      if (!id) return;
       h.meshId = id;
     }
     if (!h.matId || !matSame) {
       const id = world.upsertMaterial(h.matId, 1, version ?? 0, 0);
-      if (!id) return 0xffff_ffff;
+      if (!id) return;
       h.matId = id;
     }
     const layers = mesh.layers.mask >>> 0;
     if (!h.primId || !bound || h.count !== mesh.count || h.layers !== layers) {
       const id = world.upsertPrimitive(h.primId, mesh.id, 1, layers, mask, h.meshId, h.matId, mesh.count);
-      if (!id) return 0xffff_ffff;
+      if (!id) return;
       h.primId = id;
       h.count = mesh.count;
       h.layers = layers;
@@ -332,15 +340,19 @@ class Batch {
     const elems = mesh.matrixWorld.elements;
     for (let k = 0; k < 16; k++) worldMatF64[k] = elems[k];
 
+    // The ray scene still has all of the copies that were there in the last frame.
+    const kept = continuous && met && h.committed && !h.pendingSlots && !reshaped && !!world.holds?.(h.primId, this.slots);
+    const before = this.count, places = kept && !!world.places;
+    const direct = kept && !places && reuse && mesh.count === before;
     // No slot transfer on ordinary movement, stops or tint changes. Keep
     // the array local until the matching build actually succeeds.
-    if (!reuse || mesh.count !== this.count) h.pendingSlots = this.slots;
-    if (!reuse) {
+    if (!(places || direct || reuse && !world.holds) || mesh.count !== before) h.pendingSlots = this.slots;
+    if (!reuse && !places) {
       this.slots.fill(CHANGED, 0, mesh.count);
       this.singularCount = 0;
-    } else if (mesh.count > this.count) {
-      this.slots.fill(CHANGED, this.count, mesh.count);
-    } else if (mesh.count < this.count && this.singularCount > 0) {
+    } else if (mesh.count > before) {
+      this.slots.fill(CHANGED, before, mesh.count);
+    } else if (mesh.count < before && this.singularCount > 0) {
       let sc = 0;
       for (let i = 0; i < mesh.count; i++) if (this.slots[i] === -1) sc++;
       this.singularCount = sc;
@@ -354,7 +366,9 @@ class Batch {
     const colAttr = mesh.instanceColor;
     if (colAttr) syncFlags |= SYNC_HAS_COLORS;
     this.rayHighest = undefined;
-    if (reuse && h.committed && !h.pendingSlots && world.retainBatch) syncFlags |= SYNC_RAY_BATCH;
+    // Copies that only move go to the native scene without their geometry.
+    if (places) syncFlags |= poses ? SYNC_PLACE | SYNC_POSES : SYNC_PLACE;
+    else if (direct) syncFlags |= SYNC_RAY_BATCH;
     const dirty = world.syncInstanced(
       h.primId,
       syncFlags,
@@ -367,15 +381,17 @@ class Batch {
     if (dirty === 0xffff_ffff) {
       this.bindings = undefined;
       this.count = 0;
-      return dirty;
+      return;
     }
     h.seen = frame;
-    if ((syncFlags & SYNC_RAY_BATCH) && (dirty & RAY_BATCH_READY)) {
-      this.rayHighest = world.retainBatch!(h.primId, this.slots, mesh.count, (dirty & RAY_BATCH_MOVED) !== 0);
-      if (this.rayHighest === undefined) h.pendingSlots = this.slots;
-      return dirty & ~(RAY_BATCH_READY | RAY_BATCH_MOVED);
-    }
-    return dirty;
+    if (dirty & RAY_BATCH_READY) this.rayHighest = world.retainBatch!(h.primId, this.slots, (dirty & RAY_BATCH_MOVED) !== 0);
+    return {
+      dirty: dirty & ENTRIES,
+      placed: dirty & RAY_BATCH_PLACED ? {
+        id: h.primId, moved: (dirty & RAY_BATCH_MOVED) !== 0, stopped: (dirty & RAY_BATCH_STOPPED) !== 0,
+        relook: !reuse, gone: this.slots.subarray(mesh.count, Math.max(before, mesh.count)),
+      } : undefined,
+    };
   }
 
   // Material fields, texture indices, and triangle/UV offsets can all change
@@ -399,6 +415,18 @@ export interface NativeSyncResult {
   dirty: number;
   outU32: Uint32Array;
   outF32: Float32Array;
+  /** The GPU places the copies. The stream has only those that come or go or have another colour, and of a call with
+   * `poses` those that move. */
+  placed?: {
+    /** The batch as the host knows it. */
+    id: number;
+    moved: boolean;
+    stopped: boolean;
+    /** The script has other data for all of the copies. */
+    relook: boolean;
+    /** The slots of copies after the last one. */
+    gone: Int32Array;
+  };
 }
 
 /** Owned by one hybrid pass. Snapshots from an abandoned gather, an invisible
@@ -456,7 +484,9 @@ export class InstanceTracker {
     world: NativeWorld,
     history?: object,
     sections?: Uint32Array,
-    groups?: ReadonlyMap<THREE.Material, object>
+    groups?: ReadonlyMap<THREE.Material, object>,
+    reshaped = false,
+    poses = false
   ): NativeSyncResult | undefined {
     if (world.parentMatrixBytes !== this.worldMatF64.byteLength) return;
     if (!comparable(mesh) || mesh.morphTexture) return;
@@ -465,14 +495,15 @@ export class InstanceTracker {
     if (p.usage === THREE.DynamicDrawUsage || idx?.usage === THREE.DynamicDrawUsage) return;
     let batch = this.batches.get(mesh);
     if (!batch) {
-      batch = new Batch(mesh.count, true, true);
+      // The host knows the array of the slots, and copies can come without another one.
+      batch = new Batch(mesh.instanceMatrix.count, true, true);
       this.batches.set(mesh, batch);
     } else {
       batch.ensureCapacity(mesh.count, mesh.instanceMatrix.count, true, true);
     }
     this.ensureOut(mesh.count);
     const continuous = this.committed === frame - 1 && batch.frame === frame - 1;
-    const dirty = batch.syncNative(
+    const synced = batch.syncNative(
       mesh,
       continuous,
       geometry,
@@ -488,11 +519,19 @@ export class InstanceTracker {
       this.outU32,
       history,
       sections,
-      groups
+      groups,
+      reshaped,
+      poses
     );
-    if (dirty === 0xffff_ffff) return;
+    if (!synced) return;
     batch.frame = frame;
-    return { world, batch, dirty, outU32: this.outU32, outF32: this.outF32 };
+    return { world, batch, ...synced, outU32: this.outU32, outF32: this.outF32 };
+  }
+
+  /** Before a mesh is synchronized: where its copies stood in the last frame, as far as the host knows. */
+  poses(mesh: THREE.Mesh, frame: number, out: Float32Array) {
+    const batch = this.batches.get(mesh), h = batch?.native;
+    if (h?.committed && this.nativeHandles.has(h) && this.follows(frame) && batch!.frame === frame - 1) h.world.poses?.(h.primId, out);
   }
 
   // The TLAS is authoritative. Only successfully synchronized batches
@@ -528,6 +567,9 @@ export class InstanceTracker {
   }
 
   invalidate() { this.committed = -1; }
+
+  /** Whether the rays and the history of the frame before this one can be carried on. */
+  follows(frame: number) { return this.committed === frame - 1; }
 
   abort() {
     this.invalidate();

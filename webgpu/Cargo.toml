@@ -34,6 +34,8 @@ dlss = ["ray-query", "threert-reconstruction/dlss"]
 oidn = ["ray-query", "threert-reconstruction/oidn"]
 # Experimental V8 JS engine backend (Windows / Linux A/B validation; macOS/iOS keep JSC).
 v8 = ["jsc/v8"]
+# The page is compiled ahead of time (tools/tsn/build.ts).
+tsn = ["jsc/tsn"]
 
 [dependencies]
 jsc.workspace = true
@@ -47,14 +49,11 @@ threert-rt-scene = { path = "../gpu/crates/rt-scene", optional = true }
 serde_json = "1"
 pollster = "0.4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Keep a retained Metal texture until the work-done callback.
-objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["MTLTexture", "MTLResource"] }
-
-# What the GPU has left (src/memory.rs).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice"] }
+# Keep a retained Metal texture until the work-done callback (src/reclaim.rs), and what the GPU has left (src/memory.rs).
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLTexture", "MTLResource", "MTLDevice"] }
+
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 ash = { version = "0.38", default-features = false }
 

@@ -1,5 +1,7 @@
 import * as THREE from "three/webgpu";
+import { isStreamed } from "../../streaming/geometry.ts";
 import { instanceMorphIssue } from "./instance-vertices.ts";
+import { drawInstances, stored } from "./attributes.ts";
 import { customBlendCode } from "./blend.ts";
 import { effectSettings } from "./effects.ts";
 import type { Decal } from "./decals.ts";
@@ -92,12 +94,16 @@ export function geometryIssue(mesh: THREE.Mesh) {
   if (mesh instanceof THREE.InstancedMesh && instanceMorphIssue(mesh)) return "instanced-morph";
   if (mesh instanceof THREE.SkinnedMesh && (!mesh.skeleton || !g.hasAttribute("skinIndex") ||
       !g.hasAttribute("skinWeight"))) return "skin-attributes";
-  if (!(p instanceof THREE.BufferAttribute || p instanceof THREE.InterleavedBufferAttribute) || p.itemSize !== 3 ||
-      p instanceof THREE.StorageBufferAttribute || p instanceof THREE.InstancedBufferAttribute ||
+  // (three.js makes four components of the three in a storage buffer.)
+  const width = stored(p) && !(mesh instanceof THREE.SkinnedMesh) && !mesh.morphTargetInfluences?.length ? 4 : 3;
+  if (!(p instanceof THREE.BufferAttribute || p instanceof THREE.InterleavedBufferAttribute) || p.itemSize < 3 || p.itemSize > width ||
+      (p instanceof THREE.StorageBufferAttribute && width < 4) || p instanceof THREE.InstancedBufferAttribute ||
       p.count < 3 || !Number.isInteger(p.count)) return "position-attribute";
   if (!index) return;
   if (index.itemSize !== 1 || index instanceof THREE.StorageBufferAttribute ||
       !(index.array instanceof Uint16Array || index.array instanceof Uint32Array)) return "index-format";
+  // The host has checked what it has read.
+  if (isStreamed(g)) return;
   // Reject corrupt BLAS inputs before uploading. One scan per static upload.
   let bounds = indexBounds.get(index);
   if (!bounds || bounds.version !== index.version || index.usage === THREE.DynamicDrawUsage) {
@@ -142,7 +148,7 @@ export function transmits(material: THREE.Material) {
   return m.transmission > 0 || !!m.transmissionNode;
 }
 
-export function blendLayer(object: THREE.Object3D, material: THREE.Material, proxy = false, world = false): BlendLayer | undefined {
+export function blendLayer(object: THREE.Object3D, material: THREE.Material, proxy = false, unmarked = 0): BlendLayer | undefined {
   const m = material as Surface;
   if ((!m.transparent && !proxy && m.blending !== THREE.CustomBlending) || !m.depthTest || !m.colorWrite || m.stencilWrite || m.polygonOffset ||
       transmits(m) || (m.premultipliedAlpha && m.outputNode)) return;
@@ -152,11 +158,13 @@ export function blendLayer(object: THREE.Object3D, material: THREE.Material, pro
   // A ray has a single coverage sample. Keep the sprite's opacity and
   // alpha test at that sample. MSAA smoothing belongs to the camera pass.
   if (m.alphaToCoverage && !proxy && !(object instanceof THREE.Mesh)) return;
+  // Blended copies that a vertexNode places are particles, a million of them in a cloud of splats.
+  if (m.vertexNode && !proxy && object instanceof THREE.Mesh && drawInstances(object) > 1 && !effectSettings(object,m,unmarked)) return;
   // Three premultiplies the output itself, then switches the source
   // factor to One. Here the hit still contains straight radiance.
   const normal = m.opacityNode || m.colorNode || m.fragmentNode || m.outputNode ? "node" : "normal";
   if (m.blending === THREE.NormalBlending) return normal;
-  if (!proxy && !effectSettings(object,m,world)) return;
+  if (!proxy && !effectSettings(object,m,unmarked)) return;
   if (m.blending === THREE.AdditiveBlending) return "additive";
   if (m.premultipliedAlpha && m.blending === THREE.MultiplyBlending) return "multiply";
   if (m.premultipliedAlpha && m.blending === THREE.SubtractiveBlending) return "subtract";
@@ -169,10 +177,11 @@ export function blendLayer(object: THREE.Object3D, material: THREE.Material, pro
 }
 
 export function materialIssue(material: THREE.Material, bounce: boolean, decal?: Decal, preparedPosition = false,
-    layer?: BlendLayer, billboard = false) {
+    layer?: BlendLayer) {
   const m = material as Surface;
   if (m.positionNode && !preparedPosition) return "positionNode";
-  if (m.vertexNode && !billboard) return "vertexNode";
+  // Back faces that a vertexNode places are a sky or the outline around another mesh, whose rays would start inside it.
+  if (m.vertexNode && (!preparedPosition || m.side === THREE.BackSide)) return "vertexNode";
   if (m.geometryNode) return "geometryNode";
   if (m.depthNode) return "depthNode";
   if (m.displacementMap && !preparedPosition) return "displacementMap";
@@ -195,6 +204,10 @@ export function needsSections(g: THREE.BufferGeometry, start: number, count: num
 
 // The lower bits of the TLAS mask are common to the whole object. Glass in a
 // mixed BLAS is a candidate so that shadow/AO rays can pass through that group.
+export function sectionFlags({ material, decal, layer, discards }: DrawSection, mixed: boolean, mixedGlass: boolean) {
+  return Number(!!layer || discards || (decal && mixed) || rayCutout(material) || (mixedGlass && transmits(material)));
+}
+
 export function sectionPacket(g: THREE.BufferGeometry, parts: DrawSection[], mixedGlass: boolean, previous?: Uint32Array) {
   if (parts.length === 1 && !parts[0].layer && !parts[0].discards && !needsSections(g, parts[0].start, parts[0].count, parts[0].traced ?? parts[0].material)) return;
   // Published packets are immutable. Their identity can safely participate in
@@ -203,8 +216,7 @@ export function sectionPacket(g: THREE.BufferGeometry, parts: DrawSection[], mix
   let packet = previous?.length === size ? previous : new Uint32Array(size);
   const mixed = parts.some(part => !part.decal);
   for (let i = 0; i < parts.length; i++) {
-    const { material, start, count, decal, layer } = parts[i];
-    const flags = Number(!!layer || parts[i].discards || (decal && mixed) || rayCutout(material) || (mixedGlass && transmits(material)));
+    const { start, count } = parts[i], flags = sectionFlags(parts[i], mixed, mixedGlass);
     if (packet === previous) {
       if (packet[i*3] === start && packet[i*3+1] === count && packet[i*3+2] === flags) continue;
       packet = previous.slice();

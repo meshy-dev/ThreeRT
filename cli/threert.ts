@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // threert: make, run and package three.js games for mobile and desktop.
 //
-//   threert init <dir> [--name "My Game"] [--id com.example.mygame] [--template game|widget]
+//   threert init <dir> [--name "My Game"] [--id com.example.mygame] [--template game|raytraced|widget]
 //   threert dev android|ios          the game from a dev server, reloaded on save
 //   threert run android|ios|macos    build, install and launch the standalone app
-//   threert build android|ios|macos  an installable app: .apk, .app for the simulator, or .app for the Mac's desktop
+//   threert build android|ios|macos  an installable app: .apk, .app for the simulator (ray traced: for iPhones), or .app for the Mac's desktop
 //   threert build web                a page for a browser: .threert/web (threert run web serves it)
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
@@ -13,7 +13,7 @@
 //   threert doctor                   what this machine has for each platform
 //
 // Options: --project <dir> (default: the current folder), --release, --device <serial|udid>, --port <n>,
-// --rebuild, --iphone --identity <name> --profile <file>.
+// --rebuild, --team <id> --archive, --iphone --identity <name> --profile <file>.
 import { relative, resolve } from "node:path";
 import { loadManifest } from "./src/manifest.ts";
 import { buildDesktop, desktopValueFlags } from "./src/desktop.ts";
@@ -22,10 +22,11 @@ import { editValueFlags } from "../editor/tool/flags.ts";
 
 const HELP = `threert: package a three.js game for mobile or desktop
 
-  threert init <dir> [--name "My Game"] [--id com.example.mygame] [--template game|widget]
+  threert init <dir> [--name "My Game"] [--id com.example.mygame] [--template game|raytraced|widget]
   threert dev android|ios        run the game from a dev server and reload it on save
   threert run android|ios|macos  build, install and launch the standalone app
-  threert build android|ios      build an installable app (.apk, or .app for the iOS simulator)
+  threert build android|ios      build an installable app (.apk, or .app for the iOS simulator; a ray traced game's
+                                 .app is for iPhones and iPads)
   threert build web              build a page for a browser into .threert/web; threert run web serves it too
   threert build macos            build a widget: an app that is a thing on the Mac's desktop, without a window
                                  (docs/WIDGETS.md); signed for this Mac, or with --identity <name>
@@ -48,13 +49,12 @@ Options
   --out <dir>        destination for the build
   --ray-sampling <name>     sobol, adaptive
   --diffuse-bounces <n>     Diffuse path length (1 to 4) including traced sky
-  --coverage-repair         Trace unsupported half-rate receivers at full resolution
   --reflection-samples <n>  Maximum samples per ray cell (0 to 64)
   --shadow-lights <n>       Lights with a traced shadow at one pixel (1 to 11, default 7)
   --bounces <n>             Specular segments (1 to 4)
   --transparent-layers <n>  Ordered surface layers (1 to 16)
   --transmission-crossings <n>  Refraction and internal reflection events (1 to 16)
-  --effects <name>   marked (default), world
+  --effects <name>   rays that meet unmarked particles: reflections (default), marked (none), world (all)
   --reflection-mode <name>  hardware, screen-first, hit-reuse
   --quality <name>   low, medium, high (default), ultra
   --upscaler <name>  auto, off, temporal, fsr, dlss, metalfx
@@ -66,7 +66,6 @@ Options
   --shadow-ray-scale <n>     shadow and AO resolution, 0.5 or 1
   --diffuse-ray-scale <n>    diffuse resolution, 0.5 or 1
   --reflection-ray-scale <n> reflection resolution, 0.5 or 1
-  --prewarm          prepare node materials during the first draw of each view
   --with-dlss        build with the NVIDIA SDK
   --with-fsr         build with the AMD FSR SDK for Vulkan
   --with-oidn        build with Open Image Denoise
@@ -79,7 +78,13 @@ Options
   --device <id>      adb serial, or simulator UDID or name (default: the only one connected / booted)
   --port <n>         dev server port (default 8642)
   --rebuild          dev: rebuild and reinstall the development app even if it is current
-  --iphone           build ios: for a real iPhone or iPad, with --identity <name> --profile <file>
+  --iphone           build ios, run ios: for a real iPhone or iPad (a ray traced game always is)
+  --identity <name> --profile <file>   what signs it
+  Of a ray traced game (renderer "hybrid"), build ios and run ios:
+  --team <id>        the Apple team that signs it (or THREERT_TEAM)
+  --archive          an .xcarchive, to send to the App Store from Xcode
+  --bundle-id <id>   under another id, for a test beside the published app
+  --interpreted      without compiling its scripts to machine code (several times slower)
 `;
 
 /** `twice`: options that were given more than once. The last one counts. */
@@ -93,7 +98,7 @@ export function parseArgs(argv: string[]): Args {
     const [key, inline] = arg.slice(2).split(/=(.*)/s, 2);
     if (flags.has(key)) twice.push(key);
     if (inline !== undefined) flags.set(key, inline);
-    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags, ...editValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
+    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "team", "bundle-id", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags, ...editValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
     else flags.set(key, true);
   }
   return { _, flags, twice };
@@ -155,8 +160,11 @@ async function main(argv: string[]) {
       if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios${command === "dev" ? "" : "|macos|web"}`);
       const target = platform === "android" ? await import("./src/android.ts") : await import("./src/ios.ts");
       const m = loadManifest(project);
-      const opts = { release, device, iphone: args.flags.has("iphone"), identity: str(args, "identity"), profile: str(args, "profile") };
-      if (opts.iphone && platform !== "ios") throw new Error("--iphone is for threert build ios");
+      const opts = { release, device, iphone: args.flags.has("iphone"), identity: str(args, "identity"), profile: str(args, "profile"),
+        team: str(args, "team"), id: str(args, "bundle-id"), archive: args.flags.has("archive"),
+        interpreted: args.flags.has("interpreted") };
+      if (platform !== "ios") for (const f of ["iphone", "team", "archive", "bundle-id", "interpreted"]) if (args.flags.has(f)) throw new Error(`--${f} is for threert build ios`);
+      if (command === "dev" && platform === "ios" && m.renderer === "hybrid") throw new Error("threert dev ios has no ray traced games yet: use threert run ios");
       if (command === "build") {
         const path = await target.build(project, m, opts);
         console.log(`\n${m.name} ${m.version} (${m.build}) → ${relative(process.cwd(), path)}`);

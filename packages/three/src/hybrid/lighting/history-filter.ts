@@ -103,6 +103,8 @@ export interface Signal {
   blend: string;
   /** WGSL for the most frames that can have added up. */
   age?: string;
+  /** Every other pixel has a ray. */
+  half?: boolean;
   /** The signal is light from all around, which belongs to a whole pixel. */
   light?: boolean;
   /** Alpha keeps the errors of this signal and of the reflections, where the sampling adapts to them. */
@@ -110,7 +112,7 @@ export interface Signal {
 }
 
 /** The pass that blends a signal with its history. */
-export function historyWGSL(view: ViewProgram, { entry, format, blend, age, light, errors }: Signal) {
+export function historyWGSL(view: ViewProgram, { entry, format, blend, age, half, light, errors }: Signal) {
   return /* wgsl */ `
 ${pixelsWGSL(view)}
 ${light ? lightPastWGSL : historyCoordinates}
@@ -118,6 +120,7 @@ ${neighbourhoodWGSL}
 @group(0) var signalIn: texture_2d<f32>;
 @group(0) var signalBefore: texture_2d<f32>;
 @group(0) var signalOut: texture_storage_2d<${format}, write>;
+@group(0) var signalKept: texture_storage_2d<${format}, write>;
 ${errors ? `@group(0) var reflectionError: texture_2d<u32>;
 ${errorWGSL}` : ""}
 ${blend}
@@ -132,11 +135,18 @@ fn ${entry}(@builtin(global_invocation_id) id: vec3u) {
   let q = mainPixel(p,past);
   let last = pastLight(signalBefore,past);` : `let q = historyPixel(p,size,motion.xy);
   let last = textureLoad(signalBefore,q,0);`}
+  ${half ? `if (staysAsItWas(motion.z)${age ? ` && ${age} >= 2.0` : ""}) {
+    textureStore(signalOut,p,last);
+    textureStore(signalKept,p,last);
+    return;
+  }` : ""}
   ${age ? `motion.z = min(motion.z,${age});` : ""}
   ${errors ? `let value = blend(p,q,size,motion,last);
   let error = nextError(u32(textureLoad(signalBefore,q,0).w) & 31u,textureLoad(signalIn,p,0).rgb,last.rgb,motion.z,0.0);
-  textureStore(signalOut,p,vec4f(value.rgb,f32(error | (textureLoad(reflectionError,p,0).x << 5u))));` :
-  "textureStore(signalOut,p,blend(p,q,size,motion,last));"}
+  let result = vec4f(value.rgb,f32(error | (textureLoad(reflectionError,p,0).x << 5u)));` :
+  "let result = blend(p,q,size,motion,last);"}
+  textureStore(signalOut,p,result);
+  textureStore(signalKept,p,result);
 }
 `;
 }
@@ -235,11 +245,14 @@ export class SignalAge {
   }
 }
 
-/** One signal as the last frame left it. */
+/** One signal as the last frame left it. It has a second texture for what the next frame finds, and the two take turns. The
+ * materials bind the output of a signal, which stays the same texture. A pass writes to both: a copy would read all of it
+ * again, and memory is what a phone has least of. */
 export class SignalHistory {
   protected readonly device: GPUDevice;
   readonly name: string;
   texture?: GPUTexture;
+  private spare?: GPUTexture;
   private readonly age = new SignalAge();
 
   constructor(device: GPUDevice, name: string) {
@@ -263,28 +276,34 @@ export class SignalHistory {
 
   /** The last value, as large as the `output` that shows the signal. */
   last(graph: RenderGraph, output: Handle<GPUTexture>) {
-    const { width, height, layers, format } = output.shape;
-    this.texture ??= this.device.createTexture({
-      size: [width, height, layers], format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    return graph.import("last " + this.name, this.texture ??= this.create(output));
+  }
+
+  /** Where this frame leaves it for the next one, which finds it there after a `turn`. */
+  next(graph: RenderGraph, output: Handle<GPUTexture>) {
+    return graph.import("kept " + this.name, this.spare ??= this.create(output));
+  }
+
+  turn() { [this.texture, this.spare] = [this.spare, this.texture]; }
+
+  private create({ shape: { width, height, layers, format } }: Handle<GPUTexture>) {
+    return this.device.createTexture({
+      size: [width, height, layers], format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
     });
-    return graph.import("last " + this.name, this.texture);
   }
 
   /** Blends the `input` of this frame with the history into `output`, and keeps the result. */
   accumulate(graph: RenderGraph, kernel: Kernel, resources: Resources, input: Handle<GPUTexture>, output: Handle<GPUTexture>) {
     const { width, height } = output.shape, before = this.last(graph, output);
-    graph.addDispatch(kernel, { ...resources, signalIn: input, signalBefore: before, signalOut: output },
+    graph.addDispatch(kernel, { ...resources, signalIn: input, signalBefore: before, signalOut: output, signalKept: this.next(graph, output) },
       Math.ceil(width / 8), Math.ceil(height / 8));
-    graph.addTextureCopy(output, before);
-  }
-
-  /** Keeps an `output` that has no history of its own for the next frame. */
-  keep(graph: RenderGraph, output: Handle<GPUTexture>) {
-    graph.addTextureCopy(output, this.last(graph, output));
+    this.turn();
   }
 
   release() {
     this.texture?.destroy();
-    this.texture = undefined;
+    this.spare?.destroy();
+    this.texture = this.spare = undefined;
   }
 }

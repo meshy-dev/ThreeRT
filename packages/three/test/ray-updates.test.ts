@@ -253,23 +253,18 @@ test("deforming is an instance hint, preserves masks and commits only after succ
   add(true, 2);
   assert.equal(u.build(() => [1, 1, 1, true]), 1);
   assert.equal(u.refits, 1);
-  assert.equal(u.topRefit, true);
   assert.equal(u.qualityRebuilds, 0);
-  assert.equal(u.sampled, 0);
   assert.equal(u.version, 1);
   u.begin();
   add(true, 3);
-  assert.equal(u.build(() => [1, 0, 1, false, 1, 1]), 1);
+  assert.equal(u.build(() => [1, 0, 1, false, 1, 0]), 1);
   assert.equal(u.qualityRebuilds, 1);
-  assert.equal(u.sampled, 1);
   u.begin();
   add(true, 3);
   assert.equal(u.build(() => assert.fail("unchanged")), -1);
   assert.equal(u.live, 1);
   assert.equal(u.refits, 0);
   assert.equal(u.qualityRebuilds, 0);
-  assert.equal(u.sampled, 0);
-  assert.equal(u.topRefit, false);
   u.begin();
   add(false, 3);
   u.build((data) => { assert.equal(data[0], 0); return 1; });
@@ -285,20 +280,20 @@ test("a retained batch visits non-contiguous live slots once and sends one ID on
   u.build(() => 1);
   assert.ok(u.bindBatch(8, slots, 3));
   u.begin();
-  assert.equal(u.retainBatch(9, slots, 3, true), undefined);
-  assert.equal(u.retainBatch(8, slots, 2, true), undefined);
-  assert.equal(u.retainBatch(8, slots, 3, false), b);
+  assert.equal(u.retainBatch(9, slots, true), undefined);
+  assert.deepEqual([u.holds(8, slots), u.holds(9, slots), u.holds(8, slots.slice())], [true, false, false]);
+  assert.equal(u.retainBatch(8, slots, false), b);
   assert.throws(() => u.retain(a), /Duplicate/);
   assert.throws(() => u.retainRange(slots, 0, 1), /Duplicate/);
-  assert.throws(() => u.retainBatch(8, slots, 3, true), /Duplicate/);
+  assert.throws(() => u.retainBatch(8, slots, true), /Duplicate/);
   u.retain(other);
   assert.equal(u.build(() => assert.fail("static group submitted a packet")), -1);
   u.begin();
   u.retainRange(slots, 2, 3);
-  assert.throws(() => u.retainBatch(8, slots, 3, false), /Duplicate/);
+  assert.throws(() => u.retainBatch(8, slots, false), /Duplicate/);
 
   u.begin();
-  assert.equal(u.retainBatch(8, slots, 3, true), b);
+  assert.equal(u.retainBatch(8, slots, true), b);
   assert.throws(() => u.build(() => { throw Error("retry"); }), /retry/);
   u.build((words, count, sections, ids) => {
     assert.equal(count, RAY_STRIDE);
@@ -309,7 +304,7 @@ test("a retained batch visits non-contiguous live slots once and sends one ID on
   });
   assert.equal(u.changes, 3);
   u.begin();
-  u.retainBatch(8, slots, 3, true);
+  u.retainBatch(8, slots, true);
   assert.equal(u.build((_, count, sections, ids) => {
     assert.equal(count, 0);
     assert.equal(sections, undefined);
@@ -331,7 +326,8 @@ test("a retained batch visits non-contiguous live slots once and sends one ID on
     return 0;
   });
   u.begin();
-  assert.equal(u.retainBatch(8, slots, 3, true), undefined);
+  assert.equal(u.holds(8, slots), false);
+  assert.equal(u.retainBatch(8, slots, true), undefined);
   assert.equal(add(1), a);
   assert.equal(add(3), b);
   u.build((words, count) => {
@@ -339,6 +335,51 @@ test("a retained batch visits non-contiguous live slots once and sends one ID on
     assert.equal(words[0], b);
     return 0;
   });
+});
+
+test("copies come to a retained batch and go from it, while the others are visited once", () => {
+  const u = new RayUpdates();
+  const add = (key: number) => u.add(key, 3, 3, 0, 0, 0, 0, 0, 1, matrix);
+  u.begin();
+  const slots = new Int32Array([add(1), add(2), add(3), -1]);
+  u.build(() => 1);
+  assert.ok(u.bindBatch(8, slots, 4));
+  const next = () => {
+    u.begin();
+    assert.equal(u.retainBatch(8, slots, true), 2);
+    u.leave(1);
+    assert.throws(() => u.leave(1), /Not a copy/);
+    assert.throws(() => u.leave(5), /Not a copy/);
+    return add(4);
+  };
+  // A frame that is given up has taken nobody away.
+  next();
+  assert.throws(() => u.build(() => { throw Error("abandon"); }), /abandon/);
+  u.abort();
+  u.begin();
+  assert.equal(u.retainBatch(8, slots, false), 2);
+  assert.equal(u.build(() => assert.fail("nothing has changed")), -1);
+  assert.ok(u.holds(8, slots));
+
+  const came = next(), sent: number[][] = [];
+  u.build((words, count, _, ids) => {
+    assert.deepEqual(ids, new Uint32Array([8]));
+    for (let i = 0; i < count; i += RAY_STRIDE) sent.push([words[i], words[i + 1]]);
+    return 1;
+  });
+  assert.deepEqual(sent, [[came, 3], [0x8000_0000 + 1, 0]]);
+  // Bound again, it has the slots of those that are there.
+  assert.equal(u.holds(8, slots), false);
+  slots.set([-1, slots[2], came], 1);
+  assert.ok(u.bindBatch(8, slots, 4));
+  u.begin();
+  assert.equal(u.retainBatch(8, slots, false), 3);
+  assert.equal(u.build(() => assert.fail("nothing has changed")), -1);
+  // The one that went can come back, in the slot that it left.
+  u.begin();
+  u.retainBatch(8, slots, false);
+  assert.equal(add(2), 1);
+  assert.equal(u.build(() => 0), 0);
 });
 
 test("aborted retained moves leave the JS shadow intact and slot reuse retires the old owner", () => {
@@ -349,7 +390,7 @@ test("aborted retained moves leave the JS shadow intact and slot reuse retires t
   u.build(() => 1);
   assert.ok(u.bindBatch(2, slots, 1));
   u.begin();
-  u.retainBatch(2, slots, 1, true);
+  u.retainBatch(2, slots, true);
   assert.throws(() => u.build(() => { throw Error("abandon"); }), /abandon/);
   u.abort();
   u.begin();
@@ -359,5 +400,34 @@ test("aborted retained moves leave the JS shadow intact and slot reuse retires t
   u.build(() => 1);
   u.begin();
   assert.equal(add(3), slots[0]);
-  assert.equal(u.retainBatch(2, slots, 1, false), undefined);
+  assert.equal(u.retainBatch(2, slots, false), undefined);
+});
+
+test("whatever comes, goes and is given up, the scene has what the last frame had", () => {
+  const u = new RayUpdates(), scene = new Map<number, number>();
+  let seed = 7, wanted = new Set<number>(), left = 0, refused = 0;
+  const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
+  for (let frame = 0; frame < 400; frame++) {
+    wanted = new Set([...wanted].filter(() => random(6)));
+    // The groups of a mesh that move on their own have negative numbers.
+    for (let n = random(9); n > 0; n--) wanted.add(random(60) - 30);
+    u.begin();
+    for (const key of wanted) u.add(key, 3, 3, 0, 0, 0, 0, 0, 1, matrix);
+    // Some frames end before they are built, and some builds are refused.
+    if (!random(7)) continue;
+    const refuse = !random(7);
+    const build = () => u.build((data, length) => {
+      if (refuse) throw new Error("refused");
+      for (let i = 0; i < length; i += RAY_STRIDE) {
+        const slot = data[i] & 0x7fffffff;
+        // A slot that is let go of has its number and no geometry.
+        if (data[i + 1]) scene.set(slot, data[i + 1]); else { scene.delete(slot); left++; }
+      }
+      return 1;
+    });
+    if (refuse) { try { build(); } catch { refused++; } continue; }
+    build();
+    assert.equal(scene.size, wanted.size, `frame ${frame}`);
+  }
+  assert.ok(left > 50 && refused > 10);
 });

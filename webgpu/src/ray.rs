@@ -1,19 +1,30 @@
 //! Opt-in Vulkan ray queries for a WebGPU page. A scene owns the BLASes of its
 //! current geometries and one TLAS. Both are built on the same queue, from the
-//! same buffers, as the page's draws. Optional maintenance reads back only
-//! a bounded sample of positions from deforming meshes.
+//! same buffers, as the page's draws.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use threert_rt_scene::{BuildMode, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
+use threert_rt_scene::{BuildMode, Faces, InstanceLayout, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 
 use crate::res::{MapState, Res, Slab};
 use crate::{Gpu, State, encode_writes, frame_encoder};
 
 pub use threert_gpu::RAY_QUERY as FEATURES;
 
+/// What it takes to read the textures at ray hits by number, from one table.
+pub(crate) const TEXTURE_TABLES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
+    .union(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
+
+/// The hybrid's tables have 1024 textures and 128 samplers (packages/three/src/hybrid/scene/surface.ts).
+pub(crate) fn texture_tables(have: wgpu::Features, limits: &wgpu::Limits) -> bool {
+    have.contains(TEXTURE_TABLES)
+        && limits.max_binding_array_elements_per_shader_stage >= 1024 + 128
+        && limits.max_binding_array_sampler_elements_per_shader_stage >= 128
+}
+
 pub(crate) mod chunks;
 pub(crate) mod pack;
-mod quality;
-pub(crate) mod vertex;
+pub(crate) mod placing;
+mod refresh;
 
 // This text is linked only by the native ray-query feature. Its source is
 // also included directly by the path tracer's WESL compiler.
@@ -38,6 +49,8 @@ type Section = [u32; 3]; // first element, count, non-opaque flag
 struct Geometry {
     buffers: Buffers,
     deforming: bool,
+    // A skin: it bends, but its triangles stay beside each other.
+    posed: bool,
     // None keeps a full opaque triangle list free of layout allocations.
     sections: Option<std::sync::Arc<[Section]>>,
 }
@@ -58,21 +71,42 @@ struct GeometryEntry {
     blas: TriangleMesh,
     revisions: Option<[u32; 2]>,
     references: usize,
-    history: quality::History,
+    /// In place, since its last build.
+    updates: u32,
 }
+
+/// A build reserves about twice what its structure turns out to need. Structures that are not edited are copied into
+/// smaller ones in the frames after it: a streamed city's took 1.7 GB of an 8 GB card, a quarter of all it held.
+#[derive(Default)]
+struct Packing {
+    /// Built by the last transaction.
+    built: Vec<Geometry>,
+    /// The size each needs has been asked for. The GPU tells it once it has built them.
+    asked: Vec<Geometry>,
+}
+
+/// Structures of fewer triangles stay as they are: the allocator's blocks are not much smaller.
+const PACKED_TRIANGLES: u64 = 1024;
+/// So many are copied in one frame. Each takes an allocation.
+const PACKED_A_FRAME: usize = 8;
+/// On Android only large transactions are packed, at once (`prebuild`).
+const PACKS: bool = cfg!(not(target_os = "android"));
 
 #[derive(Default)]
 pub struct Scene {
     policy: UpdatePolicy,
-    monitor: Option<quality::Monitor>,
     split_timings: bool,
     reported_sizes: bool,
     // The scene handle is the ownership boundary for both transforms and TLAS slots.
     pub(crate) world: crate::world::RetainedWorld,
     slots: Vec<Option<Geometry>>,
     geometries: HashMap<Geometry, GeometryEntry>,
+    packing: Packing,
+    placing: Option<placing::Placing>,
     tlas: Option<RayScene>,
     pub(crate) view: Option<threert_reconstruction::hybrid::View>,
+    /// The one before it, at another size. A quality controller often goes back to that, and a scaler is slow to make.
+    pub(crate) parked: Option<threert_reconstruction::hybrid::View>,
     pub(crate) view_timer: Option<Box<crate::timing::Timer>>,
     /// The replay worker has the timer.
     pub(crate) view_away: bool,
@@ -80,16 +114,35 @@ pub struct Scene {
 
 impl Scene {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let policy = UpdatePolicy::for_device(device);
+        let policy = UpdatePolicy::from_env();
         Self {
             policy,
-            monitor: (policy != UpdatePolicy::Rebuild
-                && std::env::var("THREERT_RT_REFRESH").as_deref() != Ok("0"))
-                .then(quality::Monitor::default),
             split_timings: std::env::var("THREERT_RT_PROFILE_SPLIT").as_deref() == Ok("1")
                 && device.adapter_info().backend == wgpu::Backend::Vulkan,
             ..Self::default()
         }
+    }
+
+    /// How many structures were copied into smaller ones, and how many there are.
+    #[cfg(test)]
+    pub(crate) fn packed(&self) -> (usize, usize) {
+        (self.geometries.values().filter(|e| e.blas.compacted()).count(), self.geometries.len())
+    }
+
+    /// Copies some of the structures whose size is known by now, and says which. The copy goes out before the build that
+    /// refers to it, and the old structure is let go of once the GPU is done with it.
+    fn pack(&mut self, queue: &wgpu::Queue) -> HashSet<Geometry> {
+        let mut packed = HashSet::new();
+        let geometries = &mut self.geometries;
+        self.packing.asked.retain(|key| {
+            let Some(entry) = geometries.get_mut(key).filter(|e| e.blas.compactable()) else { return false };
+            if packed.len() == PACKED_A_FRAME || !entry.blas.compact_if_ready(queue) {
+                return true;
+            }
+            packed.insert(key.clone());
+            false
+        });
+        packed
     }
 
     pub(crate) fn bind_world_slots(
@@ -101,6 +154,12 @@ impl Scene {
             slot != u32::MAX && !matches!(self.slots.get(slot as usize), Some(Some(_)))
         }) {
             return false;
+        }
+        // Their poses have gone out with the build. From here on the GPU has them, and moves them.
+        if let Some(top) = self.tlas.as_mut().filter(|top| top.placeable()) {
+            for &slot in slots.iter().filter(|&&slot| slot != u32::MAX) {
+                top.leave_to_shader(slot as usize);
+            }
         }
         self.world.bind_ray_slots(id, slots)
     }
@@ -125,6 +184,12 @@ struct Mesh {
     parts: Vec<(u32, wgpu::BlasTriangleGeometrySizeDescriptor)>,
     positions: wgpu::Buffer,
     indices: Option<wgpu::Buffer>,
+}
+
+impl Mesh {
+    fn triangles(&self) -> u64 {
+        self.parts.iter().map(|(_, s)| u64::from(s.index_count.unwrap_or(s.vertex_count) / 3)).sum()
+    }
 }
 
 fn buffer(
@@ -261,12 +326,26 @@ const REMOVE: u32 = 1 << 31;
 const REBOUND: u32 = 1 << 30;
 // Flag on the sparse slot word. The 8-bit visibility mask stays independent.
 const DEFORMING: u32 = 1 << 29;
+const POSED: u32 = 1 << 28; // of a deforming mesh
 
 struct Update {
     slot: usize,
     geometry: Option<Geometry>,
     mask: u8,
+    faces: Faces,
     transform: [f32; 12],
+}
+
+/// The low byte says which rays see an instance. Above it: rays that cull meet one side of its
+/// triangles only, and that side is their back.
+fn visibility(mask: u32) -> Option<(u8, Faces)> {
+    let faces = match mask >> 8 {
+        0 => Faces::Both,
+        1 => Faces::Front,
+        3 => Faces::Back,
+        _ => return None,
+    };
+    Some((mask as u8, faces))
 }
 
 fn decode_rows(
@@ -302,24 +381,27 @@ fn decode_rows(
     let updates = words
         .chunks_exact(STRIDE)
         .map(|row| {
-            let slot = (row[0] & !(REMOVE | DEFORMING)) as usize;
-            if row[0] & (REMOVE | DEFORMING) == (REMOVE | DEFORMING) || slot >= limit || !seen.insert(slot) {
+            let slot = (row[0] & !(REMOVE | DEFORMING | POSED)) as usize;
+            let edit = row[0] & (REMOVE | DEFORMING | POSED);
+            if !matches!(edit, 0 | REMOVE | DEFORMING) && edit != DEFORMING | POSED || slot >= limit || !seen.insert(slot) {
                 return Err("buildRayScene: invalid or repeated slot".into());
             }
             let geometry = (row[0] & REMOVE == 0).then(|| Geometry {
                 buffers: row[1..8].try_into().unwrap(),
                 deforming: row[0] & DEFORMING != 0,
+                posed: row[0] & POSED != 0,
                 sections: sections.remove(&slot),
             });
             let transform: [f32; 12] = std::array::from_fn(|i| f32::from_bits(row[9 + i]));
-            if row[8] > 255 || !transform.iter().all(|v| v.is_finite()) {
+            let Some((mask, faces)) = visibility(row[8]).filter(|_| transform.iter().all(|v| v.is_finite())) else {
                 return Err("buildRayScene: invalid mask or transform".into());
-            }
+            };
             Ok(Update {
                 slot,
                 geometry,
                 transform,
-                mask: row[8] as u8,
+                mask,
+                faces,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -346,23 +428,20 @@ fn transaction(
         decode_rows(words, sections, limit, &mut seen)?
     };
     for &id in batches {
+        let id = crate::world::PrimitiveId(id);
+        if scene.world.placed_batch(id).is_some() {
+            continue; // the GPU has its poses
+        }
         let batch = scene
             .world
-            .ray_batch(crate::world::PrimitiveId(id))
+            .ray_batch(id)
             .ok_or("buildRayScene: stale or empty retained batch")?;
         if batch.moved.len() > limit.saturating_sub(updates.len()) {
             return Err("buildRayScene: too many retained instances".into());
         }
         let m = batch.mesh;
-        let buffers = [
-            m.pos_buf,
-            m.vertex_count,
-            0,
-            m.idx_buf,
-            m.idx_count,
-            m.idx_width as u32,
-            0,
-        ];
+        let buffers = [m.pos_buf, m.vertex_count, 0, m.idx_buf, m.idx_count, m.idx_width as u32, 0];
+        let (mask, faces) = visibility(batch.mask.into()).ok_or("buildRayScene: invalid retained mask")?;
         seen.reserve(batch.moved.len());
         updates.reserve(batch.moved.len());
         for &local in batch.moved {
@@ -378,12 +457,14 @@ fn transaction(
                 .filter(|key| !key.deforming && key.buffers == buffers)
                 .ok_or("buildRayScene: retained geometry mismatch")?
                 .clone();
-            key.buffers[2] = m.pos_rev;
-            key.buffers[6] = m.idx_rev;
+            // These copies have only moved. The parts of one geometry can differ in the versions they were built from.
+            let built = scene.geometries.get(&key).and_then(|entry| entry.revisions);
+            [key.buffers[2], key.buffers[6]] = built.unwrap_or([m.pos_rev, m.idx_rev]);
             updates.push(Update {
                 slot,
                 geometry: Some(key),
-                mask: batch.mask,
+                mask,
+                faces,
                 transform,
             });
         }
@@ -398,9 +479,7 @@ pub(crate) struct BuildStats {
     pub commands: u32,
     pub refits: usize,
     pub quality_rebuilds: usize,
-    pub sampled: usize,
     pub live: usize,
-    pub top_refit: bool,
 }
 
 /// The resource table and pending writes belong to WebGPU. Resolve the
@@ -415,13 +494,14 @@ pub(crate) fn build(
     batches: Vec<u32>,
 ) -> Result<BuildStats, String> {
     let g = g.as_ref();
+    ask_sizes(g, st, id);
     let limit = MAX_INSTANCES.min(g.capabilities.max_instances as usize);
     let max_parts = g.device.limits().max_blas_geometry_count;
     let Some(Res::RayScene(old)) = st.slab.get(id) else {
         return Err("buildRayScene: invalid scene".into());
     };
     let mut updates = transaction(old, &words, &sections, &batches, limit)?;
-    let retained_updates = updates.len() - words.len() / STRIDE;
+    let retained_updates = updates.len() - words.len() / STRIDE + old.world.placed().moved(None);
     let mut inputs: BTreeMap<Geometry, (Option<Mesh>, [u32; 2])> = BTreeMap::new();
     let mut required = 0;
     for change in &mut updates {
@@ -466,8 +546,7 @@ pub(crate) fn build(
         let added: u64 = inputs
             .iter()
             .filter(|(key, _)| !scene.geometries.contains_key(*key))
-            .flat_map(|(_, (m, _))| m.as_ref().into_iter().flat_map(|m| &m.parts))
-            .map(|(_, s)| u64::from(s.index_count.unwrap_or(s.vertex_count) / 3))
+            .filter_map(|(_, (m, _))| m.as_ref().map(Mesh::triangles))
             .sum();
         added > BATCH_TRIANGLES
     };
@@ -482,7 +561,8 @@ pub(crate) fn build(
         unreachable!()
     };
     let mut pending = Vec::new();
-    let mut edited = HashSet::new();
+    // Their instances are to refer to another structure.
+    let mut edited = scene.pack(&g.queue);
     for (key, (input, revisions)) in inputs {
         let Some(input) = input else {
             continue;
@@ -492,8 +572,8 @@ pub(crate) fn build(
                 scene.policy.deforming()
             } else if input.positions.usage().contains(wgpu::BufferUsages::STORAGE) {
                 MeshUsage::Dynamic
-            } else if batched {
-                MeshUsage::Compactable // `prebuild` waits for it anyway
+            } else if batched || (PACKS && input.triangles() >= PACKED_TRIANGLES) {
+                MeshUsage::Compactable // (`prebuild` waits for it anyway)
             } else {
                 MeshUsage::Static
             };
@@ -501,7 +581,7 @@ pub(crate) fn build(
                 blas: TriangleMesh::new(&g.device, input.parts.clone(), usage),
                 revisions: None,
                 references: 0,
-                history: quality::History::default(),
+                updates: 0,
             }
         });
         if let Some(mut mode) = entry.blas.plan(entry.revisions.replace(revisions), revisions) {
@@ -523,22 +603,17 @@ pub(crate) fn build(
     let rebound = match scene.tlas.as_mut() {
         Some(top) => top.grow(&g.device, capacity),
         None => {
-            scene.tlas = Some(RayScene::new(
-                &g.device,
-                capacity,
-                wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE | scene.policy.top_flags(),
-            ));
+            let make = if can_place(&g.device) { RayScene::new_placeable } else { RayScene::new };
+            scene.tlas = Some(make(&g.device, capacity, wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE));
             true
         }
     };
     let top = scene.tlas.as_mut().unwrap();
     scene.slots.resize(top.capacity(), None);
-    let mut stable = !rebound;
     if !edited.is_empty() {
         for (slot, key) in scene.slots.iter().enumerate() {
             if let Some(key) = key.as_ref().filter(|key| edited.contains(*key)) {
                 top.rebind(slot, scene.geometries[key].blas.handle());
-                stable = false;
             }
         }
     }
@@ -547,17 +622,16 @@ pub(crate) fn build(
         slot,
         geometry,
         mask,
+        faces,
         transform,
     } in updates
     {
         let old = std::mem::replace(&mut scene.slots[slot], geometry.clone());
         if old == geometry {
             top.update(slot, transform, Some(mask));
+            top.show(slot, faces);
             continue;
         }
-        // Even equal population can mean that a different slot became active.
-        // Conservatively rebuild on a changed BLAS binding as well.
-        stable = false;
         if let Some(key) = old {
             let entry = scene.geometries.get_mut(&key).unwrap();
             entry.references -= 1;
@@ -568,7 +642,7 @@ pub(crate) fn build(
         if let Some(key) = geometry {
             let entry = scene.geometries.get_mut(&key).unwrap();
             entry.references += 1;
-            top.place(slot, entry.blas.handle(), transform, slot as u32, mask);
+            top.place(slot, entry.blas.handle(), transform, slot as u32, mask, faces);
         } else {
             top.remove(slot);
         }
@@ -579,25 +653,33 @@ pub(crate) fn build(
             scene.geometries.remove(&key);
         }
     }
-    quality::collect(&mut scene.monitor, &mut scene.geometries);
     if scene.geometries.is_empty() {
         scene.tlas = None;
         scene.slots.clear();
         return Ok(BuildStats { commands: REBOUND, ..BuildStats::default() });
     }
+    let ages: Vec<_> = pending
+        .iter()
+        .map(|(key, m, mode)| {
+            let entry = scene.geometries.get_mut(key).unwrap();
+            entry.updates = if *mode == BuildMode::Update { entry.updates + 1 } else { 0 };
+            (entry.updates, if key.posed { refresh::POSES } else { refresh::UPDATES }, m.triangles())
+        })
+        .collect();
+    let due = refresh::due(&ages);
+    for &i in &due {
+        let (key, _, mode) = &mut pending[i];
+        *mode = BuildMode::Build;
+        scene.geometries.get_mut(key).unwrap().updates = 0;
+    }
     let encoder = frame_encoder(&mut st.frame, g);
-    let (mut refreshed, mut sampled) = (false, 0);
-    if let Some(monitor) = &mut scene.monitor {
-        (refreshed, sampled) = monitor.plan(&mut scene.geometries, &mut pending);
-        if sampled != 0 {
-            let mut sample = |enc: &mut wgpu::CommandEncoder| {
-                monitor.encode(&g.device, enc, &mut scene.geometries, &pending);
-            };
-            if let Some(timer) = st.timer.as_mut() {
-                timer.encoder_interval(encoder, "blas-samples", sample);
-            } else {
-                sample(encoder);
-            }
+    if scene.world.placed().moved(None) > 0 && let Some(instances) = top.instances(encoder) {
+        let placing = scene.placing.get_or_insert_with(|| placing::Placing::new(&g.device));
+        let (world, writes) = (&scene.world, &mut st.writes);
+        let mut place = |encoder: &mut _| placing.place(placing::Recorder { device: &g.device, writes, encoder }, world, instances);
+        match st.timer.as_mut() {
+            Some(timer) => timer.encoder_interval(encoder, "placing", place),
+            None => place(encoder),
         }
     }
     let builds: Vec<_> = pending
@@ -614,9 +696,17 @@ pub(crate) fn build(
             (entry, *mode)
         })
         .collect();
-    let top_mode = top.top_mode(stable);
+    if PACKS {
+        for (key, ..) in &pending {
+            if scene.geometries[key].blas.compactable() {
+                // Building it anew takes back what was asked.
+                scene.packing.asked.retain(|k| k != key);
+                scene.packing.built.push(key.clone());
+            }
+        }
+    }
     let encode = |enc: &mut wgpu::CommandEncoder| {
-        top.encode_with_modes(enc, builds.iter().map(|(entry, mode)| (entry, *mode)), top_mode)
+        top.encode_with_modes(enc, builds.iter().map(|(entry, mode)| (entry, *mode)), BuildMode::Build)
     };
     if let Some(timer) = st.timer.as_mut() {
         // A diagnostic run may separate the timestamps. Production keeps
@@ -639,7 +729,6 @@ pub(crate) fn build(
                 eprintln!("[rt-sizes] {}", serde_json::json!({
                     "blas": bytes, "blasBuildScratch": build, "blasUpdateScratch": update,
                     "tlas": s.acceleration_structure_size, "tlasBuildScratch": s.build_scratch_size,
-                    "tlasUpdateScratch": s.update_scratch_size,
                 }));
                 scene.reported_sizes = true;
             }
@@ -648,7 +737,7 @@ pub(crate) fn build(
                     builds.iter().map(|(entry, mode)| (entry, *mode)), [],
                 );
             });
-            timer.encoder_interval(encoder, "tlas", |enc| top.encode_with_modes(enc, [], top_mode));
+            timer.encoder_interval(encoder, "tlas", |enc| top.encode_with_modes(enc, [], BuildMode::Build));
         } else {
             let kind = if builds.is_empty() { "tlas" } else { "blas+tlas" };
             timer.encoder_interval(encoder, kind, encode);
@@ -660,11 +749,62 @@ pub(crate) fn build(
         retained_updates,
         commands: (prebuilt + builds.len()) as u32 | if rebound { REBOUND } else { 0 },
         refits,
-        quality_rebuilds: usize::from(refreshed),
-        sampled,
+        quality_rebuilds: due.len(),
         live: scene.geometries.len(),
-        top_refit: top_mode == BuildMode::Update,
     })
+}
+
+/// Whether the GPU can place copies by itself.
+pub(crate) fn can_place(device: &wgpu::Device) -> bool {
+    InstanceLayout::of(device).is_some() && std::env::var("THREERT_RT_PLACING").as_deref() != Ok("0")
+}
+
+/// Writes how far the copies came that the GPU places. `rows` has pairs of a batch and its first row in `movement`.
+/// `movers`, unless it is 0, says of each instance which row it has while it moves.
+pub(crate) fn follow(g: impl AsRef<Gpu>, st: &mut State, id: u32, movement: u32, movers: u32, rows: &[u32]) -> Result<(), String> {
+    let g = g.as_ref();
+    let ours = |id| {
+        let to = st.slab.buffer(id)?;
+        if to.destroyed || to.map != MapState::Unmapped || !to.usage.contains(wgpu::BufferUsages::STORAGE) {
+            return Err("writeMotion: the buffer is unavailable".to_string());
+        }
+        Ok(to.buf.clone())
+    };
+    let movement = ours(movement)?;
+    let movers = if movers == 0 { None } else { Some(ours(movers)?) };
+    before_build(g, st);
+    let Some(Res::RayScene(scene)) = st.slab.get_mut(id) else {
+        return Err("writeMotion: invalid scene".into());
+    };
+    let (pairs, []) = rows.as_chunks::<2>() else { return Err("writeMotion: incomplete rows".into()) };
+    if pairs.iter().any(|&[id, row]| (u64::from(row) + u64::from(scene.world.instance_count(crate::world::PrimitiveId(id)))) * 64 > movement.size()) {
+        return Err("writeMotion: rows outside of the buffer".into());
+    }
+    let placing = scene.placing.get_or_insert_with(|| placing::Placing::new(&g.device));
+    let (encoder, writes, world) = (frame_encoder(&mut st.frame, g), &mut st.writes, &scene.world);
+    let mut follow = |encoder: &mut _| placing.follow(placing::Recorder { device: &g.device, writes, encoder }, world, pairs, &movement, movers.as_ref());
+    match st.timer.as_mut() {
+        Some(timer) => timer.encoder_interval(encoder, "motion", follow),
+        None => follow(encoder),
+    }
+    Ok(())
+}
+
+/// Asks what the structures of the last transaction need, now that their builds have been submitted.
+fn ask_sizes(g: &Gpu, st: &mut State, id: u32) {
+    let Some(Res::RayScene(scene)) = st.slab.get_mut(id) else { return };
+    if scene.packing.built.is_empty() {
+        return;
+    }
+    let mut built = std::mem::take(&mut scene.packing.built);
+    built.retain(|key| scene.geometries.get(key).is_some_and(|e| e.blas.compactable()));
+    let structures: Vec<_> = built.iter().map(|key| scene.geometries[key].blas.handle().clone()).collect();
+    scene.packing.asked.extend(built);
+    crate::replay::after_submit(st, g, move |_, _| {
+        for blas in &structures {
+            blas.prepare_compaction_async(|_| {});
+        }
+    });
 }
 
 /// Build scratch is allocated for every BLAS of a build call at once and released only when the
@@ -681,7 +821,7 @@ type Build = (Geometry, Mesh, BuildMode);
 /// Build static meshes of `pending` in scratch-bounded batches, each in a submission of its own
 /// and waited for so its scratch is freed before the next is allocated. Those which allow it are then
 /// copied into structures of the size they turned out to need, about half of what a build must reserve.
-/// Deforming meshes (sampled by the quality monitor) and the TLAS stay in the frame's encoder. Returns
+/// Deforming meshes and the TLAS stay in the frame's encoder. Returns
 /// the number of BLASes built here and how many of them were refits.
 fn prebuild(g: &Gpu, geometries: &mut HashMap<Geometry, GeometryEntry>, pending: &mut Vec<Build>, budget: u64) -> (usize, usize) {
     let (mut built, mut refits, mut packed) = (0, 0, false);
@@ -758,11 +898,34 @@ pub(crate) fn before_build(g: &Gpu, st: &mut State) {
 }
 
 #[cfg(test)]
+#[path = "ray_test.rs"]
+mod gpu_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn decode(words: &[u32], detail: &[u32], limit: usize) -> Result<Vec<Update>, String> {
         decode_rows(words, detail, limit, &mut HashSet::new())
+    }
+
+    #[test]
+    fn the_transaction_leaves_a_placed_batch_to_the_gpu() {
+        use crate::world::{IDENTITY_4X4, SYNC_PLACE, placed::tests::{COUNT, Wood, poses}};
+        let here = IDENTITY_4X4.map(f64::from);
+        let mut wood = Wood::new(&here, &poses(0., 5.));
+        wood.frame(SYNC_PLACE, &here, &poses(1., 5.), None);
+        let id = wood.id.0;
+        let mut scene = Scene { world: wood.world, ..Default::default() };
+        let all = |scene: &Scene, words: &[u32]| transaction(scene, words, &[], &[id], 2 * COUNT).map(|updates| updates.len());
+        assert_eq!(all(&scene, &[]), Ok(0));
+        // One of its copies goes in the same frame.
+        let mut row = [0; STRIDE];
+        row[0] = REMOVE | 4;
+        assert_eq!(all(&scene, &row), Ok(1));
+        // It was not brought up to date.
+        scene.world.begin_frame();
+        assert!(all(&scene, &[]).is_err());
     }
 
     #[test]
@@ -780,7 +943,7 @@ mod tests {
                 object_id: 1,
                 flags: world::PrimFlags::VISIBLE,
                 layers: 1,
-                rt_mask: 0x81,
+                rt_mask: 0x181,
                 mesh,
                 material,
                 group_order: 0.0,
@@ -792,6 +955,7 @@ mod tests {
         let key = Geometry {
             buffers: [1, 3, 0, 0, 0, 0, 0],
             deforming: false,
+            posed: false,
             sections: Some(std::sync::Arc::from([[0, 3, 1]])),
         };
         scene.slots = vec![None, Some(key.clone()), None, Some(key.clone())];
@@ -838,7 +1002,7 @@ mod tests {
         assert_eq!(direct.len(), 1);
         for update in [&direct[0], &mixed[1]] {
             assert_eq!(update.slot, 1);
-            assert_eq!(update.mask, 0x81);
+            assert_eq!((update.mask, update.faces), (0x81, Faces::Front));
             assert_eq!(update.transform[3], 4.);
             let geometry = update.geometry.as_ref().unwrap();
             assert_eq!(geometry.buffers[2], 1);
@@ -880,8 +1044,8 @@ mod tests {
 
     #[test]
     fn vertex_edits_keep_the_mesh_allocation_and_layout_identity() {
-        let mut a = Geometry { buffers: [13, 6, 3, 15, 12, 4, 7], deforming: true, sections: None };
-        let mut b = Geometry { buffers: [13, 6, 9, 15, 12, 4, 8], deforming: true, sections: None };
+        let mut a = Geometry { buffers: [13, 6, 3, 15, 12, 4, 7], deforming: true, posed: false, sections: None };
+        let mut b = Geometry { buffers: [13, 6, 9, 15, 12, 4, 8], deforming: true, posed: false, sections: None };
         assert_eq!(a.take_revisions(), [3, 7]);
         assert_eq!(b.take_revisions(), [9, 8]);
         assert_eq!(a, b);
@@ -892,7 +1056,7 @@ mod tests {
     #[test]
     fn sparse_edits_preserve_slot_mask_geometry_and_row_major_transform() {
         let mut words = [0; STRIDE * 2];
-        words[0] = 45 | DEFORMING;
+        words[0] = 45 | DEFORMING | POSED;
         let key = [13, 6, 3, 15, 12, 4, 7];
         words[1..8].copy_from_slice(&key);
         words[8] = 0x81;
@@ -907,24 +1071,31 @@ mod tests {
             Some(Geometry {
                 buffers: key,
                 deforming: true,
+                posed: true,
                 sections: None
             })
         );
         assert_eq!(edits[0].transform, transform);
         assert_eq!(edits[1].slot, 4);
         assert_eq!(edits[1].geometry, None);
+        assert_eq!(edits[0].faces, Faces::Both);
+        for (word, faces) in [(0x181, Some(Faces::Front)), (0x381, Some(Faces::Back)), (0x281, None), (0x481, None)] {
+            words[8] = word;
+            let edit = decode(&words, &[], 46).ok().map(|edits| (edits[0].mask, edits[0].faces));
+            assert_eq!(edit, faces.map(|f| (0x81, f)));
+        }
     }
 
     #[test]
     fn rejects_an_entire_edit_batch_for_one_invalid_operation() {
         let mut words = [0; STRIDE * 2];
         words[0] = 1;
-        for slot in [1, REMOVE | 1, 10, REMOVE | 10, REBOUND, DEFORMING | REMOVE | 9] {
+        for slot in [1, REMOVE | 1, 10, REMOVE | 10, REBOUND, DEFORMING | REMOVE | 9, POSED | 9] {
             words[STRIDE] = slot;
             assert!(decode(&words, &[], 10).is_err());
         }
         words[STRIDE] = 9;
-        words[STRIDE + 8] = 256;
+        words[STRIDE + 8] = 0x200;
         assert!(decode(&words, &[], 10).is_err());
         words[STRIDE + 8] = 255;
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
@@ -1061,6 +1232,7 @@ mod tests {
         let geo = |buffers| Geometry {
             buffers,
             deforming: false,
+            posed: false,
             sections: None,
         };
         // Unindexed valid

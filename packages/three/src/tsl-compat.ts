@@ -51,6 +51,8 @@ export type SampledTexture = THREE.Texture & {
   isData3DTexture?: boolean;
   isDepthTexture?: boolean;
   isArrayTexture?: boolean;
+  isDataArrayTexture?: boolean;
+  isCompressedArrayTexture?: boolean;
   isVideoTexture?: boolean;
   isStorageTexture?: boolean;
   isFramebufferTexture?: boolean;
@@ -76,9 +78,22 @@ interface BuilderContract extends THREE.NodeBuilder {
   globalVars: { fragment?: unknown[] };
   declarations: Record<string, Record<string, Node>>;
   registerDeclaration(node: Node): void;
+  buildFunctionNode(shaderNode: Node): Node;
+  getCodeFromNode(node: Node, type: string): { code: string };
   _functionNodes: Record<string, unknown>;
   generateConst(type: string): string;
+  generateTexture(texture: SampledTexture, property: string, uv: string, depth?: string, offset?: string, stage?: string): string;
+  generateTextureLevel(texture: SampledTexture, property: string, uv: string, level: string, depth?: string, offset?: string): string;
+  generateTextureLod(texture: SampledTexture, property: string, uv: string, depth?: string, offset?: string, level?: string): string;
+  generateTextureLoad(texture: SampledTexture, property: string, texel: string, level?: string | null, depth?: string, offset?: string): string;
+  generateTextureSize(texture: SampledTexture, property: string, level: string): string;
   generateTextureGather(texture: SampledTexture, ...args: string[]): string;
+  generateTextureGrad(texture: SampledTexture, property: string, uv: string, gradients: [string, string], depth?: string, offset?: string, stage?: string): string;
+  generateTextureCompare(texture: SampledTexture, property: string, uv: string, compare: string, depth?: string, offset?: string, stage?: string): string;
+  generateTextureDimension(texture: SampledTexture, property: string, level: string): string;
+  isAvailable(name: string): boolean;
+  _getTextureBindingTypes(node: { value: SampledTexture }, stage: string): { textureType: string };
+  _getBufferBindingTypes(node: Node, type: string, stage: string): { valueType: string; access: string | null };
   flowStagesNode(node: Node, type: string): Flow;
   getMethod(method: string, output: string): string;
   getDeclarationName(node: Node): string;
@@ -106,6 +121,15 @@ export class Builder extends WGSLBuilder {
     return NodeBuilder.getUniformFromNode.call(this, node, type, stage, name);
   }
 
+  /** Whether the device filters textures of 32-bit floats. */
+  protected get filtersFloats() {
+    return false;
+  }
+  // (three.js keeps the answer of the first renderer for all of them. The one here is not a renderer.)
+  override isAvailable(name: string) {
+    return name === "float32Filterable" ? this.filtersFloats : super.isAvailable(name);
+  }
+
   // Three r187 normally emits a separate WGSL function for setLayout().
   // A retry may request inlining when a helper reads hit-local state.
   inlineLayouts = false;
@@ -113,6 +137,8 @@ export class Builder extends WGSLBuilder {
   override _getLayoutInputs(shader: Node, inputs: Node) {
     // Only the code of the material itself can tell which of its textures is meant.
     if (shader.layout.inputs.some((input: Node) => /texture/i.test(input.type))) return null;
+    // Where a parameter hides what a program reads of the shader around it, the function has to be a part of the program.
+    if (shader.layout.inputs.some((input: Node) => /^(hit|vert|m)$/.test(input.name))) return null;
     this.layouts = true;
     return this.inlineLayouts ? null : super._getLayoutInputs(shader, inputs);
   }
@@ -127,7 +153,8 @@ export function buildFailure(err: unknown) {
   return `something three.js could not build outside a rasterizer (${message})`;
 }
 
-export const builderRenderer = (hybrid: boolean) => ({
+/** `compares`: whether samplers compare depths. */
+export const builderRenderer = (hybrid: boolean, compares: boolean) => ({
   ...(hybrid && { coordinateSystem: THREE.WebGPUCoordinateSystem }),
   backend: {
     utils: { getTextureSampleData: () => ({ primarySamples: 1 }) },
@@ -136,7 +163,7 @@ export const builderRenderer = (hybrid: boolean) => ({
   },
   debug: { diagnostics: { keywords: false } },
   hasFeature: () => false,
-  hasCompatibility: () => false,
+  hasCompatibility: () => compares,
   getRenderTarget: () => null,
   getCanvasTarget() {
     throw new RasterInput("the current viewport texture (screen space)");

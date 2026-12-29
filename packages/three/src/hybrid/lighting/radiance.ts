@@ -8,17 +8,23 @@ import { pixelsWGSL } from "../view/pixels.ts";
 import type { EffectShader, ViewProgram } from "../view/program.ts";
 import type { ViewRecording } from "../view/recording.ts";
 import { tally } from "../view/sampling.ts";
+import { averagesFrames } from "../view/signals.ts";
 
 const cells = 1 << 18;
 const threads = 64;
 // A part of the cells is renewed each frame. For the light that arrives a cell
 // traces a whole set of rays, for the light of the lamps one to its own surface.
-const gatherRays = 16;
 const gatherCells = 5120;
 const lampCells = 8192;
+// A mirror shows its cells as they are, so they send all of these. Any other light comes from many cells, and where the
+// picture has half the rays, half of these are enough for them.
+const mostRays = 16;
+const gatherRaysOf = ({ grid }: ViewProgram) => mostRays / grid.diffuse;
 const buckets = 16;
 // Rays of the picture come back to a cell within this time.
 const idleFrames = 16;
+// A cell that no ray looks at for longer makes room for another.
+const unusedFrames = 64;
 const headBytes = 32 + 2 * buckets * 4;
 const planBytes = headBytes + (gatherCells + lampCells) * 4;
 export const radianceBytes = cells * (4 + 4 * 8 + 48) + planBytes;
@@ -53,11 +59,10 @@ export class RadianceCache implements Feature {
 
   wanted() { return true; }
 
-  /** Repairing holes comes first when there is only one binding left. */
-  allowed({ temporal, buffers, repair, limits, stats }: FeatureView) {
-    const fits = buffers + Number(repair) + RadianceCache.tables <= limits.maxStorageBuffersPerShaderStage &&
+  allowed({ denoiser, buffers, limits, stats }: FeatureView) {
+    const fits = buffers + RadianceCache.tables <= limits.maxStorageBuffersPerShaderStage &&
       radianceBytes <= Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
-    stats.radianceCacheReason = !temporal ? "temporal-required" : fits ? null : "storage-limit";
+    stats.radianceCacheReason = !averagesFrames(denoiser) ? "temporal-required" : fits ? null : "storage-limit";
     return !stats.radianceCacheReason;
   }
 
@@ -106,7 +111,7 @@ export class RadianceCache implements Feature {
 // Light leaving a surface towards the scene, in world-space cells. A ray that
 // reaches a trusted cell needs no material, light or shadow ray at its hit.
 // A ray that needs more detail than a cell has shades its hit and takes only
-// the indirect light that arrives there, from a second and wider cell.
+// the indirect light that arrives there.
 // Only the passes after tracing write light. Claiming an empty cell
 // during tracing is safe because every empty cell has zero confidence.
 export const radianceWGSL = ({ radianceLibrary, counters }: ViewProgram) => {
@@ -161,7 +166,6 @@ const KEEPS_MIRROR = 0x2000u;
 const ASKS_LEAVING = 0x4000u;
 const ASKS_ARRIVING = 0x8000u;
 var<private> pathNoise: u32;
-var<private> gridRays = true; // not the few that repair a hole in the grid
 var<private> pathTrains: bool;
 var<private> pathShades = false; // it ends at the surface of its own cell
 // What such a path found: the light, the part returned of arriving light, and
@@ -175,6 +179,7 @@ var<private> pathFrom: f32; // it passes everything nearer
 var<private> pathReach: f32; // and ends here, unless zero
 var<private> pathStops: bool; // the hidden side of a solid surface is black and ends it
 var<private> pathBehind: bool; // it met one
+var<private> pathSides: u32; // DRAWN_SIDES, or zero to meet the hidden sides as well
 
 fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
   let frame = params.frame;
@@ -182,32 +187,26 @@ fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
   // Tiles take turns to ask again for the cells they use, and the first ray of
   // each kind is enough for a pixel. Any ray asks for a cell that has no light.
   let tile = cell / 8u;
-  pathTrains = gridRays && leads && (pcg(tile.x ^ pcg(tile.y)) + frame) % 8u == 0u;
-  pathMarks = select(0u, select(WANTED, WANTED | MIRRORED, mirror), gridRays);
+  pathTrains = leads && (pcg(tile.x ^ pcg(tile.y)) + frame) % 8u == 0u;
+  pathMarks = select(WANTED, WANTED | MIRRORED, mirror);
   pathSpread = spread;
   pathReach = 0.0;
 }
 fn pathEnd() -> f32 { return select(params.secondaryDistance, min(pathReach, params.secondaryDistance), pathReach > 0.0); }
 
-// A cell spans a fixed part of the view, and more where few rays share it.
-fn halfView(p: vec3f) -> f32 {
-  return select(1.0, distance(p, params.eye), params.perspective != 0.0) * length(params.worldFromClip[1].xyz);
-}
+// A cell is a twentieth of its distance wide, and nearby it keeps a size in
+// metres, or less in a scene of another unit. The lens makes no difference,
+// because rays also land beside and behind the camera: finer cells fill the
+// table, and a place without a cell has to light every ray by itself. An
+// orthographic view has no distance and counts as one through a lens of 53 degrees.
 fn cellWidth(p: vec3f) -> f32 {
-  let span = max(0.04, 16.0 * f32(stride) / f32(textureDimensions(depth).y));
-  return max(span * halfView(p), max(params.normalBias * 4.0, 1e-6));
-}
-// Indirect light varies slowly along a surface, so its cells are wider and few
-// enough to trace rays of their own. Nearby they keep a size in metres. A
-// scene in another unit has the limit in the view instead.
-fn gatherWidth(p: vec3f) -> f32 {
-  let view = halfView(p);
-  return max(cellWidth(p), max(0.1 * view, min(0.14, 0.17 * view)));
+  let away = select(2.0 * length(params.worldFromClip[1].xyz), distance(p, params.eye), params.perspective != 0.0);
+  return max(max(0.05 * away, min(0.14, 0.08 * away)), max(params.normalBias * 4.0, 1e-6));
 }
 
 fn radianceSlot(p: vec3f, n: vec3f, level: i32, claim: bool) -> u32 {
   let voxel = radiance_voxel(p, n, level);
-  let key = radiance_key(voxel, level, radiance_direction(n, true), true);
+  let key = radiance_key(voxel, level, radiance_direction(n, false), false);
   for (var i = 0u; i < 4u; i++) {
     let slot = (key.x + i) & ${cells - 1}u;
     if (atomicLoad(&radiance.tags[slot]) == key.y) { return slot; }
@@ -237,14 +236,16 @@ fn markCell(slot: u32, marks: u32, p: vec3f, n: vec3f, lights: u32) {
 }
 
 // A blurred lookup hides the grid, and a blurred level hides its rings. Blur
-// back along the ray: it came through open space, not through a wall.
+// towards where the ray came from: that side is open. A cell that reads its own
+// light has no ray. It stays at its point, or it could reach behind a thin wall.
 fn findCell(p: vec3f, n: vec3f, d: vec3f, claim: bool, arriving: bool) -> u32 {
   let u = vec3f(vec3u(pathNoise, pathNoise >> 10u, pathNoise >> 20u) & vec3u(1023u)) / 1024.0;
-  let level = i32(floor(log2(select(cellWidth(p), gatherWidth(p), arriving)) + 0.3 * (u.z - 0.5)));
+  let level = i32(floor(log2(cellWidth(p)) + 0.3 * (u.z - 0.5)));
   if (claim) { return radianceSlot(p, n, level, true); }
   let frame = basis(n);
   var offset = frame * vec3f((u.xy - 0.5) * exp2(f32(level)), 0.0);
   if (dot(offset, d) > 0.0) { offset = -offset; }
+  if (all(d == vec3f(0.0))) { offset = vec3f(0.0); }
   let slot = radianceSlot(p + offset, n, level, false);
   if (cellLight(slot, arriving).w > 0.0) { return slot; }
   return radianceSlot(p, n, level, false);
@@ -266,7 +267,7 @@ fn countLookup(found: bool) {${counted ? `
 `;
 };
 
-const passesWGSL = /* wgsl */ `
+const passesWGSL = (gatherRays: number) => /* wgsl */ `
 // The longer a cell waits the more urgent it is. A new one comes first.
 fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * waited)), ${buckets - 1}u); }
 
@@ -274,6 +275,7 @@ fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * wa
 fn resolveRadiance(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (atomicLoad(&radiance.tags[i]) == 0u) { return; }
+  countCell();
   let renews = params.frame % ${idleFrames}u == 0u;
   let marks = atomicAnd(&radiance.cells[i].kind,
     ~(ASKS_LEAVING | ASKS_ARRIVING | select(0u, WANTED | MIRRORED | PASSED_ON, renews)));
@@ -333,7 +335,7 @@ fn chooseCells(@builtin(global_invocation_id) gid: vec3u) {
   if (atomicLoad(&radiance.tags[i]) == 0u) { return; }
   let ages = unpack4xU8(radiance.cells[i].ages);
   // Empty a cell that nothing asks for. In the other passes cells read each other.
-  if (ages.x > 120u) {
+  if (ages.x > ${unusedFrames}u) {
     radiance.light[i] = vec2u(0);
     radiance.arriving[i] = vec2u(0);
     radiance.around[i] = vec2u(0);
@@ -349,7 +351,7 @@ fn chooseCells(@builtin(global_invocation_id) gid: vec3u) {
   if (shaded.x <= ${idleFrames}u) { queueCell(i, 1u, shaded.z, ${lampCells}u, ${threads}u); }
 }
 
-// Sixteen rays leave noise, and a long memory would only hide a change. So
+// So few rays leave noise, and a long memory would only hide a change. So
 // cells share the light that arrives with those next to them on the same
 // plane, unless a wall stands between them. Outgoing light has the detail of
 // textures and shadows, and its cells take no part.
@@ -395,20 +397,26 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 /** The rays of the cells, and the passes that choose among them and share their light. */
-const cellRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.tinted))}
+const cellRaysWGSL = (view: ViewProgram) => {
+  const gatherRays = gatherRaysOf(view);
+  return /* wgsl */ `
+${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}
-${passesWGSL}
+${passesWGSL(gatherRays)}
 fn countUpdate() { ${tally(!!view.counters?.sampling, "cacheUpdates")} }
+fn countCell() { ${tally(!!view.counters?.sampling, "cacheCells")} }
 fn packShare(v: vec3f) -> u32 { return pack4x8unorm(vec4f(sqrt(saturate(v)), 0.0)); }
 fn shareOf(v: u32) -> vec3f { let root = unpack4x8unorm(v).rgb; return root * root; }
 
-// The rays of the cells themselves. Sixteen spread evenly over the cosine lobe
+// The rays of the cells themselves. They spread evenly over the cosine lobe
 // and find light that is already in the cache wherever they can. A single short
 // one goes back to the surface of the cell and shades it.
+// A cell remembers five turns, and less where the turns are far apart. Light
+// goes from cell to cell, and each adds the time that it remembers.
 const CELL_TURNS = 5.0;
+const CELL_FRAMES = 12.0;
 var<workgroup> gathered: array<vec4f, ${threads}>;
 // Whether something stands between a cell and the next one on the same plane.
 fn wallBeside(slot: u32, side: u32) -> f32 {
@@ -437,11 +445,13 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   if (!gathers) { place = (group.x - gathering) * ${threads}u + lane; }
   let used = place < atomicLoad(&radiance.chosen[select(1u, 0u, gathers)]);
   let slot = radiance.queue[select(${gatherCells}u + min(place, ${lampCells - 1}u), min(place, ${gatherCells - 1}u), gathers)];
-  let ray = lane % ${gatherRays}u;
+  let marks = atomicLoad(&radiance.cells[slot].kind);
+  let rounds = select(1u, ${mostRays / gatherRays}u, gathers && (marks & KEEPS_MIRROR) != 0u);
+  let rings = ${gatherRays / 4}u * rounds;
   var light = vec3f(0);
   var wall = 0.0;
-  if (used) {
-    let marks = atomicLoad(&radiance.cells[slot].kind);
+  for (var round = 0u; used && round < rounds; round++) {
+    let ray = lane % ${gatherRays}u + ${gatherRays}u * round;
     let n = normalize(unpack4x8snorm(radiance.cells[slot].normal).xyz);
     let turn = pcg(slot ^ pcg(params.frame));
     let lift = max(0.1 * exp2(f32(marks & 255u) - 128.0), params.normalBias);
@@ -455,7 +465,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let seen = (marks & KEEPS_DIRECT) != 0u;
     if (gathers) {
       let jitter = vec2f(vec2u(turn >> 4u, turn >> 18u) & vec2u(1023u)) / 1024.0;
-      let u = (vec2f(vec2u(ray % 4u, ray / 4u)) + jitter) / 4.0;
+      let u = (vec2f(vec2u(ray % rings, ray / rings)) + jitter) / vec2f(f32(rings), 4.0);
       let phi = 2.0 * PI * u.y;
       d = basis(n) * vec3f(sqrt(u.x) * vec2f(cos(phi), sin(phi)), sqrt(max(0.0, 1.0 - u.x)));
       origin += n * params.normalBias;
@@ -469,21 +479,23 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
       pathTrains = true;
       pathMarks = select(marks & PASSED_ON, WANTED, seen);
     }
-    let found = incoming(origin, d, 1u, false);
-    light = found.rgb;
+    let found = incoming(origin, d, 1u, false, false);
+    light += select(vec3f(0), limitLight(found.rgb, onScreen(BRIGHTEST_RAY)), all(found.rgb >= vec3f(0)));
     if (!gathers) { shadeCell(slot, pathShaded.found && found.w < 2.0 * lift); }
     else if (ray < 4u) { wall = wallBeside(slot, ray); }
   }
-  gathered[lane] = vec4f(select(vec3f(0), limitLight(light, onScreen(BRIGHTEST_RAY)), all(light >= vec3f(0))), wall);
+  gathered[lane] = vec4f(light, wall);
   workgroupBarrier();
-  if (!used || !gathers || ray != 0u) { return; }
+  if (!used || !gathers || lane % ${gatherRays}u != 0u) { return; }
   countUpdate();
   var sum = vec3f(0);
   for (var k = 0u; k < ${gatherRays}u; k++) { sum += gathered[lane + k].rgb; }
   let walls = vec4f(gathered[lane].w, gathered[lane + 1u].w, gathered[lane + 2u].w, gathered[lane + 3u].w);
   let old = halves(radiance.arriving[slot]);
-  let turns = min(old.w + 1.0, CELL_TURNS);
-  radiance.arriving[slot] = pack(vec4f(mix(old.rgb, sum / ${gatherRays}.0, 1.0 / turns), turns));
+  let waited = f32(unpack4xU8(radiance.cells[slot].ages).z);
+  let turns = min(old.w + 1.0, clamp(CELL_FRAMES / waited, 2.0, CELL_TURNS));
+  radiance.arriving[slot] = pack(vec4f(mix(old.rgb, sum / f32(${gatherRays}u * rounds), 1.0 / turns), turns));
   radiance.cells[slot].ages = (radiance.cells[slot].ages & 0x0f00ffffu) | (u32(dot(walls, vec4f(1.0, 2.0, 4.0, 8.0))) << 28u);
 }
 `;
+};

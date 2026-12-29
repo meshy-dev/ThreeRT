@@ -810,7 +810,7 @@ impl super::CommandEncoder {
         // A single labeled compute encoder holds every generation dispatch
         // for the pass, which keeps encoder switches minimal and gives GPU
         // captures/profilers one legible "ICB generation" node per pass.
-        let raw = self.raw_cmd_buf.as_ref().unwrap();
+        let raw = self.command_buffer();
         let compute = raw.computeCommandEncoder().unwrap();
         compute.setLabel(
             self.shared

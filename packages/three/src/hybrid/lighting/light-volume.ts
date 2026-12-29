@@ -28,7 +28,7 @@ const directions = 3;
 
 const airWorld: WorldPlan = {
   name: "Air", levels: 3, grid: 24, extent: 25, resolution: 8, capacity: 1 << 14, probesPerFrame: 100, maxTraces: 2752,
-  sphere: 10, guided: false,
+  sphere: 10, guided: false, near: 0,
 };
 const rayPasses = { ...worldPasses(airWorld), lightCells: "cell rays" };
 const cellPasses = {
@@ -40,7 +40,7 @@ export class LightVolume implements Feature {
   static readonly stays = "resting";
 
   static create({ device, options, plan, diffuse }: FeatureSetup) {
-    return diffuse && options.lightVolume !== false ? new LightVolume(device, 32 * plan.grid.diffuse) : undefined;
+    return diffuse && options.lightVolume !== false ? new LightVolume(device, 32 * plan.rays.own.grid.diffuse) : undefined;
   }
 
   static shaders(view: ViewProgram): EffectShader[] {
@@ -245,7 +245,7 @@ fn lightCells(@builtin(global_invocation_id) id: vec3u) {
     pathStart = p;
     pathLevel = worldLevel(p);
     pathReach = select(0.0, worldReach(pathLevel), pathLevel < ${airWorld.levels}u);
-    let hit = incoming(p, d, 1u, false);
+    let hit = incoming(p, d, 1u, false, false);
     light = vec4f(limitLight(select(vec3f(0), hit.rgb, all(hit.rgb >= vec3f(0))), onScreen(20.0)), 1.0);
   }
   textureStore(cellRaysOut, id.xy, id.z, light);
@@ -343,7 +343,7 @@ fn gatherCells(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 const airRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.tinted))}
+${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.shadowTint))}
 ${pixelsWGSL(view)}
 ${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}

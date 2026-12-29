@@ -1,18 +1,39 @@
 import { historyCoordinates } from "./history.ts";
 import { pixelsWGSL } from "../view/pixels.ts";
+import { nodesKnowReach } from "../view/light.ts";
 import { lightUse } from "../view/receiver.ts";
-import { slotFormat, slotsWGSL } from "../view/shadow-channels.ts";
+import { fixedLights, slotFormat, slotsWGSL } from "../view/shadow-channels.ts";
 import type { ViewProgram } from "../view/program.ts";
-import { shadowLightCapacity } from "../view/view.ts";
+import { shadowLightCapacity, type ViewParams } from "../view/view.ts";
+
+/** The slots that all pixels share (`fewLights`), in the order of the lights, or zero with more lights than channels. One
+ * that is off, or casts no shadow, needs none. */
+export function sharedSlots({ lights, lightCount }: Pick<ViewParams, "lights" | "lightCount">) {
+  let slots = 0x00ffffff, count = 0;
+  for (let i = 0; i < lightCount; i++) {
+    const { color, shadow, kind } = lights[i];
+    if (!(kind & nodesKnowReach) && (!shadow || !(color[0] || color[1] || color[2]))) continue;
+    if (count === fixedLights) return 0;
+    slots ^= (0xff ^ i) << 8 * count++;
+  }
+  return slots;
+}
 
 /** Finds the lights that reach each pixel, for the slots that it has in the shadow mask. With more of them than slots, the
  * ones that give it the most light have a shadow there. */
 export function lightSlotsWGSL(view: ViewProgram) {
   const adaptive = view.sampling === "adaptive";
+  // The next frame asks which light the shadows of this one were of.
+  const kept = view.signals.shadows?.denoiser === "temporal";
   return /* wgsl */ `
 ${pixelsWGSL(view)}
-${slotsWGSL(view.lightSlots)}
+${slotsWGSL(view.lightSlots, view.stillOcclusion)}
 @group(0) var lightSlotsOut: texture_storage_2d<${slotFormat(view.lightSlots)}, write>;
+${kept ? `@group(0) var lightSlotsKept: texture_storage_2d<${slotFormat(view.lightSlots)}, write>;` : ""}
+fn keepSlots(p: vec2i, slots: vec4u) {
+  textureStore(lightSlotsOut, p, slots);
+  ${kept ? "textureStore(lightSlotsKept, p, slots);" : ""}
+}
 ${adaptive ? `${historyCoordinates}
 @group(0) var previousMask: texture_2d_array<f32>;` : ""}
 
@@ -62,7 +83,12 @@ fn pickLights(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocatio
   let size = textureDimensions(depth);
   let p = vec2i(id.xy);
   let inside = all(id.xy < size);
-  var z = 1.0;
+${adaptive ? "" : `  // By day one light shines among many that are off. Then there is nothing to choose.
+  if (params.fewLights != 0u) {
+    if (inside) { keepSlots(p, vec4u(params.fewLights, vec3u(0xffffffffu))); }
+    return;
+  }
+`}  var z = 1.0;
   var surface = vec4f(0);
   var usage = ${lightUse.front}u;
   if (inside) {
@@ -81,7 +107,7 @@ fn pickLights(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocatio
   workgroupBarrier();
   if (atomicLoad(&nearest) != 0u) {
     for (var i = index; i < params.lightCount; i += 64u) {
-      if (reachesBox(params.lights[i])) { atomicOr(&lightsNear[i >> 5u], 1u << (i & 31u)); }
+      if (reachesBox(shadowLight(i))) { atomicOr(&lightsNear[i >> 5u], 1u << (i & 31u)); }
     }
   }
   workgroupBarrier();
@@ -97,7 +123,7 @@ fn pickLights(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocatio
     for (var word = 0u; 32u * word < params.lightCount; word++) {
       for (var bits = atomicLoad(&lightsNear[word]); bits != 0u; bits &= bits - 1u) {
         let i = 32u * word + firstTrailingBit(bits);
-        let gain = shadowedLight(params.lights[i], pos, normal, usage);
+        let gain = shadowedLight(shadowLight(i), pos, normal, usage);
         if (gain < 0.0 || (count == SLOTS && gain <= gains[weakest])) { continue; }
         var at = count;
         if (count == SLOTS) {
@@ -117,7 +143,7 @@ fn pickLights(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocatio
     }
     ${adaptive ? `slots.x |= needsAllRays(p, size, slots, count) << 24u;` : ""}
   }
-  textureStore(lightSlotsOut, p, slots);
+  keepSlots(p, slots);
 }
 ${adaptive ? /* wgsl */ `
 // A bit for each slot whose light is new here, or was in between light and shadow in the last frame.

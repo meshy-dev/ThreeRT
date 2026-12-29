@@ -5,6 +5,7 @@ import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { rayPasses } from "./ray-passes.ts";
 
 if (process.argv.includes("--app")) {
   const { applicationTimings } = await import("./three/app-timings.ts");
@@ -37,7 +38,8 @@ for (let trial = 0; trial < (paths ? 2 : 1); trial++) {
     const result = spawnSync(exe, ["--gpu-profile", "--scene", scene, "--size", "1920x1080",
       "--frames", String(frames), "--duration", String(frames/60), "--fps", "1000",
       "--at", scene === "kaleido" ? "4.2" : "0", "--timeout", "120",
-      ...flags, "--live", "--upscaler", "off", "--ray-scale", mode === "half-rays" ? "0.5" : "1"],
+      ...flags, "--live", "--upscaler", "off",
+      ...["--ray-scale", "--shadow-ray-scale"].flatMap(flag => [flag, mode === "half-rays" ? "0.5" : "1"])],
     { cwd: root, windowsHide: true, encoding: "utf8", timeout: 150000, maxBuffer: 32<<20 });
     if (result.error) throw result.error;
     const log = result.stdout + result.stderr;
@@ -68,7 +70,7 @@ for (let trial = 0; trial < (paths ? 2 : 1); trial++) {
       assert.ok(!passes.some(p => p.kind === "blas+tlas"), "unexpected geometry rebuild");
       const dynamic = passes.some(p => p.kind === "tlas");
       if (scene === "gallery") assert.ok(!dynamic, "the gallery only animates the view and lights");
-      return { queue: ns / 1e6, tlas: dynamic ? pass("tlas") : 0, trace: pass("ThreeRT shadows", "ThreeRT occlusion", "ThreeRT indirect light"),
+      return { queue: ns / 1e6, tlas: dynamic ? pass("tlas") : 0, trace: pass(...rayPasses.map(name => "ThreeRT " + name)),
         resolve: pass("ThreeRT resolve"), temporal: pass("ThreeRT reproject") };
     });
     const keys = Object.keys(raw[0]) as (keyof typeof raw[number])[];

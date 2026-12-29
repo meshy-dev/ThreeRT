@@ -1,8 +1,8 @@
 import * as T from "three/webgpu";
 import { validMorphTargets } from "./pose.ts";
 import { divisor, writeAttribute } from "./attributes.ts";
-import { magnitude } from "./deform-inputs.ts";
 import type { HybridAttribute } from "../../types.ts";
+import type { ObjectLayout, Shape } from "./batched.ts";
 
 type Attribute = NonNullable<HybridAttribute["source"]>;
 const raw = (a: Attribute) => a instanceof T.InterleavedBufferAttribute ? a.data : a;
@@ -34,8 +34,6 @@ export function trianglesPerCopy(length: number, sections?: Uint32Array) {
 // Static instancing without a vertex graph still shares its prototype BLAS.
 const identity = new T.Matrix4().elements;
 export class InstanceVertices {
-  private readonly trackBounds: boolean;
-  magnitude = Infinity;
   readonly capacity: number;
   private active: number;
   get count() { return this.active; }
@@ -54,8 +52,7 @@ export class InstanceVertices {
   private pattern?: Uint32Array;
   private range = 0;
 
-  constructor(capacity: number, width: number, trackBounds = false) {
-    this.trackBounds = trackBounds;
+  constructor(capacity: number, width: number) {
     this.active = this.capacity = capacity;
     this.width = width;
     this.stride = 16+4*width;
@@ -75,10 +72,7 @@ export class InstanceVertices {
     const morph=o instanceof T.InstancedMesh ? o.morphTexture : undefined;
     // Instance-index-only programs need the rebased topology, but no
     // transform or attribute buffer. Their local inputs are already final.
-    if (!m && !this.width) {
-      if (this.trackBounds) this.magnitude = 1;
-      return 0;
-    }
+    if (!m && !this.width) return 0;
     this.buffer ??= device.createBuffer({
       size: this.capacity * this.stride * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -95,7 +89,6 @@ export class InstanceVertices {
     if (changed || stamp.length!==this.stamp.length || stamp.some((v,i)=>v!==this.stamp[i])) {
       if (m && !extra.length && !morph) {
         device.queue.writeBuffer(this.buffer,0,m.array as Float32Array<ArrayBuffer>,0,this.count*16);
-        if (this.trackBounds) this.magnitude=magnitude(m.array as Float32Array,this.count*16);
       } else {
         const columns = this.columns;
         for (let i=0;i<records;i++) {
@@ -111,7 +104,6 @@ export class InstanceVertices {
           }
         }
         device.queue.writeBuffer(this.buffer,0,columns,0,records*this.stride);
-        this.magnitude=this.trackBounds && !morph ? magnitude(columns,records*this.stride) : Infinity;
       }
       this.stamp.splice(0,this.stamp.length,...stamp);
       bytes=records*this.stride*4;
@@ -140,7 +132,7 @@ export class InstanceVertices {
     return bytes;
   }
 
-  private updateIndex(g: T.BufferGeometry) {
+  protected updateIndex(g: T.BufferGeometry) {
     // Topology is immutable across animation frames. Rebase indices once
     // per topology edit so each section can use the same vertex buffer.
     const index=g.index;
@@ -190,6 +182,111 @@ export class InstanceVertices {
   dispose() {
     this.buffer?.destroy();
     this.index?.dispose();
+  }
+}
+
+/** Tells whether something is still what it was in the last frame. */
+class Settled {
+  private frame = -1;
+  private state: readonly unknown[] = [];
+
+  same(frame: number, state: readonly unknown[]) {
+    const { frame: last, state: old } = this;
+    this.frame = frame;
+    this.state = state;
+    return last === frame-1 && old.length === state.length && old.every((v, i) => v === state[i]);
+  }
+}
+
+/** The corners of all objects of a batch, by their vertices in the batch. The tables of the hits are made from these. */
+export class ObjectCorners extends T.BufferAttribute {
+  /** By the vertices that each object has for itself, and how many of them there are. */
+  readonly own: Uint32Array;
+  vertices = 0;
+
+  constructor(own: Uint32Array) {
+    super(new Uint32Array(own.length),1);
+    this.own = own;
+  }
+}
+
+/** What rays meet of the objects with vertices of their own. */
+export interface ObjectRuns {
+  /** One for all objects with as many triangles that lie next to each other. */
+  sections: Uint32Array;
+  /** For each section the place in `objects` of its first one, and how many triangles each has. */
+  runs: Uint32Array;
+  /** The numbers of the objects, in the order of their triangles. */
+  objects: Uint32Array;
+  /** What it was made of. */
+  edits: number;
+  version: number;
+}
+
+/** The same for the objects of a batch, which have different numbers of vertices and triangles. */
+export class ObjectVertices extends InstanceVertices {
+  private readonly layout: ObjectLayout;
+  corners = new ObjectCorners(new Uint32Array(0));
+  /** What the objects had in the last frame: their places in the motion table, and their records of a hit. */
+  readonly motion = new Settled();
+  readonly records = new Settled();
+  private runs: ObjectRuns = { sections: new Uint32Array(0), runs: new Uint32Array(0), objects: new Uint32Array(0), edits: -1, version: -1 };
+  private version = 0;
+  get indexCount() { return this.corners.count; }
+
+  constructor(capacity: number, width: number, layout: ObjectLayout) {
+    super(capacity,width);
+    this.layout = layout;
+  }
+
+  protected override updateIndex(g: T.BufferGeometry) {
+    const { version, parts, blocks, starts, vertices, corners: count } = this.layout;
+    if (version === this.version) return;
+    this.version = version;
+    if (this.corners.count < count) {
+      const own = new Uint32Array(Math.max(count, 3*Math.ceil(this.corners.count/2)));
+      this.index?.dispose();
+      this.index = new T.BufferAttribute(own,1);
+      this.corners = new ObjectCorners(own);
+    }
+    const from = g.index?.array, { array, own } = this.corners;
+    for (const [i, part] of parts.entries()) {
+      if (!part) continue;
+      const shift = blocks[2*i] - part.first;
+      let k = starts[i];
+      for (let j=part.start; j<part.start+part.count; j++) {
+        const vertex = from ? from[j] : j;
+        array[k] = vertex;
+        own[k++] = vertex + shift;
+      }
+    }
+    array.fill(0,count);
+    own.fill(0,count);
+    this.corners.vertices = vertices;
+    this.corners.needsUpdate = this.index!.needsUpdate = true;
+  }
+
+  /** `edits` is another number after every change of `shapes`. */
+  packets(shapes: readonly (Shape | undefined)[], edits: number): ObjectRuns {
+    const { version, starts, order, parts } = this.layout;
+    if (this.runs.edits === edits && this.runs.version === version) return this.runs;
+    const sections: number[] = [], runs: number[] = [], objects: number[] = [];
+    let end = -1, size = 0, flags = -1;
+    for (let k=0;k<parts.length;k++) {
+      const i = order[k], shape = shapes[i];
+      if (!shape) continue;
+      const start = starts[i], count = shape.count, flag = shape.sections![2];
+      if (start !== end || count !== size || flag !== flags) {
+        sections.push(start,0,flag);
+        runs.push(objects.length,count/3);
+        size = count;
+        flags = flag;
+      }
+      sections[sections.length-2] += count;
+      end = start+count;
+      objects.push(i);
+    }
+    return this.runs = { sections: Uint32Array.from(sections), runs: Uint32Array.from(runs), objects: Uint32Array.from(objects), edits, version };
   }
 }
 

@@ -14,6 +14,8 @@ crate-type = ["cdylib"]
 [features]
 # Development-only native stack sampling for stalled operations.
 stall-stack = []
+# The page is compiled ahead of time (tools/tsn/build.ts), for iPhones.
+tsn = ["jsc/tsn", "webgpu/tsn"]
 
 [dependencies]
 rt = { package = "threert-rt", path = "../../runtime/crates/rt" }

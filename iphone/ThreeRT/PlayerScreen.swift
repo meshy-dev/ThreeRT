@@ -194,24 +194,3 @@ struct PhoneRayPill: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: later)
     }
 }
-
-/// The page's UIKit view in SwiftUI.
-struct PageHost: UIViewRepresentable {
-    let view: PlayerView
-    func makeUIView(context: Context) -> UIView {
-        let box = UIView()
-        // Clear: before the first frame the loading card behind shows through the page's view.
-        box.backgroundColor = .clear
-        view.frame = box.bounds
-        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        box.addSubview(view)
-        return box
-    }
-    func updateUIView(_ box: UIView, context: Context) {
-        guard view.superview !== box else { return }
-        box.subviews.forEach { $0.removeFromSuperview() }
-        view.frame = box.bounds
-        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        box.addSubview(view)
-    }
-}

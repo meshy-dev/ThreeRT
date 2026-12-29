@@ -145,7 +145,7 @@ export class PassBuilder<C extends Commands> {
 const staleFrames = 10;
 
 interface Pooled { texture: GPUTexture; order: number; used: number }
-interface Bound { resources: Bindable[]; versions: (number | undefined)[]; group: GPUBindGroup; used: number }
+interface Bound { resources: Bindable[]; versions: (number | undefined)[]; groups: GPUBindGroup[]; used: number }
 
 // Handles have their resources once the pass runs.
 const resolved = (resource: Handle | Bindable) => resource instanceof Handle ? resource.resource! : resource;
@@ -313,7 +313,7 @@ export class RenderGraph {
       const compute = encoder.beginComputePass({ label: pass.name });
       if (kernel) {
         compute.setPipeline(kernel.pipeline(this.device));
-        compute.setBindGroup(0, this.group(kernel, pass.bound));
+        this.bindGroups(compute, kernel, pass.bound);
         if (size) compute.dispatchWorkgroupsIndirect(size.resource!, pass.x);
         else compute.dispatchWorkgroups(pass.x, pass.y, pass.z);
       } else pass.run!({ compute } as never);
@@ -323,7 +323,7 @@ export class RenderGraph {
         ({ view: handle.resource!.createView(), loadOp: access & Access.discard ? "clear" : "load", storeOp: "store" })) });
       if (blit) {
         raster.setPipeline(blit.pipeline(this.device));
-        raster.setBindGroup(0, this.group(blit, pass.bound));
+        this.bindGroups(raster, blit, pass.bound);
         raster.draw(3);
       } else pass.run!({ raster } as never);
       raster.end();
@@ -371,17 +371,22 @@ export class RenderGraph {
     }
   }
 
-  private group(program: Program, bound: readonly (Handle | Bindable)[]) {
+  private bindGroups(commands: GPUComputePassEncoder | GPURenderPassEncoder, program: Program, bound: readonly (Handle | Bindable)[]) {
+    const groups = this.groupsOf(program, bound);
+    for (let i = 0; i < groups.length; i++) commands.setBindGroup(i, groups[i]);
+  }
+
+  private groupsOf(program: Program, bound: readonly (Handle | Bindable)[]) {
     let entries = this.groups.get(program);
     if (!entries) this.groups.set(program, entries = []);
     for (const entry of entries) {
       if (!binds(entry, bound)) continue;
       entry.used = this.frame;
-      return entry.group;
+      return entry.groups;
     }
-    const resources = bound.map(resolved), group = program.group(this.device, resources);
-    entries.push({ resources, versions: resources.map(versionOf), group, used: this.frame });
-    return group;
+    const resources = bound.map(resolved), groups = program.groups(this.device, resources);
+    entries.push({ resources, versions: resources.map(versionOf), groups, used: this.frame });
+    return groups;
   }
 
   private purge() {

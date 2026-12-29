@@ -57,7 +57,7 @@ The demos it chooses from:
 - **Real-time path tracing for three.js.** Swap `THREE.WebGLRenderer` for `PathTracedRenderer` from `@threert/three/path` and keep the rest: the scene graph, loaders, controls and loop stay three.js, and every light and every bounce is traced live at 60 fps on ray-tracing hardware, on macOS and Linux. [Against three.js](#path-traced-against-threejs-at-its-strongest). For a game on `WebGPURenderer`, experimental [hybrid ray tracing](webgpu/HYBRID.md) (`enableHybridRayTracing`) adds ray-traced lighting to the renderer it already uses.
 - **Ship it like a native app.** A three.js page becomes a small desktop app: JavaScriptCore and native WebGPU in one process, 9.9 MB installed where its Electron build is 445 MB. It can do what native apps do: read the system's apps, icons and wallpaper, sit above your windows as a desk pet, or live under them as a wallpaper at 0 % CPU while covered. [Desktop apps](https://threert.dev/docs/desktop/).
 - **Android and iOS apps, straight from three.js.** The [`threert` CLI](cli/README.md) builds one three.js r188 project into an app with its own name, icon and id, drawn on Vulkan or Metal by ThreeRT's native renderer.
-- **Down to the bare metal.** Where there is no browser and no OpenGL or Vulkan, three.js's scene graph runs on QuickJS and ThreeRT draws it on the console's own GPU: the RSX of a [Sony PS3](https://threert.dev/blog/ps3/), and Nintendo 3DS and PS Vita. Experimental: [`console/`](console/README.md).
+- **Down to the bare metal.** Where there is no browser and no OpenGL or Vulkan, three.js's scene graph runs on QuickJS and ThreeRT draws it on the console's own GPU: the RSX of a [Sony PS3](https://threert.dev/blog/ps3/), and Nintendo 3DS and PS Vita. Experimental: [`console/`](console/README.md). One game on an RTX 5070, a PS3, a PS Vita and a Raspberry Pi CM0: [where the code of each device is](docs/EVERY-DEVICE.md#where-the-code-of-each-device-is).
 
 **Three + RT:** Three, for the API you already know; RT, for ray tracing, real time, and the runtime under both.
 
@@ -240,7 +240,7 @@ npm run test:render                                                      # the r
 | Directory | What |
 |---|---|
 | [`renderer/`](renderer) | The engine: the Rust + wgpu path tracer, live viewport, denoiser, post, and an embedded QuickJS that runs scene code (`threert-render`); `voxel-core` and `physics-core` (Rapier) also build for wasm32 |
-| [`runtime/`](runtime) | The native runtime: the JavaScriptCore guest, web-platform globals (timers, fetch, WebSocket, storage, Canvas 2D, [Web Audio](docs/WEB-AUDIO.md)), and the PocketJS host |
+| [`runtime/`](runtime) | The native runtime: the JavaScriptCore guest, web-platform globals (timers, messages, fetch, WebSocket, storage, Canvas 2D, [Web Audio](docs/WEB-AUDIO.md)), and the PocketJS host |
 | [`android/`](android/README.md) | Android host, PocketJS library, package builder, game adapters and performance collector |
 | [`raster/`](raster/README.md) | Native raster renderer, three.js scene adapter and TSL mobile shading |
 | [`webgpu/`](webgpu) | The `webgpu` renderer: `navigator.gpu` over wgpu, the sample, the headless `webgpu-shot`, and the Wayland wallpaper host |
@@ -262,10 +262,13 @@ npm run test:render                                                      # the r
 - [`docs/WIDGETS.md`](docs/WIDGETS.md): things on the Mac's desktop: a three.js page without a window, built with `threert build macos`
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md): compatibility reports: how well a project and a client match on a device, and what to send when a title does not work
 - [`docs/STATS.md`](docs/STATS.md): rendering statistics on every device, what limits the frame rate, and quality that adapts to it
+- [`docs/EVERY-DEVICE.md`](docs/EVERY-DEVICE.md): how to write a three.js game so that consoles and small computers can run it too, with nothing in it for any of them
+- [`docs/PREPARE.md`](docs/PREPARE.md): a large still scene prepared once, its levels, its light and what can be seen, and each device's share of it
+- [`docs/SIMULATION.md`](docs/SIMULATION.md): what happens in a game as one module without a picture, the same in a browser and on a console, and how that is checked
 - [`docs/RUNTIME.md`](docs/RUNTIME.md): how scene code runs in the engine: setup, handlers, world handlers, frame scripts, physics
 - [`docs/MATERIAL_FUNCTIONS.md`](docs/MATERIAL_FUNCTIONS.md): a WGSL body on a material, run by the path tracer at every hit
 - [`docs/VOXEL.md`](docs/VOXEL.md): the voxel engine, measured on a destructible level
-- [`docs/PORTS.md`](docs/PORTS.md): a game written once for ThreeRT, and ports of it to devices the engine does not run on
+- [`docs/PORTS.md`](docs/PORTS.md): a game written once for ThreeRT, and ports of it to devices the engine does not run on, outside the game
 - [`docs/COMPARE.md`](docs/COMPARE.md): three.js at its strongest against ThreeRT, in frame rate and image quality
 - [`webgpu/HYBRID.md`](webgpu/HYBRID.md): ray-traced lighting for three.js `WebGPURenderer`, and its [status and reason values](docs/HYBRID-REFERENCE.md)
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the layers of the path tracer, its conventions and its surface BSDF
@@ -274,7 +277,7 @@ npm run test:render                                                      # the r
 
 ## Contributing
 
-Issues and pull requests are welcome. [`docs/WORKFLOW.md`](docs/WORKFLOW.md) covers how work lands: one PR per item, the merge gate by tier, and CI. PRs are squash-merged.
+Issues and pull requests are welcome. [`AGENTS.md`](AGENTS.md) has the rule that comes first, for people and coding agents: a game does not know its devices. [`docs/WORKFLOW.md`](docs/WORKFLOW.md) covers how work lands: one PR per item, the merge gate by tier, and CI. PRs are squash-merged.
 
 The project started inside another repository and was extracted on 2026-11-10; PR numbers #1 to #139 in the docs refer to that one.
 

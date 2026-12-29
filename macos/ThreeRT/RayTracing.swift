@@ -202,6 +202,9 @@ final class RayDevice: ObservableObject {
         return d.supportsFamily(.apple6) || (d.supportsRaytracing && d.supportsRaytracingFromRender)
     }
 
+    /// Whether it has units of its own for rays (A17 Pro, M3 and later).
+    static let hardware = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple9) ?? false
+
     /// The page's answer to the probe.
     func report(gpu name: String, rayQueries: Bool) {
         if !name.isEmpty, gpu != name { gpu = name }

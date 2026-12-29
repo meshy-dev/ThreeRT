@@ -618,6 +618,7 @@ pub(super) fn resolve_query_set(
     } else {
         state.raw_encoder.close_if_open()?;
         let insertion_point = state.raw_encoder.list.len();
+        state.raw_encoder.is_cut = true;
 
         state
             .deferred_query_set_resolves

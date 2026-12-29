@@ -11,15 +11,20 @@ ARCH := -mcpu=cell $(MACHDEP)
 WARN := -Wall -Wextra -Werror -Wno-unused-parameter
 HOST_FLAGS := $(WARN) -O2 -std=gnu11 $(ARCH) -fno-math-errno -fno-trapping-math -ffinite-math-only \
               -DHOST_APPID='"$(APPID)"' $(LIBPSL1GHT_INC)
-# The runtime's own warnings are upstream's business.
-TSN_FLAGS := -w -O2 -std=gnu11 -mcpu=cell -mminimal-toc -fno-math-errno -fno-trapping-math -DTSN2_CONSOLE \
+# The runtime's own warnings are upstream's business. An app has one table of addresses, with room for 8192: its numbers and
+# sums of addresses stay out of that.
+TSN_FLAGS := -w -O2 -std=gnu11 -mcpu=cell -mminimal-toc -mno-fp-in-toc -mno-sum-in-toc -fno-math-errno -fno-trapping-math -DTSN2_CONSOLE \
              -include $(AOT)/compat/console_compat.h -I$(AOT) -I$(RT) -I$(RT)/third_party/libregexp -I$(RT)/third_party/llhttp
 LIBS := $(LIBPSL1GHT_LIB) -lrsx -lgcm_sys -lio -lsysutil -lnet -lsysmodule -lrt -llv2 -lm
-SOURCES := main host shell gpu scene work trim trace
+SOURCES := main host shell gpu scene work streams trim trace
 OBJECTS := $(SOURCES:%=$(OUT)/%.o) $(OUT)/work.spu.o $(OUT)/rt.o $(OUT)/app.o $(OUT)/aot.o $(OUT)/libc.o
 
 all: $(OUT)/EBOOT.BIN
-$(OUT)/%.o: $(HERE)/%.c $(wildcard $(HERE)/*.h) $(AOT)/aot.h
+# The host has its title id inside, and with it where it reads its files.
+$(OUT)/appid: always
+	@echo '$(APPID)' | cmp -s - $@ || echo '$(APPID)' > $@
+.PHONY: always
+$(OUT)/%.o: $(HERE)/%.c $(wildcard $(HERE)/*.h) $(AOT)/aot.h $(OUT)/appid
 	$(CC) $(HOST_FLAGS) -c $< -o $@
 # The SPUs' program travels inside the executable.
 $(OUT)/work_spu.bin: $(HERE)/work.spu.c $(wildcard $(HERE)/*.h)

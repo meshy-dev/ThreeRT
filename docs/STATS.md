@@ -58,7 +58,8 @@ Beside `frame` there are `passes` (name, milliseconds, draws and size of each, t
 | --- | --- | --- |
 | macOS (Metal) | Every frame, from the command buffers | Yes |
 | Android (Vulkan) | One frame in eight, one in three below 40 fps | Yes |
-| Windows, iOS | Not yet tried | Not yet tried |
+| iOS (Metal) | Every frame, from the command buffers | Yes |
+| Windows | Not yet tried | Not yet tried |
 
 ### The judgement
 
@@ -92,6 +93,8 @@ const quality = ThreeRT.quality.declare({
   `rateRank` does the same for the frame rate: above, 30 frames a second are worth more than anybody in the street, and
   less than the last step of resolution.
 - **`needs`** is for what is decided before loading. The first level this device has the memory for is chosen, and stays.
+  `watts` beside it is the power each level takes at the game's rate. A phone has the memory for a scene made for a
+  desktop, and cools away 5 W. The host says what its device can spend (`boot.watts`). Without that, any level will do.
 - A step is only as good as its picture. Give up what is seen least first, and give the resolution few steps: a small
   picture enlarged is what everybody sees. When a device needs less than that, make its pixels cheaper (light baked into
   the vertices, no passes over the whole screen) instead of fewer.
@@ -105,15 +108,24 @@ the current levels, `quality.choose(axis, level)` lets the player decide, `quali
 
 1. It looks at 0.85 s at a time and waits while shaders are built or the page is in the background.
 2. **Too slow**: it lowers the steps with the lowest rank for the stage at fault. Close to the goal it takes one, far away
-   as many as it expects to need. When the next rank is that of the rate, the rate goes down.
+   as many as it expects to need. When the next rank is that of the rate, the rate goes down, unless 80 % of it is
+   reached: an even 30 is better than an uneven 40, and not better than 54.
 3. **It checks.** A step that did not help this stage is taken back and left alone for 20 s, then twice as long each time.
    What a step left of each stage's time is remembered for the next decision; seen once it counts half, since it may
    have been chance. When a stage's time changes by a quarter without a step, the load is another one, and what did not
    help before may be tried again. A step after which there are more triangles or draws than before says nothing: the
    player has walked somewhere else. It stays.
 4. **Room to spare**: the last sacrifice comes back first, if what is known of it says that it fits. For a higher rate it
-   may also lower what the game gives up before the rate.
-5. **Hot**: from thermal state 2 on it aims at 70 % of the time, before the system lowers the clocks.
+   may also lower what the game gives up before the rate. It does not go up while anything is missing that ranks after the
+   rate: a traced picture is whole at 30 before it is tried at 60. With time to spare a processor lowers its clock and takes longer
+   for the same work. So what was in time before the rate went down counts with the time it took then.
+   For the same reason a step without which the rate was held before is tried again after ten calm seconds, whatever the
+   times say, and taken back if it was too much: after 20 s, then twice as long each time. So is what the last run gave up.
+   A step that has to go again soon after it came back counts as too much as well. On a walk through a city the load comes
+   and goes, and without that the resolution would swing with it.
+5. **Hot**: from thermal state 2 on it aims at 70 % of the time, before the system lowers the clocks. Once it has given up
+   about a fifth of the work it stops, however long the frames take: a hot phone's GPU lowers its clock to fill the frame,
+   so by the time alone it would lose all there is to lose. What it lost to a passing load it gets back.
 
 Eight seconds after the last change the levels are saved with the game's data, together with what each step was seen to
 save. The next start begins there.

@@ -4,18 +4,17 @@ import { physicalSurface, physicalTypes } from "./physical.ts";
 import { footprintWGSL } from "./footprint.ts";
 
 // Read the actual WebGPU storage bindings, including changes made by
-// renderer.compute(). Three pads vec3 storage attributes to a vec4 stride.
+// renderer.compute(). The program knows the memory layout of an element.
 export function storageWGSL(count:number) {
   const indices=Array.from({length:count},(_,i)=>i);
   return /* wgsl */ `
 ${indices.map(i=>`@group(0) var<storage,read> rtWords${i}: array<u32>;`).join("\n")}
-fn rtStorage(m: Material, k: u32, index: u32, size: u32) -> vec4u {
+fn rtStorage(m: Material, k: u32, index: u32, stride: u32, offset: u32, size: u32) -> vec4u {
   var value = vec4u(0);
-  ${count ? `let stride = select(size,4u,size==3u);
-  switch u32(properties[u32(m.spill.w)].mp[2][k]) {
+  ${count ? `switch u32(properties[u32(m.spill.w)].mp[2u+(k>>2u)][k&3u]) {
     ${indices.map(i=>`case ${i}u: {
       if (index < arrayLength(&rtWords${i}) / stride) {
-        for (var j=0u; j<size; j++) { value[j]=rtWords${i}[index*stride+j]; }
+        for (var j=0u; j<size; j++) { value[j]=rtWords${i}[index*stride+offset+j]; }
       }
     }`).join("\n")}
     default: {}
@@ -37,7 +36,8 @@ export function surfaceMapMask(row: Float32Array, props: Float32Array) {
 }
 
 export const inputsWGSL = (
-  helpers: string, uv: boolean, physicalFlags: number, extra: boolean, particles: boolean, maps: number
+  helpers: string, uv: boolean, physicalFlags: number, extra: boolean, particles: boolean, maps: number, fades = false,
+  channels = false, sides = channels, tints = false
 ) => /* wgsl */ `
 @group(0) var<storage, read> triangles: array<vec4u>;
 
@@ -68,7 +68,7 @@ fn msample_cube(m: Material, slot: u32, direction: vec3f, level: f32) -> vec4f {
   return cubeAt(rtMapId(m,slot), direction, level);
 }
 ${extra ? "fn hitAttribute(i: MatIn, k: u32) -> vec4f { return readAttribute(i.object,i.tri,i.bary,i.inst,k); }" : "fn hitAttribute(i: MatIn, k: u32) -> vec4f { return vec4f(0); }"}
-// Vertex color is independent of explicitly declared attribute columns.
+${sides ? "fn attributePixel(i: MatIn, k: u32) -> mat2x2f { return columnPixel(i.object,i.tri,k); }\n" : ""}// Vertex color is independent of explicitly declared attribute columns.
 fn vertex_color(i: MatIn) -> vec3f { return i.custom.xyz; }
 // Per-invocation, updated at each committed hit. Reuse both transforms
 // already supplied by the hardware instead of uploading another object table.
@@ -76,17 +76,22 @@ var<private> rayModel: mat4x3f;
 var<private> rayFront: bool;
 var<private> rayInverse: mat4x3f;
 // The mesh's own normal between the vertices, before it is turned to the ray (unpack() has it 511 long).
-var<private> rayNormal: vec3f;
+var<private> rayNormal: vec3f;${tints ? `
+// The color of the instance or the object of a batch, with its opacity.
+var<private> rayTint: vec4f;` : ""}
 // Decals and coverage read other surfaces in between.
-struct HitState { model: mat4x3f, inverse: mat4x3f, normal: vec3f, front: bool, pixel: mat2x3f, uv: mat2x2f }
-fn hitState() -> HitState { return HitState(rayModel,rayInverse,rayNormal,rayFront,rayPixel,uvPixel); }
+struct HitState { model: mat4x3f, inverse: mat4x3f, normal: vec3f, front: bool, pixel: mat2x3f, uv: mat2x2f${sides ? ", sides: mat2x3f, face: vec3f" : ""}${tints ? ", tint: vec4f" : ""} }
+fn hitState() -> HitState { return HitState(rayModel,rayInverse,rayNormal,rayFront,rayPixel,uvPixel${sides ? ",uvSides,uvNormal" : ""}${tints ? ",rayTint" : ""}); }
 fn restoreHit(s: HitState) {
   rayModel = s.model;
   rayInverse = s.inverse;
   rayNormal = s.normal;
   rayFront = s.front;
   rayPixel = s.pixel;
-  uvPixel = s.uv;
+  uvPixel = s.uv;${sides ? `
+  uvSides = s.sides;
+  uvNormal = s.face;` : ""}${tints ? `
+  rayTint = s.tint;` : ""}
 }
 fn object_local_position(i: MatIn) -> vec3f { return rayInverse * vec4f(i.wp,1); }
 fn object_local_normal(i: MatIn) -> vec3f { return rayNormal / 511.0; }
@@ -108,9 +113,19 @@ fn unpack(packed: u32) -> vec3f {
   return vec3f((vec3u(packed) >> vec3u(0,10,20)) & vec3u(1023)) - vec3f(511);
 }
 
-fn oriented(g: vec3f, d: vec3f) -> vec3f {
-  let l = dot(g,g);
-  return select(-d, faceForward(g * inverseSqrt(max(l,1e-18)), d, g), l > 1e-18 && l < 1e30);
+// A normal for the side of a triangle that a ray sees. "face" is the triangle's own: near an outline a shading normal can
+// point away from the ray, as it does in front of the camera.
+fn turned(normal: vec3f, face: vec3f, d: vec3f) -> vec3f {
+  let l = dot(normal,normal);
+  return select(-d, faceForward(normal * inverseSqrt(max(l,1e-18)), d, face), l > 1e-18 && l < 1e30);
+}
+fn oriented(face: vec3f, d: vec3f) -> vec3f { return turned(face, face, d); }
+fn flatShaded(row: MaterialRow) -> bool { return row.geometry.y > 0.5 && row.optics.z >= 0.0; }
+fn fromBehind(i: MatIn) -> bool { return dot(object_normal_matrix(i)*rayNormal, i.n) < 0.0; }
+// The normal of a map in tangent space. From behind, Three.js turns the frame of a smooth surface and the scale of a flat one.
+fn mappedNormal(i: MatIn, row: MaterialRow, tn: vec3f) -> vec3f {
+  let xy = tn.xy * select(1.0,-1.0,flatShaded(row) && fromBehind(i));
+  return unitOr(i.t*xy.x + i.b*xy.y + i.n*tn.z, i.n);
 }
 
 ${physicalTypes}
@@ -123,23 +138,18 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
   let rough = row.geometry.z${maps & roughMap ? " * rg.g" : ""};
   let metal = row.albedo.w${maps & metalMap ? (maps & distinctMaps ? " * mapAt(row.maps.w, coords, true).b" : " * rg.b") : ""};
   var normal = i.n;
-  ${maps & normalMap ? `if (m.detail.z > 0.0 && row.optics.x >= 0.0) {
+  ${maps & normalMap ? `if (m.detail.z > 0.0 && !isMarked(row.optics.x)) {
     let tn = 2.0 * mapAt(m.detail.z, coords, true).rgb - 1.0;
-    normal = select(tangent_normal(i, tn * vec3f(m.detail.xy,1.0)),
-      oriented(object_normal_matrix(i)*tn, -i.view), m.filmMaps.w > 0.0);
+    normal = select(mappedNormal(i, row, tn * vec3f(m.detail.xy,1.0)),
+      unitOr(object_normal_matrix(i)*tn * select(1.0,-1.0,fromBehind(i)), i.n), m.filmMaps.w > 0.0);
   }` : ""}
   var base = MatOut(row.albedo.xyz * color.rgb, rough, metal, m.detail.w, false,
     row.emission.xyz * select(emissive.rgb, color.rgb, row.geometry.w > 0.5), normal, color.a);
-  ${physicalSurface(physicalFlags)}
+  ${physicalSurface(physicalFlags, fades)}
   var coat = m.coat.xy;
   ${maps & coatMap ? "if (m.coat.z > 0.0) { coat.x *= mapAt(m.coat.z,coords,true).r; }" : ""}
   ${maps & coatRoughMap ? "if (m.coat.w > 0.0) { coat.y *= mapAt(m.coat.w,coords,true).g; }" : ""}
-  var localEnv = vec4f(0);
-  if (m.coverage.w < 0.0) {
-    let d = reflect(-i.view, base.normal);
-    localEnv = vec4f(cubeAt(m.coverage.w, vec3f(-d.x, d.yz), 0.0).rgb, 1);
-  }
-  return HitMaterial(base, saturate(coat), localEnv, fx);
+  return HitMaterial(base, saturate(coat), vec4f(0), fx);
 }
 struct ShadedHit { input: MatIn, row: MaterialRow, uv: vec2f }
 
@@ -147,15 +157,16 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   uvPixel = mat2x2f();
   var row = hit.row;
   var primitive = hit.triangle;${particles ? readParticle + /* wgsl */ `
-  if (row.inputs.x < 0.0) { primitive = hit.triangle % u32(row.inputs.z); }` : ""}
+  if (isMarked(row.inputs.x)) { primitive = hit.triangle % u32(row.inputs.z); }` : ""}
   let colored = row.optics.y < 0.0;
   let record = hit.copyOffset + primitive;
-  let tri = triangles[u32(row.geometry.x) + record];
+  let tri = triangles[placeOf(row.geometry.x) + record];
   let interpolated = unpack(tri.x) * (1.0-b.x-b.y) + unpack(tri.y)*b.x + unpack(tri.z)*b.y;
   rayNormal = interpolated;
   let frame = transpose(rayInverse);
-  let ng = oriented((frame * unpack(tri.w)).xyz, d);
-  let n = select(oriented((frame * interpolated).xyz, d), ng, row.geometry.y > 0.5 && row.optics.z >= 0.0);
+  let face = (frame * unpack(tri.w)).xyz;
+  let ng = oriented(face, d);
+  let n = select(turned((frame * interpolated).xyz, face, d), ng, flatShaded(row));
   var i: MatIn;
   i.wp = p;
   i.op = rayModel[3];
@@ -167,12 +178,12 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   i.power = 1.0;
   i.bary = b;
   i.inst = hit.instance;
-  i.object = u32(row.inputs.x);
+  i.object = select(placeOf(row.inputs.x), 0u, isMarked(row.inputs.x));
   i.tri = u32(row.inputs.y) + primitive;
   ${particles ? /* wgsl */ `
-  if (row.inputs.x < 0.0) {
+  if (isMarked(row.inputs.x)) {
     let copy = hit.triangle / u32(row.inputs.z);
-    let address = u32(-1.0-row.inputs.x) + copy*(u32(row.inputs.y) >> 3u);
+    let address = placeOf(row.inputs.x) + copy*(u32(row.inputs.y) >> 3u);
     let center = triangles[address];
     i.op = bitcast<vec3f>(center.xyz);
     i.object = address+1u;
@@ -180,12 +191,18 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
     i.tri = primitive;
     i.power = 1e20;
   }` : ""}
-  setChannels(row,primitive,b);
-  i.custom = vec4f(1);
+  setChannels(row,primitive,b);${sides ? `
+  let way = d / min(dot(d,ng),-0.02);
+  uvSides = mat2x3f(rayInverse*vec4f(rayPixel[0] - way*dot(ng,rayPixel[0]),0), rayInverse*vec4f(rayPixel[1] - way*dot(ng,rayPixel[1]),0));
+  uvNormal = normalize(unpack(tri.w));
+  uvSize = -1.0;` : ""}
+  i.custom = vec4f(1);${tints ? `
+  // The colors of the vertices come on top of it below.
+  rayTint = vec4f(select(row.albedo.xyz, row.emission.xyz, row.geometry.w > 0.5), ${fades ? "instanceOpacity(row)" : "1.0"});` : ""}
   ${uv ? `
-  let textured = row.optics.x >= 0.0;
-  var corner = u32(select(-1.0-row.optics.x, row.optics.x, textured)) +
-    record * (select(1u, 2u, colored && textured) + ((u32(row.inputs.w)>>7u)&1u));
+  let textured = !isMarked(row.optics.x);
+  var corner = placeOf(row.optics.x) +
+    record * (2u*u32(textured) + u32(colored) + ((u32(row.inputs.w)>>7u)&1u));
   if (colored) {
     let packed = corners[corner];
     let tint = (unpack4x8unorm(packed.x).xyz * (1.0-b.x-b.y) +
@@ -197,27 +214,31 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
     corner += 1u;
   }
   if (textured) {
-    let attr = corners[corner];
-    let st = unpack2x16float(attr.x) * (1.0-b.x-b.y) + unpack2x16float(attr.y)*b.x + unpack2x16float(attr.z)*b.y;
-    i.uv = vec2f(st.x,1.0-st.y);
+    let st = surfaceUV(corner, vec3f(1.0-b.x-b.y,b));
+    i.uv = vec2f(st.at.x,1.0-st.at.y);
     // The record has the direction of u in object space as an octahedron, and which way v goes from there.
-    let oct = vec2f((vec2u(attr.w) >> vec2u(0,8)) & vec2u(255)) / 127.0 - 1.0;
+    let oct = vec2f((vec2u(st.word) >> vec2u(0,8)) & vec2u(255)) / 127.0 - 1.0;
     let fold = max(abs(oct.x)+abs(oct.y)-1.0, 0.0);
     let along = normalize(vec3f(oct - select(vec2f(-fold),vec2f(fold),oct >= vec2f(0)), 1.0-abs(oct.x)-abs(oct.y)));
-    let t = rayModel * vec4f(along,0);
-    let orth = t - n * dot(n,t);
-    let det = dot(cross(rayModel[0],rayModel[1]),rayModel[2]);
-    let signUv = select(1.0,-1.0,(attr.w & 0x40000000u) != 0u);
-    i.t = select(basis(n)[0], normalize(orth), dot(orth,orth) > 1e-12);
-    i.b = cross(n,i.t) * signUv * sign(det);
+    let across = cross(normalize(unpack(tri.w)),along) * select(1.0,-1.0,(st.word & 0x40000000u) != 0u);
+    let density = uvDensity(st.word);
+    // How fast u and v change in the world.
+    let slopes = mat2x3f((frame*along).xyz*density.x, (frame*across).xyz*density.y);
     // The pixel lies on the surface where the ray takes it, longer at a flat angle. (An edge-on one has an end.)
     let slide = d / min(dot(d,ng),-0.02);
-    let axes = mat2x3f(along, cross(normalize(unpack(tri.w)),along)*signUv);
-    let density = uvDensity(attr.w);
-    uvPixel = mat2x2f((rayInverse*vec4f(rayPixel[0] - slide*dot(ng,rayPixel[0]),0))*axes*density,
-      (rayInverse*vec4f(rayPixel[1] - slide*dot(ng,rayPixel[1]),0))*axes*density);
+    uvPixel = mat2x2f((rayPixel[0] - slide*dot(ng,rayPixel[0]))*slopes, (rayPixel[1] - slide*dot(ng,rayPixel[1]))*slopes);
+    // The frame of Three.js: where a texture is stretched along one axis, its normals lean less that way. Without "uv" both
+    // are zero, and normal maps do nothing. The tangents of a mesh have the same length.
+    let even = (st.word >> 31u) != 0u;
+    let u = select(slopes[0], normalize(rayModel*vec4f(along,0)), even);
+    let v = select(slopes[1], normalize(rayModel*vec4f(across,0)), even);
+    let x = u*dot(n,ng) - ng*dot(n,u);
+    let y = v*dot(n,ng) - ng*dot(n,v);
+    let unit = select(1.0,-1.0,dot(face,d) > 0.0 && !flatShaded(row)) * inverseSqrt(max(1e-30,max(dot(x,x),dot(y,y))));
+    i.t = x * unit;
+    i.b = y * unit;
   }` : ""}
-  let coords = select(vec2f(0), vec2f(i.uv.x,1.0-i.uv.y), row.optics.x >= 0.0);
+  let coords = select(vec2f(i.uv.x,1.0-i.uv.y), vec2f(0), isMarked(row.optics.x));
   return ShadedHit(i,row,coords);
 }
 

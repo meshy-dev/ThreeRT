@@ -24,20 +24,21 @@ test("format 1 can run with only the original hybrid object, without a preset vo
   const game = packageHybrid({
     quality: "high", raySampling: "sobol", renderScale: 0.75, upscaler: "temporal",
     reflectionSamples: 4, diffuseBounces: 1, targetFps: 60, maxRenderPixels: 900000,
-    shadowRayScale: 1, diffuseRayScale: 0.5, reflectionRayScale: 1, nearLights: true,
+    shadowRayScale: 1, diffuseRayScale: 0.5, reflectionRayScale: 1, nearLights: true, volumetricFog: true,
   });
   assert.deepEqual(game.hybrid, {
-    renderScale: 0.75, rayScale: 0.5, shadowSamples: 4, aoSamples: 0, diffuseSamples: 4,
+    renderScale: 0.75, rayScale: 0.5, shadowSamples: 1, aoSamples: 0, diffuseSamples: 4,
     reflectionSamples: 4, reflectionBounces: 1, diffuseBounces: 1, maxTransparentLayers: 8,
     maxTransmissionCrossings: 8, upscaler: "auto", raySampling: "sobol",
   });
   assert.deepEqual(game.hybridV2, {
     targetFps: 60, maxRenderPixels: 900000, shadowRayScale: 1, diffuseRayScale: 0.5,
-    reflectionRayScale: 1, nearLights: true, upscaler: "temporal",
+    reflectionRayScale: 1, nearLights: true, volumetricFog: true, upscaler: "temporal",
   });
   assert.deepEqual(readPackageHybrid({hybrid: game.hybrid}), game.hybrid);
   assert.deepEqual(readPackageHybrid(game), {...game.hybrid, ...game.hybridV2});
   assert.deepEqual(packageHybrid({effects: "world"}), {hybrid: {effects: "world"}});
+  assert.deepEqual(packageHybrid({effects: "reflections"}), {hybrid: {}, hybridV2: {effects: "reflections"}});
 });
 
 test("the format-1 writer never exposes a new enum to a released reader", () => {

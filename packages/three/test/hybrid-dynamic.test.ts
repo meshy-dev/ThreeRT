@@ -6,7 +6,7 @@ import { compileNodeMaterial } from "../src/tsl.ts";
 import { blendLayer, drawSections, geometryIssue, materialIssue, PositionGroups, sectionPacket, type DrawSection } from "../src/hybrid/scene/sections.ts";
 import { DeformationPass, deformationIssue } from "../src/hybrid/scene/deform.ts";
 import { DeformationInputs } from "../src/hybrid/scene/deform-inputs.ts";
-import { effectSettings, RayEffects } from "../src/hybrid/scene/effects.ts";
+import { RayEffects } from "../src/hybrid/scene/effects.ts";
 import { MeshPose, meshPose, poseWords } from "../src/hybrid/scene/pose.ts";
 import { MotionTable } from "../src/hybrid/view/motion.ts";
 
@@ -213,6 +213,7 @@ test("GPU mesh poses accept standard skinning and morph streams within the devic
 test("hybrid vertex inputs are distinct from path skinning inputs and object values use the actual mesh", () => {
   const m = new T.MeshStandardNodeMaterial();
   const height = new T.DataTexture(new Uint8Array([255,255,255,255]),1,1);
+  height.magFilter = height.minFilter = T.LinearFilter;
   let calls = 0;
   const scale = uniform(0).onObjectUpdate(({object}) => {
     calls++;
@@ -223,7 +224,7 @@ test("hybrid vertex inputs are distinct from path skinning inputs and object val
   assert.ok(r.vertex);
   assert.equal(r.vertex.perObject,true);
   assert.equal(calls,0);
-  assert.deepEqual(r.vertex.textures,[height]);
+  assert.deepEqual(r.vertex.resources!.map(({name,node}) => [name,node.value]),[["vertexMap0",height],["vertexSampler0",height]]);
   assert.match(r.vertex.code,/vert\.id/);
   assert.match(r.vertex.code,/textureSampleLevel/);
   const o = new T.Mesh(new T.PlaneGeometry(),m);
@@ -231,12 +232,10 @@ test("hybrid vertex inputs are distinct from path skinning inputs and object val
   assert.equal(r.vertex.params({renderer:null,scene:null,camera:null,object:o,material:m,time:0})[0],0.25);
   assert.equal(calls,1);
   assert.equal(compileNodeMaterial(m).vertex,null);
-  const target = new T.RenderTarget(1,1);
-  m.positionNode = positionGeometry.add(texture(target.texture,uv()).xyz);
+  m.positionNode = positionGeometry.add(texture(new T.VideoTexture({} as HTMLVideoElement),uv()).xyz);
   const fallback = compileNodeMaterial(m,{hybrid:{}});
   assert.equal(fallback.vertex,null);
-  assert.ok(fallback.dropped.some(s=>s.slot === "positionNode" && s.needs.some(n=>n.includes("texture"))));
-  target.dispose();
+  assert.ok(fallback.dropped.some(s=>s.slot === "positionNode" && s.needs.some(n=>n.includes("video"))));
 });
 
 test("independent deformations split by source material and retain stable draw keys", () => {
@@ -290,31 +289,6 @@ test("ordinary alpha is a ray candidate per section and additive emission must o
   glass.depthTest = false;
   glass.blending = T.NormalBlending;
   assert.equal(blendLayer(mesh,glass),undefined);
-});
-
-test("sprite centers, camera rotation, screen scaling and source material identity survive projection", () => {
-  const c = new T.PerspectiveCamera(40,1,0.1,50);
-  c.position.z=4;
-  c.rotation.z=Math.PI/2;
-  const sprite=new T.Sprite(new T.SpriteMaterial({rotation:Math.PI/2,sizeAttenuation:false}));
-  sprite.center.set(0,1);
-  sprite.scale.set(2,1,1);
-  sprite.updateMatrixWorld(true);
-  const fx=new RayEffects();
-  fx.begin(c,512);
-  assert.equal(effectSettings(sprite,sprite.material),undefined);
-  sprite.material.userData.threeRTEffect = true;
-  assert.deepEqual(effectSettings(sprite,sprite.material),{});
-  const quad=fx.add(sprite,sprite.material,{});
-  assert.ok(quad instanceof T.InstancedMesh);
-  assert.equal(quad.material,sprite.material);
-  assert.equal(sprite.parent,null);
-  const mat=new T.Matrix4();
-  quad.getMatrixAt(0,mat);
-  const center=new T.Vector3().setFromMatrixPosition(mat);
-  assert.ok(center.distanceTo(new T.Vector3(-4,2,0)) < 1e-6);
-  assert.deepEqual(new T.Vector3().setFromMatrixScale(mat).toArray(),[8,4,1]);
-  fx.dispose();
 });
 
 test("point proxies select indexed draw ranges, carry alpha, and default to one projected pixel", () => {
@@ -420,11 +394,10 @@ test("deformed meshes share only matching rest streams and reupload every edited
   const usage=Object.getOwnPropertyDescriptor(globalThis,"GPUBufferUsage");
   if(!usage) Object.defineProperty(globalThis,"GPUBufferUsage",{value:{STORAGE:1,COPY_DST:2},configurable:true});
   try {
-    const inputs=new DeformationInputs(true), g=new T.PlaneGeometry();
+    const inputs=new DeformationInputs(), g=new T.PlaneGeometry();
     const a=g.attributes.position,b=g.attributes.normal;
     inputs.begin(1);
     const first=inputs.rest(device,g,[a,b]), faces=inputs.faces(device,g.index,g.index!.count);
-    assert.equal(first.magnitude,1);
     for(let i=0;i<50;i++) {
       assert.equal(inputs.rest(device,g,[a,b]),first);
       assert.equal(inputs.faces(device,g.index,g.index!.count),faces);
@@ -437,7 +410,6 @@ test("deformed meshes share only matching rest streams and reupload every edited
     inputs.begin(2);
     a.setX(0,-42);
     assert.equal(inputs.rest(device,g,[a,b]).changed,1);
-    assert.equal(first.magnitude,1); // No upload before needsUpdate.
     assert.equal(inputs.faces(device,g.index,6).changed,1);
     assert.equal(inputs.bytes,0);
     a.needsUpdate=true;
@@ -445,7 +417,6 @@ test("deformed meshes share only matching rest streams and reupload every edited
     inputs.begin(3);
     assert.ok(freed.has(other.buffer));
     assert.equal(inputs.rest(device,g,[a,b]).changed,3);
-    assert.equal(first.magnitude,42);
     assert.equal(inputs.faces(device,g.index,6).changed,3);
     assert.equal(inputs.bytes,first.buffer.size+faces.buffer.size);
     const replacement=a.clone();
@@ -457,7 +428,6 @@ test("deformed meshes share only matching rest streams and reupload every edited
     replacement.setX(0,NaN);
     inputs.begin(5);
     assert.equal(inputs.rest(device,g,[a,b]).changed,5);
-    assert.ok(Number.isNaN(changed.magnitude));
     assert.equal(inputs.rest(device,g,[a,b]).buffer,changed.buffer);
     assert.equal(inputs.bytes,first.buffer.size);
     inputs.dispose();

@@ -433,10 +433,11 @@ fn run_headless(o: Opts) -> i32 {
             break 3;
         }
         rt::drain();
+        jsc::chores(c);
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));
-            call_rt(c, "timers", now);
+            rt::run_timers(c, now).unwrap_or_else(|e| eprintln!("[js] {e}"));
         }
         if WANT_FRAME.with(|w| w.get()) && now >= next_frame {
             WANT_FRAME.with(|w| w.set(false));
@@ -648,7 +649,7 @@ impl ApplicationHandler for WindowApp {
                 let now = rt::page_now();
                 if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
                     WAKE_AT.with(|w| w.set(f64::INFINITY));
-                    call_rt(c, "timers", now);
+                    rt::run_timers(c, now).unwrap_or_else(|e| eprintln!("[js] {e}"));
                 }
                 if WANT_FRAME.with(|w| w.get()) {
                     WANT_FRAME.with(|w| w.set(false));
@@ -689,10 +690,11 @@ impl ApplicationHandler for WindowApp {
         let (Some(win), Some(cx)) = (&self.window, &self.cx) else { return };
         rt::drain();
         let c = cx.ctx();
+        jsc::chores(c);
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));
-            call_rt(c, "timers", now);
+            rt::run_timers(c, now).unwrap_or_else(|e| eprintln!("[js] {e}"));
         }
         if WANT_FRAME.with(|w| w.get()) {
             win.request_redraw();
@@ -718,6 +720,7 @@ impl ApplicationHandler for WindowApp {
 }
 
 fn main() {
+    jsc::limit_heap();
     let o = parse_opts();
     if !o.windowed {
         std::process::exit(run_headless(o));

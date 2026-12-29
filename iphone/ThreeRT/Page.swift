@@ -1,6 +1,7 @@
 import Combine
 import GameController
 import QuartzCore
+import SwiftUI
 import UIKit
 import WebKit
 
@@ -106,7 +107,13 @@ private final class Engine: NSObject {
         link.add(to: .current, forMode: .common)
         link.isPaused = paused
         self.link = link
+        thermal()
         if paused { _ = check(threert_visible(false)) }
+    }
+
+    /// How hot the phone is: the quality controller gives up some of the picture before iOS lowers the clocks.
+    func thermal() {
+        event(json(["type": "stats", "thermal": ProcessInfo.processInfo.thermalState.rawValue, "refresh": 60]))
     }
 
     /// Closes the native page and gives the layer back to the main thread.
@@ -129,6 +136,8 @@ private final class Engine: NSObject {
         }
         var presented = false
         let begin = CACurrentMediaTime()
+        // What the processor saves is the GPU's: the phone has one budget for both.
+        if let link { threert_pace(link.targetTimestamp - link.timestamp) }
         guard check(threert_frame(&presented)) else { return }
         frames += 1
         if presented { shown += 1 }
@@ -239,6 +248,15 @@ private final class Engine: NSObject {
             main { _ in RayDevice.shared.report(gpu: name, rayQueries: rays) }
         case "compatibility":
             main { _ in Reports.shared.page(m) }
+        case "stats":
+            // The records a measuring run asked for (THREERT_STATS_LOG), and the answer to a question (Hooks).
+            if let line = m["log"] as? String { StatsLog.write(Data(line.utf8)) }
+            if let value = m["value"], let line = try? JSONSerialization.data(withJSONObject: value) { StatsLog.write(line) }
+        case "frameRate":
+            // The rate the quality controller settled on: an even 30 instead of anything between 30 and 60.
+            if let fps = (m["fps"] as? NSNumber)?.floatValue, fps > 0 {
+                link?.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, fps), maximum: fps < 60 ? fps : 60, preferred: min(fps, 60))
+            }
         case "diagnostic":
             guard diagnostic else { return }
             NSLog("ThreeRT diagnostic: %@", text)
@@ -310,6 +328,27 @@ final class PlayerView: UIView {
     }
 }
 
+/// The page's UIKit view in SwiftUI.
+struct PageHost: UIViewRepresentable {
+    let view: PlayerView
+    func makeUIView(context: Context) -> UIView {
+        let box = UIView()
+        // Clear: before the first frame the loading card behind shows through the page's view.
+        box.backgroundColor = .clear
+        view.frame = box.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        box.addSubview(view)
+        return box
+    }
+    func updateUIView(_ box: UIView, context: Context) {
+        guard view.superview !== box else { return }
+        box.subviews.forEach { $0.removeFromSuperview() }
+        view.frame = box.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        box.addSubview(view)
+    }
+}
+
 /// The HUD's web view: transparent, never scrolls or zooms, no callouts.
 final class HUDView: WKWebView {
     override init(frame: CGRect, configuration: WKWebViewConfiguration) {
@@ -329,6 +368,38 @@ final class HUDView: WKWebView {
     }
     required init?(coder: NSCoder) { fatalError() }
     override var safeAreaInsets: UIEdgeInsets { .zero }
+}
+
+/// Pictures and fonts of the HUD in an app that carries its game: a web view asks for https addresses itself, and nobody
+/// answers at this one. So the HUD gets another scheme for them.
+final class CarriedFiles: NSObject, WKURLSchemeHandler {
+    static let scheme = "threert-game"
+    private let resources: Resources
+    private var next = 0, open: [ObjectIdentifier: Int] = [:]
+    init(_ resources: Resources) { self.resources = resources }
+
+    /// What the page sent for the HUD, with the addresses of its files in this scheme.
+    static func point(_ message: String, _ page: URL) -> String {
+        guard let host = page.host else { return message }
+        return message.replacingOccurrences(of: "https://\(host)/", with: "\(scheme)://\(host)/")
+    }
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let asked = task.request.url, var parts = URLComponents(url: asked, resolvingAgainstBaseURL: true) else { return task.didFailWithError(URLError(.badURL)) }
+        parts.scheme = "https"
+        next += 1
+        let id = -next, key = ObjectIdentifier(task)
+        open[key] = id
+        resources.fetch(id: id, method: "GET", url: parts.url?.absoluteString ?? "") { [weak self] event, data in
+            guard let self, self.open[key] == id else { return }
+            self.open[key] = nil
+            guard let data, event["status"] as? Int == 200 else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
+            task.didReceive(URLResponse(url: asked, mimeType: event["mime"] as? String, expectedContentLength: data.count, textEncodingName: nil))
+            task.didReceive(data)
+            task.didFinish()
+        }
+    }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { open[ObjectIdentifier(task)] = nil }
 }
 
 /// The running title: its views, files and input. Main thread only; the page itself runs on PageThread (Engine).
@@ -439,7 +510,9 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         guard let view, let launch, !failed else { return }
         let box = view.box
         let scale = view.window?.screen.scale ?? view.traitCollection.displayScale
-        let cap = Preferences.shared.resolution(for: launch)
+        // Until the page has said whether it traces, what the person chose stands for it.
+        let traced = launch.renderer == "hybrid" && rayTracingWanted && RayDevice.hardware && (!state.rayReported || state.rayTracingAvailable)
+        let cap = Preferences.shared.resolution(for: launch, traced: traced)
         let height = min(CGFloat(cap), (box.height * max(scale, 1)).rounded())
         let size = CGSize(width: (height * 16 / 9).rounded(), height: height)
         guard size.width >= 16, size != drawable else { return }
@@ -495,6 +568,14 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         ]
         if hybrid { boot["rayTracing"] = rayTracingWanted }
         if diagnostic { boot["diagnostic"] = true }
+        // What it can cool away without a fan, with the display on: a game chooses the scene it loads by it (docs/STATS.md).
+        boot["watts"] = UIDevice.current.userInterfaceIdiom == .pad ? 8 : 5
+        // The rendering statistics (docs/STATS.md): the panel, and what a measuring run sets.
+        var stats = (ProcessInfo.processInfo.environment["THREERT_STATS"].flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]) ?? [:]
+        if stats["shown"] == nil { stats["shown"] = false }
+        boot["stats"] = stats
+        // Settings of the rays for a measuring run, in place of the game's own (THREERT_TRACING, Hooks.swift).
+        if let tracing = ProcessInfo.processInfo.environment["THREERT_TRACING"].flatMap({ try? JSONSerialization.jsonObject(with: Data($0.utf8)) }) { boot["tracingTrial"] = tracing }
         boot["client"] = ClientFacts.json
         boot["package"] = launch.package
         // First, what the page's GPU is and whether it traces (Settings' capability line).
@@ -667,6 +748,7 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         // Before the first report the page opens with the preference; without ray queries there is nothing to switch.
         if state.rayReported, state.rayTracingAvailable, state.rayTracing != on { state.rayAsk(on) }
         send(["type": "rayTracing", "enabled": on])
+        layout()
     }
 
     // ---- HUD: the page's CSS overlay, drawn by WebKit (android/runtime/hud.ts) ----------
@@ -689,12 +771,13 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 document.documentElement.appendChild(s);})();
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             config.userContentController = content
+            if !Blobs.carried.isEmpty, let resources { config.setURLSchemeHandler(CarriedFiles(resources), forURLScheme: CarriedFiles.scheme) }
             let web = HUDView(frame: view.box, configuration: config)
             web.navigationDelegate = self
             view.hud = web
             let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             let html = "<html><head><meta name='viewport' content='width=960,user-scalable=no'>"
-                + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src https: data: blob:; style-src 'unsafe-inline' https:; font-src https: data:; script-src 'nonce-\(nonce)'; base-uri 'none'\">"
+                + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src https: \(CarriedFiles.scheme): data: blob:; style-src 'unsafe-inline' https:; font-src https: \(CarriedFiles.scheme): data:; script-src 'nonce-\(nonce)'; base-uri 'none'\">"
                 + "<style>html,body{margin:0;background:transparent}</style>"
                 + "</head><body><script nonce='\(nonce)'>\(hud)</script></body></html>"
             HUDView.rules(for: launch.scope) { rules in
@@ -704,7 +787,7 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             return
         }
         guard hudReady, let hud = view.hud else { return }
-        hud.evaluateJavaScript("window.applyHUD(\(raw))", completionHandler: nil)
+        hud.evaluateJavaScript("window.applyHUD(\(Blobs.carried.isEmpty ? raw : CarriedFiles.point(raw, launch.url)))", completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -761,6 +844,10 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.controllers() })
         observers.append(center.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.controllers() })
+        observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let engine = self?.engine else { return }
+            PageThread.shared.post { engine.thermal() }
+        })
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.setBackground(true) })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in self?.setBackground(false) })
         // Control Center, a call, the app switcher: let go of what the fingers and the controller were holding.

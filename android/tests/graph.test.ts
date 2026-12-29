@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { moduleLoader, applyPlan } from '../runtime/modules.ts';
+import { moduleBody, moduleLoader, applyPlan, PARAMETERS } from '../runtime/modules.ts';
 import { planGraph } from '../tools/graph.ts';
 
 const origin = 'https://example.org';
@@ -22,13 +22,14 @@ function fixture(files: Record<string, string>, map = '') {
     return bytes;
   };
   const plan = () => planGraph(map, entry, 'main.js', fetch);
+  const open = (modules: Awaited<ReturnType<typeof plan>>) => moduleLoader(entry, modules, async (url, digest) => (await fetch(url, digest)).toString());
   const run = async () => {
     const modules = await plan();
     reads.length = 0;
-    const load = moduleLoader(entry, modules, async (url, digest) => (await fetch(url, digest)).toString());
+    const load = open(modules);
     return { load, modules, main: await load('main.js') as any };
   };
-  return { reads, plan, run };
+  return { files, reads, plan, open, run };
 }
 
 test('cross-directory imports pin shared modules once and instrument the renderer owner', async () => {
@@ -59,6 +60,24 @@ test('cross-directory imports pin shared modules once and instrument the rendere
   await assert.rejects(load('https://elsewhere.org/shared/three/r.js'), /Unknown module/);
   await assert.rejects(load('/shared/pkg/extra.js?rev=2'), /Unknown module/);
   assert.equal(f.reads.length, 4);
+});
+
+test('a host with compiled modules is asked for each body, and its refusal is the error', async () => {
+  const f = fixture({ '/games/demo/main.js': 'import { two } from "./two.js"; export const four = two + two;', '/games/demo/two.js': renderer + 'export const two = 2;' });
+  const modules = await f.plan(), asked: string[] = [];
+  const bodies = new Map<string, string>(Object.entries(modules).map(([name, plan]) => [moduleBody(f.files['/games/demo/' + name], plan), name]));
+  const g = globalThis as any;
+  g.__native = { sys: { compiled(body: string, name: string) {
+    asked.push(name);
+    if (bodies.get(body) !== name) throw Error(name + ' is not part of this build');
+    return new Function(...PARAMETERS, body);
+  } } };
+  try {
+    assert.equal((await f.open(modules)('main.js') as any).four, 4);
+    assert.deepEqual(asked.sort(), ['main.js', 'two.js']);
+    bodies.clear();
+    await assert.rejects(f.open(modules)('main.js'), /is not part of this build/);
+  } finally { delete g.__native; }
 });
 
 test('a sibling renderer determines the light, async readback and PMREM path', async () => {

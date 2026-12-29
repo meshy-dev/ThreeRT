@@ -194,7 +194,7 @@ function compileTerms(node: Analytic) {
       inputs.push({ color: data.lightColor, direction: cameraWorldMatrix.transformDirection(data.lightDirection) });
     },
   });
-  const result = node.setup(limited({ context, lightsNode }) as unknown as T.NodeBuilder);
+  const result = node.setup(limited({ context, lightsNode, isRayTraced: true }) as unknown as T.NodeBuilder);
   if (result != null) return;
   const terms: Term[] = [];
   for (const { color, direction } of inputs) {

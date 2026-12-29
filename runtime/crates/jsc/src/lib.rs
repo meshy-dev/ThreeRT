@@ -4,7 +4,8 @@
 //! with macOS/iOS at zero disk cost with full Apple ARM64 JIT tiers.
 //! With `--features v8` it exposes the same handle/context API over V8 (`v8` crate) for Windows
 //! and Linux A/B validation and deployment.
-#[cfg(all(feature = "jsc", not(feature = "v8")))]
+//! With `--features tsn` the same API runs a page that was compiled to machine code before (see `tsn_backend.rs`).
+#[cfg(all(feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
 pub use pocket_guest_jsc::jsc::*;
 
 #[cfg(feature = "v8")]
@@ -14,11 +15,18 @@ pub use v8_backend::*;
 #[cfg(feature = "v8")]
 pub use v8;
 
-#[cfg(not(any(feature = "jsc", feature = "v8")))]
-compile_error!("threert-jsc requires either the `jsc` or `v8` feature");
+#[cfg(feature = "tsn")]
+mod tsn_backend;
+#[cfg(feature = "tsn")]
+pub use tsn_backend::*;
+
+#[cfg(not(any(feature = "jsc", feature = "v8", feature = "tsn")))]
+compile_error!("threert-jsc requires the `jsc`, `v8` or `tsn` feature");
+#[cfg(all(feature = "v8", feature = "tsn"))]
+compile_error!("threert-jsc has one engine: `v8` or `tsn`");
 
 /// An ArrayBuffer that takes `bytes` over (freed by the engine's collector): no copy.
-#[cfg(all(feature = "jsc", not(feature = "v8")))]
+#[cfg(all(feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
 pub fn array_buffer(c: Ctx, bytes: Vec<u8>) -> Value {
     use std::ffi::c_void;
     unsafe extern "C" fn free(bytes: *mut c_void, len: *mut c_void) {
@@ -37,15 +45,78 @@ pub fn array_buffer(c: Ctx, bytes: Vec<u8>) -> Value {
     Value(o)
 }
 
-#[cfg(feature = "v8")]
+#[cfg(any(feature = "v8", feature = "tsn"))]
 pub fn array_buffer(c: Ctx, bytes: Vec<u8>) -> Value {
     c.array_buffer(bytes)
 }
 
-/// Has what the page dropped collected. On Windows it is gone when this returns: JavaScriptCore frees large arrays from a
-/// timer of a run loop, which hosts there do not have. Elsewhere the engine is told to do it soon.
-pub fn collect(c: Ctx) {
+/// Has JavaScriptCore on Windows let the heap of a page grow to twice what the page keeps before it collects all of it, as
+/// it does on a computer with less memory. With 16 GB or more its own rule is close to four times, and most of that is
+/// garbage. A value in the environment stays. The engine reads its options once, so call this before the first context.
+pub fn limit_heap() {
     #[cfg(all(windows, feature = "jsc", not(feature = "v8")))]
+    {
+        use std::ffi::{c_char, c_int};
+        unsafe extern "C" {
+            fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int;
+        }
+        if std::env::var_os("JSC_aggressiveHeapThresholdInMB").is_none() {
+            // The engine asks the C runtime, whose copy of the environment `set_var` does not reach. So many megabytes no
+            // computer has.
+            // SAFETY: two C strings. The runtime locks its environment.
+            unsafe { _putenv_s(c"JSC_aggressiveHeapThresholdInMB".as_ptr(), c"1073741824".as_ptr()) };
+        }
+    }
+}
+
+/// Lets the engine do what it has put off: tell the page which objects are gone (`FinalizationRegistry`, which is how GPU
+/// resources, canvases, images and sounds are given back) and free what a collection found dead. Call it in every turn of
+/// the host's loop, outside of any script. It does not wait. JavaScriptCore does this work from the WebKit run loop of its
+/// thread. On Apple's systems the loop of the app turns that one, and on Windows nobody else does.
+pub fn chores(c: Ctx) {
+    #[cfg(feature = "v8")]
+    c.pump_platform();
+    #[cfg(not(feature = "v8"))]
+    let _ = c;
+    #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
+    {
+        use std::ffi::{c_int, c_uint, c_void};
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetQueueStatus(flags: c_uint) -> u32;
+            fn PostQuitMessage(code: c_int);
+            fn PeekMessageW(message: *mut c_void, window: *mut c_void, first: c_uint, last: c_uint, remove: c_uint) -> c_int;
+        }
+        unsafe extern "C" {
+            // `WTF::RunLoop::cycle`, which tools/windows-jsc.ts puts into the import library.
+            #[link_name = "?cycle@RunLoop@WTF@@SA?AW4CycleResult@12@I@Z"]
+            fn cycle(mode: c_uint) -> c_uint;
+        }
+        // Keys, mouse, raw input, touch and pen: `QS_INPUT`.
+        const INPUT: c_uint = 0x1c07;
+        // The engine posts itself what is due and then hands out messages until there are none, those for the windows of this
+        // thread too. A window that is in the middle of an event puts a repaint back, so that would never end. The request to
+        // quit comes after what was posted and before repaints and timers, and it ends the call. Input stays for the loop of
+        // the app: a press on a title bar would keep the page in here for as long as somebody moves the window.
+        // To the system the request still waits after that, and a loop that waits for messages would never rest. A look at
+        // what was posted settles it. (A look at everything would lose a repaint that somebody asked for.)
+        const POSTED: c_uint = 0x8 << 16;
+        let mut message = [0u64; 6]; // `MSG`
+        // SAFETY: runs what is due on this thread's own loop. The look takes nothing out and has room for a message.
+        unsafe {
+            if GetQueueStatus(INPUT) >> 16 == 0 {
+                PostQuitMessage(0);
+                cycle(0);
+                PeekMessageW(message.as_mut_ptr().cast(), std::ptr::null_mut(), 0, 0, POSTED);
+            }
+        }
+    }
+}
+
+/// Has what the page dropped collected. On Windows it is gone when this returns: JavaScriptCore frees large arrays from a
+/// timer of its run loop, which waits for [`chores`]. Elsewhere the engine is told to do it soon.
+pub fn collect(c: Ctx) {
+    #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
     {
         unsafe extern "C" {
             fn JSSynchronousGarbageCollectForDebugging(c: JSContextRef);
@@ -53,6 +124,6 @@ pub fn collect(c: Ctx) {
         // SAFETY: a live context on its own thread. The function takes the engine's lock itself.
         unsafe { JSSynchronousGarbageCollectForDebugging(c.0) };
     }
-    #[cfg(not(all(windows, feature = "jsc", not(feature = "v8"))))]
+    #[cfg(not(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn")))))]
     c.gc();
 }

@@ -3,6 +3,7 @@
 // they cannot run, the rays of each receiver do their work.
 import * as T from "three/webgpu";
 import { createHybridPass, type HybridOptions } from "@threert/three/hybrid";
+import { withCopyingProvider } from "./copying-provider.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __native: { sys: { exit(code: number): void } };
@@ -19,18 +20,20 @@ async function main() {
   renderer.setSize(innerWidth, innerHeight, false);
   await renderer.init();
   const target = new T.RenderTarget(256, 256, { type: T.HalfFloatType, depthTexture: new T.DepthTexture(256, 256) });
-  const read = async ([left, top, right, bottom]: Box) => {
+  const readPixels = async ([left, top, right, bottom]: Box) => {
     const { width, height } = target;
     const pixels = await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height) as Uint16Array;
-    const stride = pixels.length / height / 4, sum = [0, 0, 0];
-    let count = 0;
+    const stride = pixels.length / height / 4, colors: number[][] = [];
     for (let y = Math.round(top * height); y < bottom * height; y++) for (let x = Math.round(left * width); x < right * width; x++) {
-      for (let c = 0; c < 3; c++) sum[c]! += T.DataUtils.fromHalfFloat(pixels[(y * stride + x) * 4 + c]!);
-      count++;
+      colors.push([0, 1, 2].map(c => T.DataUtils.fromHalfFloat(pixels[(y * stride + x) * 4 + c]!)));
     }
-    return sum.map(v => v / count);
+    return colors;
   };
-  const mean = (rgb: number[]) => rgb.reduce((a, b) => a + b) / 3;
+  const read = async (box: Box) => {
+    const colors = await readPixels(box);
+    return [0, 1, 2].map(c => colors.reduce((sum, rgb) => sum + rgb[c]!, 0) / colors.length);
+  };
+  const mean = (rgb: number[]) => rgb.reduce((a, b) => a + b) / rgb.length;
   function setup(scene: T.Scene, settings: HybridOptions = {}) {
     const pass = createHybridPass(renderer, {
       shadows: true, shadowSamples: 1, aoSamples: 0, diffuseSamples: 1, reflectionSamples: 1, rayScale: 1,
@@ -113,44 +116,38 @@ async function main() {
 
   for (const [name, options] of Object.entries<HybridOptions>({
     sorted: { materialBinning: true },
-    half: { rayScale: 0.5, coverageRepair: true },
+    divided: { materialBinning: true, materialBinBudgetMiB: 0.5 },
+    half: { rayScale: 0.5 },
     adaptive: { raySampling: "adaptive" },
   })) {
     const variant = setup(scene, options);
     await variant.draw(camera, 90);
     check(variant.pass.stats.screenProbes, name + " without probes " + variant.pass.stats.screenProbesReason);
+    // In one tile the probes alone need twice as much.
+    if (name === "divided") check(variant.pass.stats.materialBinBytes <= 512 * 1024, "one tile of " + variant.pass.stats.materialBinBytes);
     near(name, await read(box), lit, 0.1);
     variant.pass.dispose();
   }
 
-  // A provider that denoises takes the rays of each receiver at full rate, and
-  // the probes at half rate. The light has to be there either way, also when the
+  // A provider that denoises gets a ray for every pixel, whatever the scale
+  // asks for, and the light of the probes. That has to be there, also when the
   // provider gives up later. This one only copies the picture.
-  const { device } = renderer.backend as unknown as { device: GPUDevice & { createRayScene(): object } };
-  const create = device.createRayScene;
   for (const rayScale of [1, 0.5] as const) {
     let method = "dlss-rr";
-    const status = () => ({ method, reason: null, input: [target.width, target.height] });
-    device.createRayScene = () => Object.assign(create.call(device), {
-      prepareReconstruction: status,
-      reconstruct(color: GPUTexture, output: GPUTexture) {
-        const encoder = device.createCommandEncoder();
-        encoder.copyTextureToTexture({ texture: color }, { texture: output }, [target.width, target.height]);
-        device.queue.submit([encoder.finish()]);
-        return status();
-      },
-    });
-    const joint = setup(scene, { rayScale, denoiser: "dlss-rr", renderScale: 1 });
-    device.createRayScene = create;
+    const joint = withCopyingProvider(renderer, target, () => method, () => setup(scene, { rayScale, denoiser: "dlss-rr", renderScale: 1 }));
     await joint.draw(camera, 90);
     const { stats } = joint.pass;
-    check(stats.denoiser === "dlss-rr" && stats.screenProbes === (rayScale < 1), "no joint provider " + stats.reconstructionFallback);
+    check(stats.denoiser === "dlss-rr" && stats.screenProbes && stats.rayWidth === stats.renderWidth, "no joint provider " + stats.reconstructionFallback);
     near("joint " + rayScale, await read(box), lit, 0.1);
+    // It gives up in one frame, and the next is our own. The light of the probes goes on without a step.
+    const before = await readPixels(box);
     method = "temporal";
-    await joint.draw(camera, 3);
+    await joint.draw(camera, 2);
     check(joint.pass.stats.denoiser === "temporal", "the provider is still in use");
-    // The probes begin again here, so three frames of them are still noisy.
-    near("joint " + rayScale + " after the provider", await read(box), lit, 0.25);
+    const after = await readPixels(box);
+    const step = mean(after.map((rgb, i) => mean(rgb.map((v, c) => Math.abs(v - before[i]![c]!))))) / mean(lit);
+    console.log("probes joint", rayScale, "step", (100 * step).toFixed(1) + "%");
+    check(step < 0.025, "the light starts over after the provider, by " + (100 * step).toFixed(1) + "%");
     await joint.draw(camera, 40);
     near("joint " + rayScale + " on its own", await read(box), lit, 0.1);
     joint.pass.dispose();
@@ -215,7 +212,8 @@ async function main() {
   block(8.2, 0.1, 4.2, 0, -0.05, 0);
   block(8.2, 0.1, 4.2, 0, 3.05, 0);
   block(8.2, 3, 0.1, 0, 1.5, -2.05);
-  for (const x of [-4.05, 0.1, 4.05]) block(Math.abs(x) > 1 ? 0.1 : 0.04, 3, 4.2, x, 1.5, 0);
+  // The dark side of the thin wall lies on a border between cells. A lookup that steps over it finds a cell of the lit room.
+  for (const x of [-4.05, -0.02, 4.05]) block(Math.abs(x) > 1 ? 0.1 : 0.04, 3, 4.2, x, 1.5, 0);
   block(8.2, 3, 0.1, 0, 1.5, 2.05);
   const bulb = new T.PointLight(0xffffff, 3, 20);
   bulb.position.set(-2, 1.5, 0);
@@ -238,7 +236,7 @@ async function main() {
     dark += mean(await read(all)) / 4;
   }
   console.log("probes rooms", bright.toFixed(4), dark.toFixed(6), (100 * dark / bright).toFixed(2) + "%");
-  check(bright > 0.1 && dark < 0.015 * bright, "light passed through a wall");
+  check(bright > 0.1 && dark < 0.003 * bright, "light passed through a wall");
   leak.pass.dispose();
 
   // Nor does the sky enter a closed room, however its walls lie to the grids.

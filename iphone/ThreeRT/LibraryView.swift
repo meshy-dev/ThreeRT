@@ -159,12 +159,6 @@ struct PlayButton: View {
     }
 }
 
-func bytes(_ n: Int64) -> String {
-    let f = ByteCountFormatter()
-    f.countStyle = .file
-    return f.string(fromByteCount: n)
-}
-
 struct Card: View {
     let id: String
     let name: String

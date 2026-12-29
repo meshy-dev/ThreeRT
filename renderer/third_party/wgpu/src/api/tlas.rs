@@ -192,6 +192,14 @@ impl Tlas {
         Some(&mut self.instances[index])
     }
 
+    /// ThreeRT patch: from now on a shader places the instance in `index`, if there is one
+    /// ([`TlasInstance::placed`]). Nothing else of it changes, so the next build has nothing to write.
+    pub fn leave_to_shader(&mut self, index: usize) {
+        if let Some(instance) = &mut self.instances[index] {
+            instance.placed = true;
+        }
+    }
+
     /// Get the binding resource for the underling acceleration structure, to be used when creating a [`BindGroup`]
     ///
     /// [`BindGroup`]: super::BindGroup

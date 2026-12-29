@@ -133,6 +133,12 @@ export class Struct<F extends Fields = Fields> implements Type<Block<F>> {
     return `fn ${name}(row: u32) -> ${this.name} {\n${vectors.join("")}  return ${this.name}(${words.join(", ")});\n}\n`;
   }
 
+  /** A function that reads a block of a uniform buffer from its place there, field by field. A copy of the whole struct has wrong
+   * numbers behind each `vec3f` on an Adreno 740 (driver 676.53): a distant light had the kind and the size of a lamp. */
+  loader(name: string, place: string, parameters = "") {
+    return `fn ${name}(${parameters}) -> ${this.name} { return ${this.name}(${Object.keys(this.fields).map(key => `${place}.${key}`).join(", ")}); }\n`;
+  }
+
   /** The memory of a block, up to `size`. */
   bytes(block: Block<F>, size = this.size) {
     const { [MEMORY]: memory, [START]: start } = block as unknown as Place;

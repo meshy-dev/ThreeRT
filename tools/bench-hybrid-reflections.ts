@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReflectionCounters, ReflectionMode } from "@threert/three/hybrid";
+import { rayPasses } from "./ray-passes.ts";
 
 const root = join(import.meta.dirname, "..");
 const dir = join(root, "out/hybrid");
@@ -44,7 +45,7 @@ function run(scene: string, mode: ReflectionMode, probe: Query) {
   assert.equal(stats[0].reflectionHistory, false);
   const last = stats.at(-1);
   assert.ok(last.active && last.bounce && last.denoiser === "temporal" && last.upscaler === "off");
-  assert.deepEqual([last.renderWidth,last.renderHeight,last.rayWidth,last.rayHeight], [1920,1080,960,540]);
+  assert.deepEqual([last.renderWidth,last.renderHeight,last.reflectionRayWidth,last.reflectionRayHeight], [1920,1080,960,540]);
   assert.equal(last.reflectionMode, mode);
   assert.equal(last.reflectionHistory, mode !== "hardware");
   assert.equal(log.includes("[log] reflection-counters "), probe === "counts");
@@ -116,7 +117,7 @@ for (const [trial, order] of orders.entries()) {
           assert.ok(f.ns > 0);
           return f.ns / 1e6;
         });
-        record = { scene, mode, trial, probe, samples, trace: pass("ThreeRT shadows", "ThreeRT occlusion", "ThreeRT indirect light"),
+        record = { scene, mode, trial, probe, samples, trace: pass(...rayPasses.map(name => "ThreeRT " + name)),
           denoise: gpu.some(f => f.passes.some(p => p.labels.includes("ThreeRT reflection denoise")))
             ? pass("ThreeRT reflection denoise") : undefined,
           reduce: mode === "screen-first" ? pass("ThreeRT reflection depth") : undefined };

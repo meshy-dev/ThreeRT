@@ -490,6 +490,13 @@ impl View {
     pub fn matches(&self, size: ReconstructionSize, method: &str) -> bool {
         self.requested_size == size && self.requested == method
     }
+    /// Lets go of the frame's textures. The view can be used again later, without its history.
+    pub fn park(&mut self) {
+        self.bindings = None;
+        if let Provider::Upscale(_, provider) = &mut self.provider {
+            provider.unbind();
+        }
+    }
     pub fn version(&self) -> Option<&str> {
         match &self.provider {
             Provider::Upscale(_, provider) => provider.version(),

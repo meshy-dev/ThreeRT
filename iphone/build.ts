@@ -16,10 +16,11 @@
 //   THREERT_IOS_TARGET_DIR   cargo's target directory (default android/native/target)
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { nativeThree } from "../android/tools/three-plugin.ts";
+import { ascAuth, nativePage } from "./native.ts";
 import { appIcon } from "../brand/draw.ts";
 
 const here = import.meta.dirname;
@@ -38,9 +39,6 @@ const out = join(here, "build");
 const run = (cmd: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) =>
   execFileSync(cmd, args, { stdio: "inherit", cwd: opts.cwd ?? root, env: opts.env ?? process.env });
 const read = (cmd: string, args: string[]) => execFileSync(cmd, args, { encoding: "utf8" }).trim();
-const ascAuth = process.env.THREERT_ASC_KEY && process.env.THREERT_ASC_KEY_ID && process.env.THREERT_ASC_ISSUER
-  ? ["-authenticationKeyPath", process.env.THREERT_ASC_KEY, "-authenticationKeyID", process.env.THREERT_ASC_KEY_ID, "-authenticationKeyIssuerID", process.env.THREERT_ASC_ISSUER]
-  : [];
 mkdirSync(out, { recursive: true });
 
 // 1. The page's JavaScript: the Android client's bundles and catalog, the hybrid three.js (as macos/build.ts).
@@ -64,16 +62,8 @@ if (!existsSync(join(page, "runtime.js"))) throw new Error(`${page} is missing: 
 run("node", [join(root, "tools/check-package-compat.ts"), join(page, "three-hybrid.js")]);
 
 // 2. The native page: a static library for the device or the simulator.
-const triple = device ? "aarch64-apple-ios" : "aarch64-apple-ios-sim";
 const lib = join(out, device ? "device" : "sim");
-if (!flag("--skip-cargo")) {
-  const target = process.env.THREERT_IOS_TARGET_DIR ?? join(root, "android/native/target");
-  run("cargo", ["rustc", "--locked", "--release", "--lib", "--crate-type", "staticlib", "--target", triple,
-    "--manifest-path", join(root, "android/native/Cargo.toml")], { env: { ...process.env, CARGO_TARGET_DIR: target, IPHONEOS_DEPLOYMENT_TARGET: "17.0" } });
-  mkdirSync(lib, { recursive: true });
-  copyFileSync(join(target, triple, "release/libthreert_android.a"), join(lib, "libthreert_android.a"));
-}
-if (!existsSync(join(lib, "libthreert_android.a"))) throw new Error(`${lib}/libthreert_android.a is missing: run without --skip-cargo`);
+await nativePage({ page, lib, device, skipCargo: flag("--skip-cargo") });
 
 // 3. The asset catalog: the app icon (the brand's, full bleed: iOS masks the corners) and the launch screen's ink.
 const assets = join(out, "Assets.xcassets");
@@ -122,11 +112,11 @@ if (!device) {
   process.exit(0);
 }
 if (archive) {
-  run("xcodebuild", [...common, "-destination", "generic/platform=iOS", "-allowProvisioningUpdates", ...ascAuth, "archive", "-archivePath", resolve(archive)], { cwd: here, env });
+  run("xcodebuild", [...common, "-destination", "generic/platform=iOS", "-allowProvisioningUpdates", ...ascAuth(), "archive", "-archivePath", resolve(archive)], { cwd: here, env });
   console.log(`\n${resolve(archive)}  ${version} (${buildNumber})`);
   process.exit(0);
 }
-run("xcodebuild", [...common, "-destination", "generic/platform=iOS", "-allowProvisioningUpdates", ...ascAuth, "build"], { cwd: here, env });
+run("xcodebuild", [...common, "-destination", "generic/platform=iOS", "-allowProvisioningUpdates", ...ascAuth(), "build"], { cwd: here, env });
 const app = join(out, "ThreeRT.app");
 rmSync(app, { recursive: true, force: true });
 run("ditto", [join(derived, "Build/Products/Release-iphoneos/ThreeRT.app"), app]);

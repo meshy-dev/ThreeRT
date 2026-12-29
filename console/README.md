@@ -10,6 +10,15 @@ Scenes stay vanilla **`three@0.188.0`** (`Scene`, `PerspectiveCamera`, `Mesh`, `
 console/
 ├── js/                     Shared TypeScript scene-graph renderer (`ConsoleRenderer`)
 │                           and native bridge contract (`ThreeNativeBridge`: `__rsx3d` / `__gxm3d` / `__pica3d` / `__v3d3d`)
+├── still/                  Prepared scenes, for every console ([`docs/PREPARE.md`](../docs/PREPARE.md))
+│   ├── src/                Rust crate without dependencies: reads a scene, chooses, streams it, runs a compiled script
+│   ├── look/               Rust tool: which triangles show from each place, found out on this computer's GPU
+│   ├── make.ts             A prepared scene for one console, from its share to its program
+│   ├── room.ts             A device's share for so many bytes and so many triangles a picture
+│   ├── share.py, pack.py   What a packer starts from, and one for renderers that draw ranges of an index buffer
+│   └── app/                One declaration, one set of TSL materials and one script that walk through any prepared scene
+├── state/                  A game's own simulation on a console ([`docs/SIMULATION.md`](../docs/SIMULATION.md)): bundles its modules, makes
+│                           structs from its state, plays a recording on every engine and compares
 ├── showcase/               Shared 6-scene Vanilla Three.js r188 Showcase (one codebase for PS3, Vita & 3DS)
 │   ├── assets/             Damaged Helmet glTF mesh + PBR maps, 3 HDRIs, 2K Blue/Black Marble Earth, Moon
 │   ├── demos.ts            6 demos: Chrome & Gold Showroom, Damaged Helmet, Liquid Metal + Mirror, Living Earth + Cosmos, Instanced Wave, PBR Material Grid (3×6)
@@ -26,14 +35,18 @@ console/
 │   ├── aot/                tsn's runtime on the console and the `node:wasi` module apps import
 │   ├── compiler/           Offline Blender Cycles + DXT1/5 `.p3s` compiler (`compile_scene.py`, `pack_p3s.c`)
 │   └── tools/              `build.ts` (apps + `EBOOT.BIN` & `threert-ps3.pkg` via `hldtux/ps3dev`);
-│                           for `native/`: `native.py`, `shaders.py`, `scenepack.py`, `rays.py`, `device.py`
+│                           for `native/`: `native.py`, `shaders.py`, `scenepack.py`, `prepared.py`, `rays.py`, `device.py`,
+│                           `title.py` (any prepared scene with `still/app`)
 ├── vita/                   PlayStation Vita backend (4× Cortex-A9 + SGX543MP4+ GXM, 960×544)
+│   ├── aot/                tsn's runtime with pointers of 32 bits (a patch, as for the PS3)
 │   ├── runtime/            Standalone Rust Vita SELF crate (`threert-vita-console`) + 12 Cg shaders
 │   │                       (on-device `libshacccg.suprx` compile + SHA-256 disk cache, persistent 3×A9 compute pool)
 │   ├── app/                PS Vita 2× Retina SolidJS HUD entrypoint + `pak.json`
-│   └── tools/              `build.ts` (`.pkb` + ARMv7 SELF + VPK) & `deploy.ts` (USB hot-deploy & capture)
+│   ├── still/              Player of prepared scenes (Rust, GXM), without a JavaScript engine
+│   └── tools/              `build.ts` (`.pkb` + ARMv7 SELF + VPK) & `deploy.ts` (USB hot-deploy & capture);
+│                           for `still/`: `still.py` (its files) & `still.ts` (build, compile Cg, send, test, capture)
 ├── vc4/                    VideoCore IV backend (4× Cortex-A53 + 12 QPUs, 1280×720): TSL materials compiled to
-│                           QPU code; runtime in the `threert-vc4` repository. See [`vc4/README.md`](vc4/README.md)
+│                           QPU code; runtime in [`threert-vc4`](https://github.com/threert/threert-vc4). See [`vc4/README.md`](vc4/README.md)
 └── 3ds/                    Nintendo 3DS backend (Old/New 3DS ARM11 + DMP PICA200, 400×240 + 320×240 touch)
     ├── engine/             `pica3d.{h,c}` (hardware Fragment Lighting LUTs, 6-stage TEV, stencil mirror,
     │                       Morton RGB565/RGBA4 textures, stereoscopic 3D), `pica3d_compute.c`, `pica3d_js.{h,c}`
@@ -91,6 +104,20 @@ bun console/vita/tools/build.ts
 bun console/vita/tools/deploy.ts all
 ```
 
+#### Prepared scenes (`console/vita/still`)
+
+`console/vita/still` plays a scene that [ThreeRT prepared](../docs/PREPARE.md) with the app in `console/still/app`. It knows neither the scene nor the script: those are files, and a C library that [tsn](https://github.com/typenoon/tsn) made from TypeScript.
+
+* It draws the list of the place that the camera is at, near things first. A thread reads the list of the next place before the camera is there. Lists stay on the card, vertices are in memory as a whole: what is seen most goes into video memory, the rest beside it.
+* Pictures are drawn at 960 × 544 with 2× MSAA. A modern city block of 40,000 to 84,000 triangles a picture stays at 60 fps with 1 to 2 ms of the processor for the script and choice, and up to 3.3 ms for recording.
+* The materials' Cg is compiled once, by the Vita's own `libshacccg.suprx`, in a second guest. The player loads the finished programs.
+
+It runs in the container of Pocket Devkit, with the console on USB. `make.ts` prints the commands that come after it:
+
+```bash
+node console/still/make.ts vita out/city my/app.ts out/vita
+```
+
 ### PlayStation 3 (PSL1GHT EBOOT / PKG)
 
 Requires Docker (`hldtux/ps3dev`), Rust nightly + `rust-src`, Bun, and a PocketJS checkout (`POCKETJS_ROOT`, defaults to `../pocketjs`, with the generic `pocket_rsx_renderer_set_scene_callback` + `Z24S8` surface hooks in `platforms/ps3/rsx_driver.{h,c}`):
@@ -104,11 +131,15 @@ See `console/ps3/compiler/` for building offline `.p3s` scenes (Bistro Night & Z
 
 ### PlayStation 3, compiled apps (`console/ps3/native`)
 
-For one large scene at a steady 30 fps, `native/` replaces QuickJS and the scene-graph bridge. [tsn 0.5.2](https://github.com/typenoon/tsn) compiles the app's TypeScript to C, and the app sends the renderer one frame of numbers at a time. [EdinburghRT](https://github.com/threert/EdinburghRT) uses it for its walk along the Royal Mile.
+For one large scene at a steady 30 fps, `native/` replaces QuickJS and the scene-graph bridge. [tsn 0.5.2](https://github.com/typenoon/tsn) compiles the app's TypeScript to C, and the app sends the renderer one frame of numbers at a time. It draws [prepared scenes](../docs/PREPARE.md) with the app in `console/still/app`, among them [EdinburghRT](https://github.com/threert/EdinburghRT)'s walk along the Royal Mile:
+
+```bash
+node console/still/make.ts ps3 out/city my/app.ts out/ps3
+```
 
 The host holds no game code. An app brings three things:
 
-* **A scene file.** A Python script fills a `Pack` from `tools/scenepack.py` with textures, materials, models, eight levels of detail and visibility cells. A material names its shaders for each pass, and models may have bones. A second file for ray tracing is optional (below).
+* **A scene file.** A Python script fills a `Pack` from `tools/scenepack.py` with textures, materials, models, eight levels of detail and visibility cells. A material names its shaders for each pass, and models may have bones. A second file for ray tracing is optional (below). A scene that [ThreeRT prepared](../docs/PREPARE.md) brings its levels, light and visibility along: `tools/prepared.py` turns its runs into parts, and the app says only which material draws a surface and how a vertex is written.
 * **Shaders.** Cg sources for its materials. They read `e_*` parameters from the renderer, `p_*` parameters from the app and `o[]` for the current draw (`native/shaders/engine.cg`). Up to 64 names of `p_*` parameters are the app's to choose. `mirror.cg` and `around.cg` beside it hold what a shader needs to draw into the mirror, to read it and to show its surroundings.
 * **TypeScript.** It imports `node:wasi`, which `aot/host.ts` implements. `frame(fn)` runs once a picture with the pad's state, `submit(channel, data, count)` fills a channel of `native/scene.h` (view, parameters, lights, nodes, poses, screen quads), and `receive` returns a 32 × 18 copy of the last picture to set the exposure by.
 
@@ -148,7 +179,7 @@ How the work is divided:
 | Measured on a console | Rays a frame | SPU time a frame, each of five | Rays a second |
 | --- | --- | --- | --- |
 | `apps/blocks`: 732 triangles, 60 fps | 209,000 | 6.3 ms | 6.7 million an SPU |
-| EdinburghRT, wet street: 267,642 triangles, 30 fps | 50,000–154,000 | 16–25 ms | 1.2 million an SPU at most |
+| EdinburghRT, wet street, as it was ported by hand in 2026: 267,642 triangles, 30 fps | 50,000–154,000 | 16–25 ms | 1.2 million an SPU at most |
 
 It needs Docker, Python 3, tsn 0.5.2 and NVIDIA's Cg 3.1 compiler, which runs in an x86 container:
 

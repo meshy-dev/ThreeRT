@@ -110,6 +110,11 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
             js_features.push(name);
         }
     }
+    #[cfg(feature = "ray-query")]
+    if want.contains(threert_gpu::RAY_QUERY) && crate::ray::texture_tables(have, &adapter.limits()) {
+        want |= crate::ray::TEXTURE_TABLES;
+        js_features.push("threert-texture-tables");
+    }
     let descriptor = threert_gpu::device_descriptor("threert-webgpu", want, adapter.limits(), opts.memory_hints.clone());
     #[cfg(feature = "ray-query")]
     let request = threert_reconstruction::Context::request_with_dlss(

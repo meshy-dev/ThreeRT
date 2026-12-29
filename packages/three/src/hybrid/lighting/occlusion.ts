@@ -1,13 +1,12 @@
 /// <reference types="@webgpu/types" />
 import { raysWGSL, traceQuery } from "../materials/alpha.ts";
 import { counterWGSL } from "../view/counters.ts";
-import { cellTraces, cellWGSL, coverageWGSL } from "../tracing/coverage.ts";
 import { skyMapWGSL } from "../lights/environment.ts";
 import { historyWGSL } from "./history-filter.ts";
-import { pixelsWGSL } from "../view/pixels.ts";
+import { cellTraces, cellWGSL, pixelsWGSL } from "../view/pixels.ts";
 import { rayBudget, tally } from "../view/sampling.ts";
-import { leavesProxy, rayOriginWGSL } from "./shadows.ts";
-import { probeSpacing } from "./probes.ts";
+import { rayOriginWGSL, startsLate } from "./shadows.ts";
+import { MOVERS_ANYWHERE, moverCapacity, stillLampCapacity } from "../view/view.ts";
 import type { ViewProgram } from "../view/program.ts";
 
 // The part of the hemisphere above a point that is open, up to the radius of the occlusion.
@@ -34,26 +33,123 @@ fn ambient(origin: vec3f, normal: vec3f, cell: vec2u, count: u32, radius: f32) -
 const reachWGSL = (view: ViewProgram) => /* wgsl */ `
 fn occlusionReach(world: vec4f, size: vec2u) -> f32 {
   ${view.screenProbes ? `let halfPixel = abs(world.w) * length(params.worldFromClip[1].xyz) / f32(size.y);
-  return min(params.occlusionRadius, halfPixel * ${probeSpacing}.0);` : "return params.occlusionRadius;"}
+  return min(params.occlusionRadius, halfPixel * ${view.probeSpacing}.0);` : "return params.occlusionRadius;"}
 }
 `;
 const ambientQuery = (candidates: boolean, start?: string) =>
-  traceQuery("query", "2u", "radius", "d", candidates, false, false, "2u", start);
+  traceQuery("query", "2u", "radius", "d", candidates, false, false, "2u", start, undefined, "DRAWN_SIDES");
+
+// What moves through a scene whose light is known, and what it takes of that light. Bit 2 is on nothing else, so nearly all
+// of these rays meet nothing at all.
+//
+// The sky: the share of a hemisphere that is still open. A figure hides all of what is behind it, however near or far, but
+// what is far off is small. Its hidden part is not black: the figure sends some light back itself (occlusionStrength).
+// The lamps: a ray to each that matters here, and what the hidden ones are of all. One that a wall hides as well was not in
+// the known light to begin with. Only the few rays that meet someone have to ask for that. Those who move have no light of
+// their own that is known: for them it is the share of the lamps that they see at all.
+const stillWGSL = /* wgsl */ `
+const STILL_LAMPS = ${stillLampCapacity}u;
+// Whether anybody is so near that a ray away from this surface can meet them (scene/movers.ts).
+fn moverNear(origin: vec3f, normal: vec3f, reach: f32) -> bool {
+  if (params.moverCount == ${MOVERS_ANYWHERE}u) { return true; }
+  for (var i = 0u; i < min(params.moverCount, ${moverCapacity}u); i++) {
+    let ball = params.movers[i];
+    let to = ball.xyz - origin;
+    let far = ball.w + reach;
+    if (dot(to, to) < far * far && dot(to, normal) > -ball.w) { return true; }
+  }
+  return false;
+}
+// Whether anybody can be on the way there.
+fn moverBetween(origin: vec3f, to: vec3f, wide: f32) -> bool {
+  if (params.moverCount == ${MOVERS_ANYWHERE}u) { return true; }
+  let square = dot(to, to);
+  for (var i = 0u; i < min(params.moverCount, ${moverCapacity}u); i++) {
+    let ball = params.movers[i];
+    let at = ball.xyz - origin;
+    let off = at - to * saturate(dot(at, to) / square);
+    let far = ball.w + wide;
+    if (dot(off, off) < far * far) { return true; }
+  }
+  return false;
+}
+fn stillSky(origin: vec3f, normal: vec3f, cell: vec2u, count: u32) -> f32 {
+  let radius = params.occlusionRadius;
+  if (!moverNear(origin, normal, radius)) { return 1.0; }
+  let frame = basis(normal);
+  var hidden = 0.0;
+  for (var i = 0u; i < count; i++) {
+    let xy = disk(i, count, cell, 3u);
+    let d = frame * vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+    var query: ray_query;
+    rayQueryInitialize(&query, scene, RayDesc(1u, 2u, 0.0, radius, origin, d));
+    rayQueryProceed(&query);
+    let hit = rayQueryGetCommittedIntersection(&query);
+    if (hit.kind != 0u) { hidden += 1.0 - smoothstep(0.5 * radius, radius, hit.t); }
+  }
+  return max(0.0, 1.0 - params.occlusionStrength * hidden / f32(count));
+}
+fn firstHit(origin: vec3f, d: vec3f, far: f32, kind: u32) -> f32 {
+  var query: ray_query;
+  rayQueryInitialize(&query, scene, RayDesc(1u, kind, 0.0, far, origin, d));
+  rayQueryProceed(&query);
+  let hit = rayQueryGetCommittedIntersection(&query);
+  return select(far, hit.t, hit.kind != 0u);
+}
+// What stands this close to a lamp is its own frame and glass, as where the light was worked out (prepare/light.ts).
+const HOUSING = 0.36;
+fn stillLampsOpen(origin: vec3f, normal: vec3f, cell: vec2u, known: bool) -> f32 {
+  var arrives: array<f32, STILL_LAMPS>;
+  var total = 0.0;
+  let count = min(params.stillLampCount, STILL_LAMPS);
+  for (var i = 0u; i < count; i++) {
+    let lamp = params.stillLamps[2u * i];
+    let to = lamp.xyz - origin;
+    let square = max(dot(to, to), 1e-4);
+    let reach = params.stillLamps[2u * i + 1u].x;
+    let edge = saturate(1.0 - square * square / (reach * reach * reach * reach));
+    arrives[i] = lamp.w * max(0.0, dot(normal, to)) / (square * sqrt(square)) * edge * edge;
+    total += arrives[i];
+  }
+  if (total <= 0.0) { return 1.0; }
+  var hidden = 0.0;
+  for (var i = 0u; i < count; i++) {
+    if (arrives[i] < 0.04 * total) { continue; }
+    let to = params.stillLamps[2u * i].xyz - origin;
+    let away = length(to);
+    if (known && !moverBetween(origin, to, params.stillLamps[2u * i + 1u].y)) { continue; }
+    let at = to + basis(to / away) * vec3f(disk(0u, 1u, cell, 5u + i) * params.stillLamps[2u * i + 1u].y, 0.0);
+    let far = length(at);
+    let d = at / far;
+    if (!known) {
+      let free = max(0.0, far - HOUSING);
+      if (firstHit(origin, d, free, 195u) < free) { hidden += arrives[i]; }
+      continue;
+    }
+    if (firstHit(origin, d, far, 2u) >= far) { continue; }
+    // From the lamp, past its housing: is it the wall that comes first?
+    let start = origin + at - d * HOUSING;
+    let wall = firstHit(start, -d, far - HOUSING, 195u);
+    let figure = firstHit(start, -d, far - HOUSING, 2u);
+    if (wall > figure - 0.02) { hidden += arrives[i]; }
+  }
+  return 1.0 - hidden / total;
+}
+`;
 
 /** Ambient occlusion with rays in every shadow cell. The shadow pass takes the result along, so that both are filtered
  * together. */
 export function occlusionWGSL(view: ViewProgram) {
-  const { coverage, counters, coverageRepair, origins, sampling, grid } = view;
+  const { coverage, counters, origins, sampling, grid, stillOcclusion: still } = view;
   const counted = !!counters?.sampling;
   return /* wgsl */ `
 ${raysWGSL(coverage, "")}
 ${pixelsWGSL(view)}
 ${counters ? counterWGSL : ""}
-${coverageRepair ? coverageWGSL : ""}
-${rayOriginWGSL(origins, view.proxyTolerance)}
-${reachWGSL(view)}
-${ambientWGSL(ambientQuery(!!coverage, leavesProxy(view) ? "min(rayStart, radius)" : undefined))}
-@group(0) var occlusionOut: texture_storage_2d<r32float, write>;
+${still ? "" : rayOriginWGSL(origins, view.proxyTolerance)}
+${still ? stillWGSL : `${reachWGSL(view)}
+${ambientWGSL(ambientQuery(!!coverage, startsLate(view) ? "min(rayStart, radius)" : undefined))}`}
+@group(0) var occlusionOut: texture_storage_2d<${still ? "rgba8unorm" : "r32float"}, write>;
 
 @compute @workgroup_size(8, 8)
 fn traceOcclusion(@builtin(global_invocation_id) thread: vec3u) {
@@ -62,18 +158,19 @@ fn traceOcclusion(@builtin(global_invocation_id) thread: vec3u) {
   if (!${cellTraces(view, grid.shadow)}) { return; }
   let z = textureLoad(depth, pixel, 0);
   let material = receiver(pixel);
-  var open = 1.0;
+  var open = ${still ? "vec2f(1)" : "1.0"};
   if (z < 1.0 && material.w >= 0.0) {
     let world = unproject(pixel, size, z);
     let normal = normalize(material.xyz);
-    let origin = rayOrigin(pixel, size, z, world.xyz, normal, receiverBias(world, normal, size));
+    let origin = ${still ? "world.xyz + normal * receiverBias(world, normal, size)" : "rayOrigin(pixel, size, z, world.xyz, normal, receiverBias(world, normal, size))"};
     ${sampling === "adaptive" ? "let flags = u32(textureLoad(velocity,pixel,0).w);" : ""}
     let count = ${rayBudget(sampling, "occlusion", "params.occlusionSamples")};
     ${tally(counted, "aoRays", "count")}
     ${tally(counted, "aoLimit", "params.occlusionSamples")}
-    open = ambient(origin, normal, id.xy / u32(shadowStride / stride), count, occlusionReach(world, size));
+    let cell = id.xy / u32(shadowStride / stride);
+    open = ${still ? "vec2f(stillSky(origin, normal, cell, count), stillLampsOpen(origin, normal, cell, receiverKnown(pixel)))" : "ambient(origin, normal, cell, count, occlusionReach(world, size))"};
   }
-  textureStore(occlusionOut, id.xy, vec4f(open));
+  textureStore(occlusionOut, id.xy, ${still ? "vec4f(open, 0, 0)" : "vec4f(open)"});
 }
 `;
 }
@@ -125,7 +222,7 @@ fn unpackRay(w: f32) -> vec4f {
 export function sparseOcclusionWGSL(view: ViewProgram) {
   const light = view.interleavedGI;
   // With a pass for cut-outs their test stays out of this one. Their share of the occlusion is not worth it.
-  const ambient = view.cutoutPass ? `rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, radius, origin, d));
+  const ambient = view.cutoutPass ? `rayQueryInitialize(&query, scene, RayDesc(0x80u | DRAWN_SIDES, 2u, 0.0, radius, origin, d));
     rayQueryProceed(&query);` : ambientQuery(!!view.coverage);
   return /* wgsl */ `
 ${raysWGSL(light || view.cutoutPass ? "" : view.coverage, "")}
@@ -165,7 +262,7 @@ fn bounced(point: vec3f, d: vec3f) -> vec3f {
   let seen = seenBefore(point);
   if (seen.w > 0.0) { return seen.rgb; }
   var light = PI * 0.5 * skyAt(normalize(vec3f(-d.x, abs(d.y) + 0.5, -d.z)));
-  let sun = params.sun;
+  let sun = sunNow();
   if (any(sun.color > vec3f(0))) {
     var arrives = 1.0;
     if (sun.shadow > 0.0) {
@@ -199,7 +296,7 @@ fn occlude(@builtin(global_invocation_id) id: vec3u) {
     cosine = sqrt(max(0.01, 1.0 - dot(xy, xy)));
     let d = normalize(basis(normal) * vec3f(xy, cosine));
     var query: ray_query;
-    rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.secondaryDistance, origin, d));
+    rayQueryInitialize(&query, scene, RayDesc(0x80u | DRAWN_SIDES, 2u, 0.0, params.secondaryDistance, origin, d));
     rayQueryProceed(&query);
     let hit = rayQueryGetCommittedIntersection(&query);
     if (hit.kind == 0u) { incoming = skyAt(d); }

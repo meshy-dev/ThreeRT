@@ -31,6 +31,12 @@ test("fields are where the shading language puts them", () => {
   for (const type of Object.values({ ...view, ...light, ...table })) if (type instanceof Struct) agrees(type as unknown as Struct);
 });
 
+test("a loader reads a block of a uniform buffer field by field, never as a whole", () => {
+  const Lamp = struct("Lamp", { place: vec3f, kind: u32, power: f32 });
+  assert.equal(Lamp.loader("lampAt", "params.lamps[i]", "i: u32").trim(),
+    "fn lampAt(i: u32) -> Lamp { return Lamp(params.lamps[i].place, params.lamps[i].kind, params.lamps[i].power); }");
+});
+
 test("names read and write the memory that is uploaded", () => {
   const Lamp = struct("Lamp", { place: vec3f, power: f32 });
   const Fog = struct("Fog", { density: f32, layers: u32, color: vec3f, lamps: array(Lamp, 2), masks: vec4u });

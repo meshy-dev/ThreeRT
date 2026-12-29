@@ -593,6 +593,7 @@ impl Worker {
                 let mut batch: Option<BatchEncoder> = None;
                 let mut blitter = None;
                 while let Ok(job) = rx.recv() {
+                    crate::pace::follow();
                     let start = Instant::now();
                     let remaining = match job {
                         Job::Stop => break,
@@ -817,7 +818,7 @@ fn concurrent(st: &mut State) -> bool {
 
 /// Destroy a resource in order with the commands before it. False where the page has to do that itself.
 pub(crate) fn doom(st: &mut State, id: u32, resource: Doomed) -> Result<(), Doomed> {
-    if !st.replay.pending() || st.replay.worker.is_none() || cfg!(target_os = "macos") && matches!(resource, Doomed::Texture(_)) {
+    if !st.replay.pending() || st.replay.worker.is_none() || cfg!(any(target_os = "macos", target_os = "ios")) && matches!(resource, Doomed::Texture(_)) {
         return Err(resource);
     }
     // What the page has recorded for this resource goes first.
@@ -952,6 +953,14 @@ fn enqueue_callback(st: &mut State, register: Callback) -> Result<(), Callback> 
     st.stats.async_callbacks += 1;
     st.stats.submit_ns += start.elapsed().as_nanos() as u64;
     Ok(())
+}
+
+/// The GPU gets what the page has recorded, although the frame isn't over.
+pub(crate) fn push(st: &mut State) {
+    if st.replay.progress == Progress::Encoding && enqueue_callback(st, Box::new(|_, _| {})).is_err() {
+        // The worker is gone, and its packet is back: the end of the frame sends it.
+        st.replay.progress = Progress::Idle;
+    }
 }
 
 fn merge_stats(dst: &mut Stats, src: Stats) {

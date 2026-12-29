@@ -1,14 +1,26 @@
-// iOS: a .app per game, built by ios/build.ts (clang, no Xcode project), for
-// the simulator by default. `--iphone` builds for a real device instead, signed
-// with --identity and --profile (ios/README.md).
+// iOS: a .app per game.
+//
+// A ray traced game (renderer "hybrid") is its package in the player of ThreeRT
+// for iPhone, built by iphone/game.ts with an Xcode project and signed for a team.
+// It is always for a real device: the simulator's GPU has no ray queries.
+//
+// Any other is a script in the shell of ios/, built by ios/build.ts with clang,
+// for the simulator or, with `--iphone`, for a device, signed with --identity
+// and --profile (ios/README.md).
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
-import { bundle, REPO } from "./bundle.ts";
+import { iphone } from "../../iphone/native.ts";
+import { bundle, REPO, stageIdentity } from "./bundle.ts";
+import { beyond, packageProject } from "./package.ts";
 import type { AppManifest } from "./manifest.ts";
 
 export const label = "iOS Simulator";
 
-export interface IosOptions { release?: boolean; iphone?: boolean; identity?: string; profile?: string; device?: string }
+export interface IosOptions {
+  release?: boolean; iphone?: boolean; identity?: string; profile?: string; device?: string;
+  /** Of a ray traced game: who signs, another bundle id for a test, an archive for the App Store, and scripts left to the interpreter. */
+  team?: string; id?: string; archive?: boolean; interpreted?: boolean;
+}
 
 export function fileName(m: AppManifest, release: boolean) {
   return `${m.name.replace(/[^A-Za-z0-9]+/g, "") || "Game"}${release ? "" : "-dev"}.app`;
@@ -17,6 +29,8 @@ export function fileName(m: AppManifest, release: boolean) {
 /** Bundles the game and builds its app. Returns the .app's path. */
 export async function build(project: string, m: AppManifest, opts: IosOptions) {
   if (process.platform !== "darwin") throw new Error("iOS apps build on a Mac with Xcode.");
+  if (m.renderer === "hybrid") return buildTraced(project, m, opts);
+  if (opts.archive || opts.team || opts.id || opts.interpreted) throw new Error('--archive, --team, --bundle-id and --interpreted are for ray traced games (renderer "hybrid"). This one is signed with --identity and --profile');
   const release = !!opts.release;
   const staged = await bundle(project, m, { release });
   const app = join(project, "build", opts.iphone ? "iphone" : "ios", fileName(m, release));
@@ -24,6 +38,22 @@ export async function build(project: string, m: AppManifest, opts: IosOptions) {
     ...(release ? ["--release"] : []),
     ...(opts.iphone ? ["--device", ...(opts.identity ? ["--identity", opts.identity] : []), ...(opts.profile ? ["--profile", opts.profile] : [])] : [])],
   { stdio: "inherit" });
+  return app;
+}
+
+/** The most that one of these devices cools away, an iPad (iphone/ThreeRT/Page.swift tells each its own). */
+const WATTS = 8;
+
+/** A ray traced game: always the release build, since a frame of it takes seconds without optimization. */
+async function buildTraced(project: string, m: AppManifest, opts: IosOptions) {
+  if (opts.identity || opts.profile) throw new Error("A ray traced game is signed by Xcode: give --team instead of --identity and --profile");
+  const team = opts.team ?? process.env.THREERT_TEAM;
+  if (!team) throw new Error(`An iPhone runs signed apps only: --team <your Apple team's id> or THREERT_TEAM in the environment (developer.apple.com › Membership)`);
+  const staged = await packageProject(project, m, { out: join(project, ".threert", "bundle"), exclude: beyond(m, WATTS) });
+  stageIdentity(project, m, staged.out);
+  const name = fileName(m, true), app = join(project, "build/iphone", opts.archive ? name.replace(/app$/, "xcarchive") : name);
+  execFileSync("node", [join(REPO, "iphone/game.ts"), "--app", staged.out, "--out", app, "--build-dir", join(project, ".threert", "iphone"),
+    "--team", team, ...(opts.id ? ["--id", opts.id] : []), ...(opts.interpreted ? ["--interpreted"] : [])], { stdio: "inherit" });
   return app;
 }
 
@@ -88,7 +118,14 @@ export function stopLogs() { console_?.kill(); console_ = undefined; }
 export function unforward(_udid: string, _port: number) { /* nothing was forwarded */ }
 
 export async function run(project: string, m: AppManifest, opts: IosOptions) {
-  if (opts.iphone) throw new Error("threert run ios starts the simulator app. For an iPhone, use threert build ios --iphone and install the .app with Xcode or devicectl.");
+  if (opts.archive) throw new Error("An archive is not run: threert build ios --archive");
+  if (opts.iphone || m.renderer === "hybrid") {
+    const udid = iphone(opts.device), app = await build(project, m, opts);
+    execFileSync("xcrun", ["devicectl", "device", "install", "app", "--device", udid, app], { stdio: "inherit" });
+    // With a TTY what the app writes follows.
+    execFileSync("xcrun", ["devicectl", "device", "process", "launch", "--device", udid, "--terminate-existing", ...(process.stdout.isTTY ? ["--console"] : []), opts.id ?? m.id], { stdio: "inherit" });
+    return;
+  }
   const udid = device(opts.device);
   const app = await build(project, m, opts);
   install(udid, app);

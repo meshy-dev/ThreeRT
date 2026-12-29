@@ -13,6 +13,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+mod frame_clock;
 mod fullscreen;
 mod gamepads;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -24,6 +25,7 @@ mod pointer_lock;
 mod session;
 
 pub use page::Requests;
+use frame_clock::FrameClock;
 use placement::{Viewport, page_scale};
 
 const SCENES: [&str; 5] = ["circuit", "gallery", "kaleido", "studio", "orrery"];
@@ -100,7 +102,7 @@ fn read_range(
     Ok(bytes)
 }
 
-fn asset_dir(script: &str) -> std::path::PathBuf {
+pub fn asset_dir(script: &str) -> std::path::PathBuf {
     std::path::Path::new(script).with_file_name("_assets")
 }
 
@@ -601,7 +603,7 @@ struct Preview<'a> {
     resized: Option<Viewport>,
     // Drop the child view before its parent and the native GPU surface.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    hud: hud::Hud,
+    hud: Rc<hud::Hud>,
     #[cfg(windows)]
     session: Option<session::Session>,
     window: Option<Arc<Window>>,
@@ -631,6 +633,9 @@ struct Preview<'a> {
     timing: FrameTiming,
     acquire_attempts: Vec<[u64; 2]>,
     bounded_present: bool,
+    clock: FrameClock,
+    /// The display that the window is on, or its rate, may have changed.
+    moved: bool,
 }
 
 impl Preview<'_> {
@@ -671,11 +676,10 @@ impl Preview<'_> {
         self.live = None;
         let page = Page::open(self.opts, self.viewport.logical(), self.viewport.scale, Some(&visit));
         (self.ctx, self.sys, self.page) = (page.c, page.sys, page.asks.clone());
-        let ran = page.run(self.opts, self.code);
         self.live = Some(page);
-        if !ran {
-            return Err("the page's script failed".into());
-        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.hud.restart().map_err(|e| e.to_string())?;
+        self.run_page()?;
         if let Some(pads) = &mut self.gamepads {
             pads.forget();
         }
@@ -685,9 +689,17 @@ impl Preview<'_> {
         // (It hears at once if it cannot be seen, or has not the focus.)
         self.hidden = false;
         self.focused = true;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        self.hud.restart().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    fn run_page(&self) -> Result<(), String> {
+        // (A measurement of the window has only its canvas.)
+        #[cfg(windows)]
+        if !self.opts.demo.window_bench {
+            self.hud.install(self.ctx, self.sys);
+        }
+        let ran = self.live.as_ref().is_some_and(|page| page.run(self.opts, self.code));
+        if ran { Ok(()) } else { Err("the page's script failed".into()) }
     }
 
     /// A window can pass through several sizes at once, as on its way to the full screen. The page hears of the last.
@@ -697,9 +709,7 @@ impl Preview<'_> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.hud.resize(size).map_err(|e| e.to_string())?;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if let Some(window) = &self.window {
-            self.hud.scale(viewport.scale, window.scale_factor()).map_err(|e| e.to_string())?;
-        }
+        self.hud.scale(viewport.scale).map_err(|e| e.to_string())?;
         self.last = None;
         if let (Some(config), Some(surface)) = (&mut self.config, &self.surface)
             && (size.width, size.height) != (config.width, config.height)
@@ -901,7 +911,14 @@ impl Preview<'_> {
             if self.user_entry {
                 self.sys.set(self.ctx, "frameIndex", self.ctx.num(self.frames as f64));
             }
-            call_rt(self.ctx, "frame", rt::page_now());
+            // A page that waits for the display gets the display's steps. (The others run as fast as they can.)
+            if std::mem::take(&mut self.moved) {
+                let paced = config.present_mode == wgpu::PresentMode::Fifo && !benchmark && !self.opts.demo.smoke;
+                let display = win.current_monitor().filter(|_| paced);
+                self.clock.set_refresh(display.and_then(|m| m.refresh_rate_millihertz()));
+            }
+            let time = self.clock.next(rt::page_now());
+            call_rt(self.ctx, "frame", time);
         }
         let _ = webgpu::materialize_window_canvas();
         let returned = tick();
@@ -1225,6 +1242,7 @@ impl Preview<'_> {
             }
             // The window moved to another monitor, or the player changed the setting. (The size may stay as it is.)
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.moved = true;
                 let size = self.resized.unwrap_or(self.viewport).size;
                 self.resized = Some(Viewport { size, scale: page_scale(self.opts, scale_factor) });
             }
@@ -1233,6 +1251,7 @@ impl Preview<'_> {
                 let scale = self.resized.unwrap_or(self.viewport).scale;
                 self.resized = Some(Viewport { size, scale });
             }
+            WindowEvent::Moved(_) => self.moved = true,
             WindowEvent::RedrawRequested if self.paused => self.last = None,
             _ => {}
         }
@@ -1244,6 +1263,7 @@ impl Preview<'_> {
             return;
         }
         rt::drain();
+        jsc::chores(self.ctx);
         webgpu::poll();
         if webgpu::idle_until_callback(Duration::ZERO) {
             call_rt(self.ctx, "gpu", rt::page_now());
@@ -1251,7 +1271,7 @@ impl Preview<'_> {
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));
-            call_rt(self.ctx, "timers", now);
+            rt::run_timers(self.ctx, now).unwrap_or_else(|e| eprintln!("[js] {e}"));
         }
         // DOM work must also run on an idle menu or after a one-shot draw.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1405,6 +1425,9 @@ fn leave(c: Ctx) -> String {
 impl Drop for Preview<'_> {
     fn drop(&mut self) {
         webgpu::wait_present();
+        // (The page's scripts hold on to it. They still run once, as the page goes.)
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.hud.close();
     }
 }
 
@@ -1414,24 +1437,33 @@ impl<'a> Preview<'a> {
         let window = placement::open(opts, el)?;
         let viewport = Viewport { size: window.inner_size(), scale: page_scale(opts, window.scale_factor()) };
         let page = Page::open(opts, viewport.logical(), viewport.scale, None);
-        if !page.run(opts, code) {
-            return Err("the page's script failed".into());
-        }
-        let mut preview = Self::new(opts, code, page, viewport);
+        let mut preview = Self::new(opts, code, page, viewport, &window);
+        preview.run_page()?;
+        preview.heed_entry();
         // (A synchronous first draw stays on the canvas until there is a surface to present it to.)
         preview.show(window)?;
         Ok(preview)
     }
 
-    fn new(opts: &'a Opts, code: &'a Code, page: Page, viewport: Viewport) -> Self {
+    /// What the script says of itself, once it has run.
+    fn heed_entry(&mut self) {
+        let (c, sys) = (self.ctx, self.sys);
+        let choice = |list: &[&str], name| list.iter().position(|&one| one == sys.get(c, name).to_string(c)).unwrap_or(0);
+        self.user_entry = sys.get(c, "userEntry").to_i32(c) == 1;
+        self.sampling = choice(&RAY_SAMPLING, "raySampling");
+        self.reflection = choice(&REFLECTION_MODES, "reflectionMode");
+        self.half_rays = sys.get(c, "rayScale").to_num(c) == 0.5;
+    }
+
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
+    fn new(opts: &'a Opts, code: &'a Code, page: Page, viewport: Viewport, window: &Arc<Window>) -> Self {
         let (ctx, sys) = (page.c, page.sys);
-        let user_entry = sys.get(ctx, "userEntry").to_i32(ctx) == 1;
         Self {
             opts,
             code,
             ctx,
             sys,
-            user_entry,
+            user_entry: false,
             page: page.asks.clone(),
             live: Some(page),
             screen: fullscreen::Screen::default(),
@@ -1444,7 +1476,7 @@ impl<'a> Preview<'a> {
             resized: None,
             pointer_lock: pointer_lock::PointerLock::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            hud: hud::Hud::default(),
+            hud: hud::Hud::new(opts, window, viewport.scale),
             #[cfg(windows)]
             session: None,
             window: None,
@@ -1452,14 +1484,8 @@ impl<'a> Preview<'a> {
             config: None,
             paused: false,
             warmup: 0,
-            sampling: RAY_SAMPLING
-                .iter()
-                .position(|&mode| mode == sys.get(ctx, "raySampling").to_string(ctx))
-                .unwrap_or(0),
-            reflection: REFLECTION_MODES
-                .iter()
-                .position(|&mode| mode == sys.get(ctx, "reflectionMode").to_string(ctx))
-                .unwrap_or(0),
+            sampling: 0,
+            reflection: 0,
             scene: opts.demo.scene,
             input: 0,
             cursor: None,
@@ -1467,7 +1493,7 @@ impl<'a> Preview<'a> {
             modifiers: 0,
             raster: matches!(opts.demo.mode.as_str(), "raster" | "maps"),
             maps: opts.demo.mode == "maps",
-            half_rays: sys.get(ctx, "rayScale").to_num(ctx) == 0.5,
+            half_rays: false,
             polished: opts.demo.polished,
             last: None,
             frames: 0,
@@ -1477,6 +1503,8 @@ impl<'a> Preview<'a> {
             present_parts: Vec::new(),
             timing: FrameTiming::default(),
             acquire_attempts: Vec::new(),
+            clock: FrameClock::new(),
+            moved: true,
             bounded_present: cfg!(windows) && webgpu::adapter().get_info().backend == wgpu::Backend::Vulkan,
         }
     }

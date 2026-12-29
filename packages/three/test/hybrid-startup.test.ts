@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planRayGrid } from "../src/hybrid/settings/options.ts";
+import { type HybridOptions, planRayGrid } from "../src/hybrid/settings/options.ts";
 import * as THREE from "three/webgpu";
 import { VisibilityPipelines } from "../src/hybrid/pipelines.ts";
 import type { EffectShader, Entry } from "../src/hybrid/view/program.ts";
 import { HitTextures } from "../src/hybrid/scene/surface.ts";
 import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
 import { ViewParams } from "../src/hybrid/view/view.ts";
+import type { ShadowTint } from "../src/hybrid/materials/alpha.ts";
 import { shadersOf } from "./view-program.ts";
 
 Object.assign(globalThis, { GPUShaderStage: { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 } });
@@ -100,6 +101,38 @@ test("every effect has its own rays and targets, and counts its rays once", () =
   assert.equal(new Set(all).size, all.length);
   assert.ok(all.length > 8);
   for (const code of Object.values(others)) assert.deepEqual(counted(code), []);
+});
+
+test("transparent surfaces dim the light, and color it where Three's shadows have a color", () => {
+  const renderer = { shadowMap: { transmitted: false } } as THREE.WebGPURenderer;
+  const hits = new BounceMaterials(renderer, { limits: { maxSampledTexturesPerShaderStage: 16, maxTextureArrayLayers: 256 } } as GPUDevice,
+    () => { throw Error("unexpected texture"); }, "hardware", false, true);
+  assert.equal(hits.shadowTint, "none");
+  hits.tintedShadows = true;
+  assert.equal(hits.shadowTint, "gray");
+  renderer.shadowMap.transmitted = true;
+  assert.equal(hits.shadowTint, "color");
+  hits.dispose();
+  const visibility = (shadowTint: ShadowTint) => shadersOf({ shadowTint, colored: shadowTint === "color" }).shadows;
+  assert.doesNotMatch(visibility("none"), /through \*=|chroma/);
+  assert.match(visibility("gray"), /vec3f\(dot\(through, /);
+  assert.doesNotMatch(visibility("gray"), /chroma/);
+  assert.match(visibility("color"), /select\(through, .*chroma/s);
+});
+
+test("the workgroup reads each ray cell once, and leaves out reflections where no ray is in its reach", () => {
+  const resolve = (options: HybridOptions) => shadersOf({
+    motion: true, paths: () => "", grid: planRayGrid({ diffuseSamples: 1, reflectionSamples: 1, ...options }), screenProbes: true, diffuseRays: false,
+  }).resolve!;
+  const half = resolve({ rayScale: 0.5 }), full = resolve({}), mixed = resolve({ rayScale: 0.5, shadowRayScale: 1 });
+  assert.match(half, /var<workgroup> cells2: array<Cell2, 64>/);
+  assert.match(full, /var<workgroup> cells1: array<Cell1, 144>/);
+  assert.doesNotMatch(half, /readCell1/);
+  assert.doesNotMatch(full, /readCell2/);
+  // Only the grid of the reflections says whether there are any. The loop over the shadows goes on without them.
+  assert.ok(mixed.includes("if (cells2[i].sent > 0.0)") && !mixed.includes("cells1[i].sent"));
+  assert.match(mixed, /y <= radius1; y\+\+/);
+  assert.match(mixed, /y <= radius2 && reflects; y\+\+/);
 });
 
 test("the pass that visits every cell counts the receivers, whichever effect has the finest grid", () => {
@@ -312,7 +345,7 @@ test("secondary filters change bindings without duplicating the material graph o
       assert.equal(textures.count, n);
       assert.equal(textures.packed, 0);
       assert.equal(textures.copies, 0);
-      assert.equal(list.length, 1 + 2 * textures.bindings);
+      assert.equal(list.length, 1 + 2 * Number(textures.bindings));
       assert.ok(list.every(Boolean));
       return hits.paths!("receivers");
     };
@@ -320,6 +353,46 @@ test("secondary filters change bindings without duplicating the material graph o
     assert.equal(variant(9), variant(12));
     assert.notEqual(variant(8), variant(9));
     hits.dispose();
+    // With a table all of them are as they are, and another one changes no shader.
+    const able = { ...device, features: new Set(["threert-texture-tables"]) } as unknown as GPUDevice;
+    const tabled = new BounceMaterials(renderer, able, () => image);
+    const many = Array.from({ length: 1030 }, () => texture.clone());
+    const views = many.map(() => ({ ...image }));
+    const table = new HitTextures(renderer, able, t => views[many.indexOf(t as THREE.DataTexture)]);
+    const fill = (n: number) => {
+      table.begin();
+      for (const t of many.slice(0, n)) table.add(t);
+      table.upload();
+      assert.equal(table.packed + table.copies, 0);
+      const { transforms, ...rest } = table.resources();
+      assert.ok(transforms);
+      return rest as unknown as { images: GPUTexture[]; filters: GPUSampler[] };
+    };
+    const few = fill(2);
+    assert.deepEqual([few.images, few.filters.length], [views.slice(0, 2), 1]);
+    assert.equal(fill(2).images, few.images);
+    many[1].wrapS = THREE.RepeatWrapping;
+    const wrapped = fill(2);
+    assert.notEqual(wrapped.images, few.images);
+    assert.deepEqual(
+      wrapped.filters.map(f => (f as GPUSamplerDescriptor).addressModeU),
+      ["clamp-to-edge", "repeat"]
+    );
+    assert.equal(fill(40).images.length, 40);
+    assert.equal(table.skipped, 0);
+    assert.equal(fill(1030).images.length, 1024);
+    assert.equal(table.skipped, 6);
+    table.dispose();
+    const shader = (n: number) => {
+      tabled.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), ViewParams.create(), 0);
+      for (const t of many.slice(0, n)) tabled.textures.add(t);
+      tabled.assemble();
+      return tabled.paths!("receivers");
+    };
+    assert.equal(shader(1), shader(40));
+    assert.match(shader(1), /textureSampleGrad\(images\[u32\(slot\)-1u\], filters\[/);
+    assert.doesNotMatch(shader(0), /binding_array/);
+    tabled.dispose();
     const narrow = { limits: { ...device.limits, maxSamplersPerShaderStage: 5 } } as GPUDevice;
     const capped = new HitTextures(renderer, narrow, () => image);
     capped.count = 7;

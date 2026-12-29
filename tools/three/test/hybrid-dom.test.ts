@@ -195,7 +195,7 @@ test("an element fills the screen once the window does, and Escape or the page e
   const { doc, sys, g } = guest();
   let time = 0;
   sys.now = () => time;
-  const timers = () => { time += 1; g.__rt.timers(time); };
+  const timers = () => { time += 1; while (g.__rt.timers(time)); };
   doc.body.innerHTML = "<div id=game><p id=map></p></div>";
   const game = doc.querySelector("#game"), map = doc.querySelector("#map");
   const log: string[] = [], asked: boolean[] = [];
@@ -396,12 +396,12 @@ test("an idle page can add controls after the first draw, patch them and resync 
   sys.hudEvent({ type: "pointer", node, event: "click", init: { clientX: 34, clientY: 34 } });
   assert.deepEqual(events, ["span", "window"]);
   await Promise.resolve();
-  sys.hudFlush(150, false);
+  assert.equal(sys.hudFlush(150, false), undefined);
   button.firstChild.textContent = "second";
   await Promise.resolve();
   const patch = sys.hudFlush(200, false);
   assert.equal(patch.body, undefined);
-  assert.equal(patch.patches[0].text, "second");
+  assert.equal(JSON.stringify(patch.patches[0].inline), '[["span",null,"second"]]');
   assert.equal(sys.hudFlush(300, false), undefined);
   const again = sys.hudFlush(400, true);
   assert.match(again.body, /second/);
@@ -564,7 +564,7 @@ test("a page that loads again goes on where the one before it stopped", async ()
     return { ...now, here, type: () => g.performance.getEntriesByType("navigation")[0].type };
   };
   let time = 0;
-  const later = (g: any) => g.__rt.timers(time += 1);
+  const later = (g: any) => { for (time += 1; g.__rt.timers(time);); };
   // (Each of these is what a current browser does with the same page.)
   let { g, doc, here, type } = visit();
   later(g);

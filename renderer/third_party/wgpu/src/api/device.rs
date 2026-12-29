@@ -965,10 +965,21 @@ impl Device {
     /// [`Features::EXPERIMENTAL_RAY_QUERY`]: wgt::Features::EXPERIMENTAL_RAY_QUERY
     #[must_use]
     pub fn create_tlas(&self, desc: &CreateTlasDescriptor<'_>) -> Tlas {
-        let tlas = self.inner.create_tlas(desc);
+        Self::tlas(self.inner.create_tlas(desc), desc)
+    }
 
+    /// ThreeRT patch: a TLAS that keeps its instances in `instances`, one after another as the backend wants them, with
+    /// the transform first. The buffer needs [`BufferUsages::TLAS_INPUT`] and [`BufferUsages::COPY_DST`]. Shaders may
+    /// write the transforms of those which are [`TlasInstance::placed`](crate::TlasInstance::placed), and nothing else.
+    #[cfg(wgpu_core)]
+    #[must_use]
+    pub fn create_tlas_in(&self, desc: &CreateTlasDescriptor<'_>, instances: &Buffer) -> Tlas {
+        Self::tlas(self.inner.as_core().create_tlas_in(desc, Some(instances)), desc)
+    }
+
+    fn tlas(inner: crate::dispatch::DispatchTlas, desc: &CreateTlasDescriptor<'_>) -> Tlas {
         Tlas {
-            inner: tlas,
+            inner,
             instances: vec![None; desc.max_instances as usize],
             lowest_unmodified: 0,
             // (the first build writes every instance)

@@ -10,6 +10,13 @@ export const volumeCapacity = 8;
 /** Lights with a shadow at the camera. A byte holds the place of one, and its last value stands for none. */
 export const shadowLightCapacity = 255;
 export const emitterCapacity = 16;
+export const stillLampCapacity = 24;
+/** Of balls around what moves through a prepared scene. */
+export const moverCapacity = 64;
+/** More of them than that, or one of an unknown size: rays look everywhere. */
+export const MOVERS_ANYWHERE = 0xffffffff;
+/** The most that `maxTransparentLayers` can ask for. */
+export const layerCapacity = 16;
 
 export const LocalMedium = struct("LocalMedium", {
   worldToLocal: mat4x4f,
@@ -37,8 +44,10 @@ export const ViewParams = struct("ViewParams", {
   phase: u32,
   /** In frames. Zero without any motion. */
   historyLimit: u32,
-  /** Whether light adds up here. A reconstruction can do it in its own place. */
+  /** Whether the light of the rays adds up here. A reconstruction can do it in its own place. */
   accumulates: u32,
+  /** The same for the light of the probes, which adds up here in any case. */
+  probesAccumulate: u32,
   hasPreviousView: u32,
   /** Whether light of the last frame is still valid. */
   hasHistory: u32,
@@ -62,11 +71,16 @@ export const ViewParams = struct("ViewParams", {
   meteredExposure: vec4u,
 
   lightCount: u32,
+  /** The slots of every pixel, where so few lights shine that each has a channel of its own: a byte for each, as in
+   * shadow-channels.ts. Zero where the pixels have to choose. */
+  fewLights: u32,
   shadowSamples: u32,
   occlusionSamples: u32,
   diffuseRays: u32,
   reflectionRays: u32,
   reflectionBounces: u32,
+  /** From this roughness on there are no rays, where the options say so (`reflectionRoughness`). */
+  reflectionLimit: f32,
   /** Whether a reflection finds its hit in the last picture. */
   reusesPicture: u32,
   transparentLayers: u32,
@@ -103,6 +117,8 @@ export const ViewParams = struct("ViewParams", {
   /** The depth where the cells in the air begin: the near plane of an orthographic camera. */
   cellStart: f32,
   mediaCount: u32,
+  /** A bit for each volume that only the rays for reflections meet. */
+  mirroredMedia: u32,
   media: array(LocalMedium, volumeCapacity),
 
   emitterCount: u32,
@@ -110,6 +126,13 @@ export const ViewParams = struct("ViewParams", {
   ranksEmitters: u32,
   emitterPower: array(vec4f, emitterCapacity / 4),
   emitterBounds: array(vec4f, emitterCapacity),
+
+  /** The lamps whose light is in a prepared scene already: their places and strengths, then their ranges and radii. */
+  stillLampCount: u32,
+  stillLamps: array(vec4f, 2 * stillLampCapacity),
+  /** Balls around those who move there (scene/movers.ts). A ray that passes all of them need not be sent. */
+  moverCount: u32,
+  movers: array(vec4f, moverCapacity),
 
   /** The strongest distant light, black without any. One with a shadow comes first. */
   sun: Light,
@@ -124,18 +147,31 @@ export function writeSettings(params: ViewParams, options: HybridOptions) {
   if (diffuseSamples >= 1 || reflectionSamples >= 1) {
     params.reflectionRays = Math.floor(clamp(reflectionSamples, 0, 64));
     params.reflectionBounces = options.reflectionBounces ?? 1;
-    params.transparentLayers = options.maxTransparentLayers ?? 4;
+    params.transparentLayers = Math.min(options.maxTransparentLayers ?? 4, layerCapacity);
     params.transmissionCrossings = options.maxTransmissionCrossings ?? 4;
   }
   params.shadowSamples = Math.floor(clamp(options.shadowSamples ?? 8, 1, 128));
   params.occlusionRadius = clamp(options.aoRadius ?? 1, 0, 1e6);
   params.occlusionSamples = params.occlusionRadius ? Math.floor(clamp(occlusionSamples(options), 0, 128)) : 0;
   params.normalBias = clamp(options.normalBias ?? 0.002, 0, 1e3);
-  params.occlusionStrength = clamp(options.aoStrength ?? 1, 0, 1);
+  params.occlusionStrength = clamp(options.aoStrength ?? 1, 0, options.stillOcclusion ? 2 : 1);
   params.shadowDistance = clamp(options.shadowDistance ?? 1000, 0.001, 1e8);
 }
 
 const matrix = new THREE.Matrix4(), vector = new THREE.Vector3();
+
+/** The lamps that a prepared scene has in its light. They are not drawn, so nobody has placed them for this frame. */
+export function writeStillLamps(params: ViewParams, lamps: readonly THREE.PointLight[], radius: number) {
+  let count = 0;
+  for (const lamp of lamps) {
+    const { r, g, b } = lamp.color, power = lamp.intensity * (0.2126 * r + 0.7152 * g + 0.0722 * b);
+    if (!(power > 0) || count === stillLampCapacity) continue;
+    const { x, y, z } = lamp.getWorldPosition(vector), range = lamp.distance > 0 ? lamp.distance : 1e6;
+    params.stillLamps.set([x, y, z, power, range, (lamp.userData.radius as number | undefined) ?? radius, 0, 0], 8 * count);
+    count++;
+  }
+  params.stillLampCount = count;
+}
 
 export function writeCamera(params: ViewParams, camera: THREE.Camera) {
   depthTransform(camera, matrix).toArray(params.worldFromClip);

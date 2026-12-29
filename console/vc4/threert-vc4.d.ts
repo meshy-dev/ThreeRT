@@ -19,10 +19,11 @@ declare module "threert-vc4/tsl" {
   }
   export function own(material: unknown, object: unknown, layout: Layout): { own: Own; binding: Binding };
   export function digest(own: Own): string;
-  export interface Layout { words: number; attributes: Record<string, Attribute> }
+  export interface Layout { words: number; streams?: number[]; attributes: Record<string, Attribute> }
   export interface Nodes {
     name: string;
     layout: Layout;
+    position?: unknown;
     clip?: unknown;
     perspective?: boolean;
     color: unknown;

@@ -2490,6 +2490,14 @@ native code under `android/native/src` or Java beside `RuntimeSurface`.
   reproduces it every time. The kernel gives out the address after the highest one in use, so a long session passes
   one boundary after the other (the game three in ten minutes). Before commands are recorded, the client asks for an
   address (11 µs), and within 64 MB of a boundary a sparse buffer without memory takes the rest of the way.
+- **No copies of a struct from a uniform array** (`Struct.loader`, `packages/three/src/hybrid/graph/struct.ts`). After
+  `let lamp = params.lights[i]`, every number packed behind a `vec3f` (`kind`, `shadow`, `range`, the cone) is wrong, and
+  `params.lights[i].kind` is right. Nothing reports it. The sun was taken for a lamp near the origin: false shadows all
+  over a sunlit road, and at night the wrong lamps for a pixel. A loader reads the block field by field.
+- **A ray query that stops at its first candidate** hangs the GPU, and the watchdog restarts the device, when the only
+  flag is `CULL_OPAQUE` (0x40). Go on to the end of the query, or ask for opaque triangles alone.
+- **One acceleration structure for each kind of surface** of a static scene, not one for each block of it
+  (`PLACE`, `packages/three/src/prepare/still.ts`). Its hardware is slow where instances overlap.
 - **Room for the visibility streams** (`streams.rs`, boot field `visibilityRoom`). The GPU draws a large pass in tiles
   and first writes down which draws and triangles reach each tile. When a frame overflows those buffers, the driver
   doubles them at the next `vkQueueSubmit` and frees the old ones, now and then while the GPU still writes to them.

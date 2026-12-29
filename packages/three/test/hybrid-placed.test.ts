@@ -3,7 +3,8 @@ import { test, type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { float } from "three/tsl";
 import { DeformationInputs } from "../src/hybrid/scene/deform-inputs.ts";
-import { InstanceVertices, trianglesPerCopy } from "../src/hybrid/scene/instance-vertices.ts";
+import { BatchedObjects } from "../src/hybrid/scene/batched.ts";
+import { InstanceVertices, ObjectVertices, trianglesPerCopy } from "../src/hybrid/scene/instance-vertices.ts";
 import { MotionTable } from "../src/hybrid/view/motion.ts";
 
 function buffers(t: TestContext) {
@@ -26,7 +27,7 @@ function buffers(t: TestContext) {
   return { device, words };
 }
 
-test("rest uploads without refit support leave the input range unknown", t => {
+test("vertices and placements are uploaded as they are", t => {
   const { device, words } = buffers(t);
   const g = new T.PlaneGeometry();
   const inputs = new DeformationInputs();
@@ -35,48 +36,12 @@ test("rest uploads without refit support leave the input range unknown", t => {
   const rest = inputs.rest(device, g, []);
   assert.equal(words[0], g.attributes.position.getX(0));
   assert.equal(inputs.bytes, rest.buffer.size);
-  assert.equal(rest.magnitude, Infinity);
-});
-
-test("instance uploads without refit support leave the input range unknown", t => {
-  const { device, words } = buffers(t);
-  const g = new T.PlaneGeometry();
   const mesh = new T.InstancedMesh(g, new T.MeshBasicMaterial(), 1);
   mesh.setMatrixAt(0, new T.Matrix4().makeTranslation(4, 0, 0));
-  const copies = new InstanceVertices(1, 0);
-  copies.update(device, mesh, g, []);
+  new InstanceVertices(1, 0).update(device, mesh, g, []);
   assert.equal(words[12], 4);
-  assert.equal(copies.magnitude, Infinity);
-  const packed = new InstanceVertices(1, 1);
-  packed.update(device, mesh, g, [new T.InstancedBufferAttribute(new Float32Array([12]), 1)]);
+  new InstanceVertices(1, 1).update(device, mesh, g, [new T.InstancedBufferAttribute(new Float32Array([12]), 1)]);
   assert.equal(words[16], 12);
-  assert.equal(packed.magnitude, Infinity);
-});
-
-test("refit input bounds cover the uploaded prefix and expire with the placement data", t => {
-  const { device } = buffers(t);
-  const g = new T.PlaneGeometry();
-  const mesh = new T.InstancedMesh(g, new T.MeshBasicMaterial(), 3);
-  const copies = new InstanceVertices(3, 0, true);
-  mesh.setMatrixAt(1, new T.Matrix4().makeTranslation(-8, 0, 0));
-  mesh.setMatrixAt(2, new T.Matrix4().makeTranslation(Infinity, 0, 0));
-  copies.update(device, mesh, g, [], 2);
-  assert.equal(copies.magnitude, 8);
-  copies.update(device, mesh, g, [], 3);
-  assert.equal(copies.magnitude, Infinity);
-  mesh.setMatrixAt(2, new T.Matrix4());
-  mesh.instanceMatrix.needsUpdate = true;
-  copies.update(device, mesh, g, [], 3);
-  assert.equal(copies.magnitude, 8);
-
-  const extra = new T.InstancedBufferAttribute(new Float32Array([1, 2, NaN]), 1);
-  const packed = new InstanceVertices(3, 1, true);
-  packed.update(device, mesh, g, [extra], 3);
-  assert.ok(Number.isNaN(packed.magnitude));
-  extra.setX(2, -9);
-  extra.needsUpdate = true;
-  packed.update(device, mesh, g, [extra], 3);
-  assert.equal(packed.magnitude, 9);
 });
 
 test("placed copies concatenate complete triangles and preserve coverage boundaries", t => {
@@ -137,6 +102,82 @@ test("a changing live prefix reuses rebased indices but never exposes unused tri
   assert.equal(copies.indexCount, 0);
   assert.equal(copies.index, undefined);
   copies.dispose();
+});
+
+test("the objects of a batch have vertices and corners of their own", t => {
+  const { device, words } = buffers(t);
+  const plane = new T.PlaneGeometry(), circle = new T.CircleGeometry(1, 3);
+  const batch = new T.BatchedMesh(6, 24, 48, new T.MeshBasicMaterial());
+  const shapes = [batch.addGeometry(plane, 6, 9), batch.addGeometry(circle, 8, 12)];
+  const objects = new BatchedObjects(batch), { layout } = objects.mesh;
+  for (const [i, shape] of [1, 0, 1].entries()) batch.setMatrixAt(batch.addInstance(shapes[shape]), new T.Matrix4().makeTranslation(i + 1, 0, 0));
+  const section = { material: batch.material as T.Material, group: 0, start: 0, count: Infinity };
+  const vertices = new ObjectVertices(6, 0, layout);
+  t.after(() => vertices.dispose());
+  /** The corners of each object, by the vertices it has for itself. */
+  function look() {
+    const mesh = objects.begin();
+    objects.ranges();
+    objects.place(section, false, false);
+    objects.arrange();
+    vertices.update(device, mesh, batch.geometry, [], mesh.count);
+    const packets = vertices.packets(objects.shapes, objects.edits);
+    const each = Array.from(packets.objects, i => {
+      const start = layout.starts[i], { count } = objects.shapes[i]!;
+      return { own: [...vertices.corners.own.subarray(start, start + count)], shared: [...(vertices.corners.array as Uint32Array).subarray(start, start + count)] };
+    });
+    return { packets, each, version: layout.version, blocks: [...layout.blocks.subarray(0, 2 * mesh.count)] };
+  }
+  const at = (g: T.BufferGeometry, first: number) => [...g.index!.array].map(i => i + first);
+  const first = look();
+  assert.deepEqual([layout.vertices, layout.corners], [5 + 4 + 5, 9 + 6 + 9]);
+  // Where each object begins, and which vertex of the batch that is.
+  assert.deepEqual(first.blocks, [0, 6, 5, 0, 9, 6]);
+  assert.deepEqual(first.each, [
+    { own: at(circle, 0), shared: at(circle, 6) },
+    { own: at(circle, 9), shared: at(circle, 6) },
+    { own: at(plane, 5), shared: at(plane, 0) },
+  ]);
+  // The two circles lie next to each other and are one section, with three triangles for each.
+  assert.deepEqual([...first.packets.sections], [0, 18, 0, 18, 6, 0]);
+  assert.deepEqual([...first.packets.runs], [0, 3, 2, 2]);
+  assert.deepEqual([...first.packets.objects], [0, 2, 1]);
+  assert.equal(vertices.index!.array, vertices.corners.own);
+  assert.equal(words[16 + 12], 2);
+  assert.equal(look().packets, first.packets);
+
+  // A move and a hidden object leave all of them where they are.
+  batch.setMatrixAt(0, new T.Matrix4());
+  assert.equal(look().packets, first.packets);
+  batch.setVisibleAt(1, false);
+  const hidden = look();
+  assert.equal(hidden.version, first.version);
+  assert.deepEqual(hidden.each, first.each.slice(0, 2));
+  batch.setVisibleAt(1, true);
+  assert.equal(look().version, first.version);
+
+  // Other vertices of the same shape do not change the corners, and other corners do.
+  batch.setGeometryAt(shapes[0], new T.PlaneGeometry(2, 2));
+  assert.equal(look().version, first.version + 1);
+  const position = batch.geometry.getAttribute("position") as T.BufferAttribute;
+  position.addUpdateRange(0, 3);
+  position.needsUpdate = true;
+  assert.equal(look().version, first.version + 1);
+
+  batch.deleteInstance(0);
+  const less = look();
+  assert.deepEqual(less.blocks, [0, 0, 0, 0, 4, 6]);
+  assert.deepEqual(less.each.map(e => e.own), [at(plane, 0), at(circle, 4)]);
+  assert.deepEqual([...vertices.corners.own.subarray(layout.corners)], new Array(vertices.corners.count - layout.corners).fill(0));
+
+  // One that is hidden between others with as many triangles parts them.
+  for (let i = 0; i < 2; i++) batch.addInstance(shapes[1]);
+  assert.deepEqual([...look().packets.sections], [0, 27, 0, 27, 6, 0]);
+  batch.setVisibleAt(2, false);
+  const parted = look().packets;
+  assert.deepEqual([...parted.sections], [0, 9, 0, 18, 9, 0, 27, 6, 0]);
+  assert.deepEqual([...parted.runs], [0, 3, 1, 3, 2, 2]);
+  assert.deepEqual([...parted.objects], [0, 3, 1]);
 });
 
 test("shared placement keeps one world transform and distinct motion IDs through movement and reordering", t => {

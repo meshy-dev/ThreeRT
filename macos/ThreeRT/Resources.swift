@@ -7,8 +7,14 @@ import CryptoKit
 import Foundation
 
 enum Paths {
+    /// A path a test run gives (Hooks.swift). One without a leading slash is in the app's home: on an iPhone nobody knows
+    /// the folder of the app's container before the app is there.
+    static func given(_ name: String) -> String? {
+        guard let path = ProcessInfo.processInfo.environment[name], !path.isEmpty else { return nil }
+        return path.hasPrefix("/") ? path : NSHomeDirectory() + "/" + path
+    }
     /// THREERT_DATA=<folder>: a test run's own library, downloads and caches (Hooks.swift).
-    private static let data = ProcessInfo.processInfo.environment["THREERT_DATA"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    private static let data = given("THREERT_DATA").map { URL(fileURLWithPath: $0, isDirectory: true) }
     static let support: URL = {
         let base = data?.appendingPathComponent("support", isDirectory: true)
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("ThreeRT", isDirectory: true)
@@ -44,7 +50,9 @@ func sha256Hex(file: URL) -> String? {
 
 /// Content-addressed bytes: what a pin promised, once checked.
 enum Blobs {
-    static func url(_ sha: String) -> URL { Paths.blobs.appendingPathComponent(sha) }
+    /// The files of the game that an app of its own carries (iphone/Game). It has no others.
+    static var carried: [String: URL] = [:]
+    static func url(_ sha: String) -> URL { carried[sha] ?? Paths.blobs.appendingPathComponent(sha) }
     static func has(_ sha: String) -> Bool { FileManager.default.fileExists(atPath: url(sha).path) }
     static func read(_ sha: String) -> Data? { try? Data(contentsOf: url(sha), options: .mappedIfSafe) }
     /// Moves a downloaded file in when it is what `sha` names.
@@ -215,6 +223,7 @@ final class Resources {
             if Blobs.has(sha), let data = Blobs.read(sha) {
                 return answer(["type": "net", "id": id, "url": text, "status": 200, "mime": mime], method == "HEAD" ? Data() : data)
             }
+            if !Blobs.carried.isEmpty { return answer(["type": "net", "id": id, "error": "\(url.path) is missing from the app"], nil) }
             tasks[id] = HTTP.shared.download(url) { file, _, error in
                 guard let file else { return answer(["type": "net", "id": id, "error": error?.localizedDescription ?? "Download failed"], nil) }
                 guard Blobs.adopt(file, sha: sha), let data = Blobs.read(sha) else {
@@ -225,6 +234,8 @@ final class Resources {
             }
             return
         }
+        // As a web server answers for a file it does not have.
+        if !Blobs.carried.isEmpty { return answer(["type": "net", "id": id, "url": text, "status": 404, "mime": "text/plain"], Data()) }
         var request = URLRequest(url: url)
         request.httpMethod = method
         tasks[id] = HTTP.shared.get(request) { data, response, error in
@@ -259,6 +270,12 @@ final class Resources {
         default: return "application/octet-stream"
         }
     }
+}
+
+func bytes(_ n: Int64) -> String {
+    let f = ByteCountFormatter()
+    f.countStyle = .file
+    return f.string(fromByteCount: n)
 }
 
 extension Bundle {

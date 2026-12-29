@@ -32,23 +32,38 @@ export function drawInstances(o: T.Mesh | T.Sprite | T.Line | T.Points) {
   return Number.isFinite(count) ? Math.max(0,Math.floor(count)) : 0;
 }
 
+/** Whether compute shaders can write an attribute. What the CPU has of it is then only its first content. (`storage`
+ * says so of an ordinary attribute as well.) */
+export function stored(a: Attribute | undefined): a is T.StorageBufferAttribute {
+  const s = a as T.StorageBufferAttribute & T.StorageInstancedBufferAttribute | undefined;
+  return !!(s?.isStorageBufferAttribute || s?.isStorageInstancedBufferAttribute) && s!.array.BYTES_PER_ELEMENT === 4;
+}
+/** Whether only the GPU has where the vertices of a mesh are, or how they face. */
+export const storedVertices = (g: T.BufferGeometry) => stored(g.getAttribute("position")) || stored(g.getAttribute("normal"));
+const own = (a: Attribute) => a instanceof T.StorageBufferAttribute || a instanceof T.StorageInstancedBufferAttribute;
+
 export type Dependency = { name: string; source?: Attribute; instanced?: boolean; signature: number };
+/** The number of components, below zero for a value of each instance. A storage attribute has four more. */
 export function inputShape(g: T.BufferGeometry, instances: number, name: string, source?: Attribute, instanced?: boolean) {
   const a = source ?? g.getAttribute(name);
   if (!a || a.itemSize < 1 || a.itemSize > 4 || !Number.isInteger(a.itemSize) ||
-      a instanceof T.StorageBufferAttribute || a instanceof T.StorageInstancedBufferAttribute ||
-      !(a instanceof T.BufferAttribute || a instanceof T.InterleavedBufferAttribute)) return 0;
+      (own(a) && !stored(a)) || !(a instanceof T.BufferAttribute || a instanceof T.InterleavedBufferAttribute)) return 0;
   const d = divisor(a,instanced);
   if (!Number.isSafeInteger(d) || d < 0 || !Number.isSafeInteger(a.count) ||
       a.count < (d ? Math.ceil(instances/d) : g.getAttribute("position").count)) return 0;
-  return d ? -a.itemSize : a.itemSize;
+  const size = own(a) ? a.itemSize+4 : a.itemSize;
+  return d ? -size : size;
 }
 
 /** What a program asks of the mesh that it is on, and the answers. */
-export type MeshTrait = "pose" | "instances";
+export type MeshTrait = "pose" | "instances" | "instanceColor" | "batchColor";
 export type MeshTraits = Partial<Record<MeshTrait, boolean>>;
 export function hasTrait(o: T.Object3D | undefined, trait: MeshTrait) {
   if (trait === "instances") return o instanceof T.InstancedMesh;
+  // To rays the objects of a batch are copies.
+  const batch = (o as { batch?: T.BatchedMesh & { _colorsTexture?: T.Texture | null } } | undefined)?.batch;
+  if (trait === "batchColor") return !!batch?._colorsTexture;
+  if (trait === "instanceColor") return !batch && o instanceof T.InstancedMesh && !!o.instanceColor;
   const morphs = (o as T.Mesh | undefined)?.geometry?.morphAttributes;
   return o instanceof T.SkinnedMesh || !!morphs?.position || !!morphs?.normal;
 }
@@ -59,7 +74,9 @@ export function resolver(g: T.BufferGeometry, instances: number, reads: Dependen
     if (!reads.some(d => d.name === name && d.source === source && d.instanced === instanced)) {
       reads.push({ name,source,instanced,signature });
     }
-    if (signature) return { name, size: Math.abs(signature), instanced: signature < 0, source };
+    if (!signature) return;
+    const a = source ?? g.getAttribute(name), size = Math.abs(signature);
+    return { name, size: size > 4 ? size-4 : size, instanced: signature < 0, source, ...(stored(a) && { storage: a }) };
   };
 }
 
@@ -70,6 +87,38 @@ export function writeAttribute(data: Float32Array, offset: number, a: Attribute,
   data[offset+3] = a.itemSize > 3 ? a.getW(k) : 1;
 }
 
+/** So many steps from one side of a geometry to the other. */
+const steps = 2 ** 21 - 1;
+/** Whether a column has room for the place of each vertex. */
+const placed = ({ name, source, size, instanced }: HybridAttribute) => !source && !instanced && size === 2 && /^uv[1-3]$/.test(name);
+
+/** Writes where the vertices of a column of `size` rows are into the last two numbers of each row, in 21 bits for each axis.
+ * Returns the steps in a unit of length, or zero without any. */
+function writePlaces(data: Uint32Array, at: number, size: number, p: Attribute) {
+  const count = Math.min(size, p.count), axes = [p.getX, p.getY, p.getZ] as const;
+  const from = [0, 0, 0];
+  let extent = 0;
+  for (const [axis, read] of axes.entries()) {
+    let low = Infinity, high = -Infinity;
+    for (let k = 0; k < count; k++) {
+      const v = read.call(p, k);
+      low = Math.min(low, v);
+      high = Math.max(high, v);
+    }
+    from[axis] = low;
+    extent = Math.max(extent, high - low);
+  }
+  const scale = steps / extent;
+  if (!(extent > 0) || !Number.isFinite(scale)) return 0;
+  for (let k = 0; k < count; k++, at += 4) {
+    const x = Math.round((p.getX(k) - from[0]) * scale), y = Math.round((p.getY(k) - from[1]) * scale),
+      z = Math.round((p.getZ(k) - from[2]) * scale);
+    data[at + 2] = x | y << 21;
+    data[at + 3] = y >>> 11 | z << 10;
+  }
+  return scale;
+}
+
 type Slot = TriangleBlock & {
   inputs: Attribute[];
   divisors: number[];
@@ -77,12 +126,17 @@ type Slot = TriangleBlock & {
   index: T.BufferAttribute | null;
   indexVersion?: number;
   channels: number[];
+  /** The columns that have the places of the vertices, and where these are from. */
+  places: boolean[];
+  position?: Attribute;
+  positionVersion?: number;
 };
 
-type AttributeLayout = { key: string; columns: HybridAttribute[]; channels: number[] };
+type AttributeLayout = { key: string; columns: HybridAttribute[]; channels: number[]; places: boolean[] };
 const noColumns: readonly HybridAttribute[] = [];
 
 export class HitAttributes extends TriangleTable<Slot> {
+  protected readonly part = undefined;
   // Compiled declarations are immutable. Geometry bindings are checked
   // separately, even if their column arrangement has not changed.
   private readonly plans = new WeakMap<readonly HybridAttribute[], Map<number,AttributeLayout>>();
@@ -123,7 +177,7 @@ export class HitAttributes extends TriangleTable<Slot> {
       channels[channel-1] = id+1;
     }
     const key = JSON.stringify([channels,columns.map(a=>[this.key(a),a.instanced])]);
-    const plan = {key, columns, channels};
+    const plan = {key, columns, channels, places: columns.map(placed)};
     variants.set(uvMask,plan);
     return plan;
   }
@@ -138,7 +192,7 @@ export class HitAttributes extends TriangleTable<Slot> {
   }
 
   private block(g: T.BufferGeometry, declared: readonly HybridAttribute[], uvMask: number) {
-    const {key, columns, channels} = this.plan(declared,uvMask);
+    const {key, columns, channels, places} = this.plan(declared,uvMask);
     this.usedLayouts.add(key);
     let cache = this.layouts.get(key);
     if (!cache) this.layouts.set(key, cache = new WeakMap());
@@ -149,6 +203,11 @@ export class HitAttributes extends TriangleTable<Slot> {
       index?.usage === T.DynamicDrawUsage;
     let length = 1 + columns.length;
     let indexed = false;
+    const p = places.includes(true) ? g.getAttribute("position") : undefined;
+    if (!changed && known && p) {
+      const source = raw(p);
+      changed = p !== known.position || source.version !== known.positionVersion || source.usage === T.DynamicDrawUsage;
+    }
     for (let i=0; i<columns.length; i++) {
       const col = columns[i];
       const input = col.source ?? g.getAttribute(col.name);
@@ -171,13 +230,15 @@ export class HitAttributes extends TriangleTable<Slot> {
       b.index = index;
       b.indexVersion = index?.version;
       b.channels = channels;
+      b.places = places;
+      b.position = p;
+      b.positionVersion = p && raw(p).version;
     }
     return b;
   }
 
-  protected encode(b: Slot, data: Uint32Array) {
+  protected encode(b: Slot, data: Uint32Array, at: number) {
     const out = new Float32Array(data.buffer,data.byteOffset,data.length);
-    const at = b.offset*4;
     data.set(b.channels,at);
     let cursor = 1+b.inputs.length;
     data[at+3] = 0;
@@ -192,7 +253,9 @@ export class HitAttributes extends TriangleTable<Slot> {
     b.inputs.forEach((a,j) => {
       data[at+4*(j+1)] = cursor;
       data[at+4*(j+1)+1] = b.divisors[j];
+      const rows = at+4*cursor;
       for (let k=0; k<a.count; k++) writeAttribute(out, at+4*cursor++, a, k);
+      out[at+4*(j+1)+2] = b.places[j] && !stored(b.position) ? writePlaces(data, rows, a.count, b.position!) : 0;
     });
   }
 }
@@ -222,7 +285,7 @@ var<private> uvAddress: u32;
 var<private> uvTriangle: u32;
 var<private> uvBary: vec2f;
 fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {
-  uvAddress = u32(row.inputs.x);
+  uvAddress = select(placeOf(row.inputs.x), 0u, isMarked(row.inputs.x));
   uvTriangle = u32(row.inputs.y)+tri;
   uvBary = b;
 }
@@ -231,5 +294,51 @@ fn uvChannel(uv: vec2f, channel: u32) -> vec2f {
   let id = interpolants[uvAddress-1u][channel-1u];
   if (id == 0u) { return uv; }
   return readAttribute(uvAddress,uvTriangle,uvBary,0u,id-1u).xy;
+}
+fn channelPixel(channel: u32, pixel: mat2x2f) -> mat2x2f {
+  if (channel == 0u || uvAddress == 0u) { return pixel; }
+  let id = interpolants[uvAddress-1u][channel-1u];
+  if (id == 0u) { return pixel; }
+  return columnPixel(uvAddress,uvTriangle,id-1u);
+}
+`;
+
+/** What a pixel covers of a column with the places of the vertices. (`known`: there are attributes at all.) */
+export const columnPixelWGSL = (known: boolean) => /* wgsl */ `
+// The two sides of the pixel on the surface and the normal there, in the space of the object.
+var<private> uvSides: mat2x3f;
+var<private> uvNormal: vec3f;
+// Or only its size, from zero on.
+var<private> uvSize: f32;
+fn vertexPlace(v: vec4u) -> vec3f {
+  return vec3f(vec3u(v.z & 0x1fffffu, (v.z >> 21u) | ((v.w & 0x3ffu) << 11u), v.w >> 10u));
+}
+fn columnPixel(address: u32, tri: u32, column: u32) -> mat2x2f {${known ? `
+  if (address == 0u) { return mat2x2f(); }
+  let desc = interpolants[address+column];
+  let data = address-1u+desc.x;
+  let indices = interpolants[address-1u].w;
+  var vertices = vec3u(3u*tri)+vec3u(0,1,2);
+  if (indices > 0u) { vertices = interpolants[address-1u+indices+tri].xyz; }
+  let a = interpolants[data+vertices.x];
+  let b = interpolants[data+vertices.y];
+  let c = interpolants[data+vertices.z];
+  let u = vertexPlace(b)-vertexPlace(a);
+  let v = vertexPlace(c)-vertexPlace(a);
+  let n = cross(u,v);
+  let area = dot(n,n);
+  let scale = bitcast<f32>(desc.z);
+  if (scale == 0.0 || area < 1.0) { return mat2x2f(); }
+  // How fast each coordinate changes along the triangle.
+  let st = bitcast<vec2f>(a.xy);
+  let s = bitcast<vec2f>(b.xy)-st;
+  let t = bitcast<vec2f>(c.xy)-st;
+  let rate = mat2x3f(cross(v,n),cross(n,u)) * (mat2x2f(s.x,t.x,s.y,t.y) * (scale/area));
+  if (uvSize >= 0.0) { return mat2x2f(length(rate[0])*uvSize,0,0,length(rate[1])*uvSize); }
+  // The places are those without a pose. Turn the pixel back with the triangle, by the shortest way.
+  let to = n * inverseSqrt(area);
+  let rest = select(-to,to,dot(to,uvNormal) >= 0.0);
+  let turn = (rest+uvNormal) / (1.0+dot(rest,uvNormal));
+  return mat2x2f((uvSides[0]-turn*dot(rest,uvSides[0]))*rate,(uvSides[1]-turn*dot(rest,uvSides[1]))*rate);` : " return mat2x2f(); "}
 }
 `;

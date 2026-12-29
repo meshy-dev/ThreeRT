@@ -62,6 +62,8 @@ export const lightUse = {
   both: 1,
   /** May read it by itself: a shadow catcher, a shadow hook, a lighting model or light nodes of the game. */
   raw: 2,
+  /** As `front`. What the lamps of a prepared scene give it is known (stillLit). */
+  known: 3,
 } as const;
 
 // Three's own materials, as they are. A subclass or a replaced method can do anything.
@@ -88,15 +90,23 @@ export function usesLight(material: T.Material, object?: T.Object3D): number {
 /** The width of the lobe in the prepass, with the use of light in the steps of two above it. Negative without a receiver. */
 export function packReceiver(material: T.Material, object?: T.Object3D) {
   const width = receiverRoughness(material);
-  return width < 0 ? width : width + 2 * usesLight(material, object);
+  if (width < 0) return width;
+  const use = usesLight(material, object);
+  return width + 2 * (use === lightUse.front && material.userData.stillLit ? lightUse.known : use);
 }
 export const unpackReceiver = /* wgsl */ `
 fn lobeWidth(packed: f32) -> f32 { return packed - 2.0 * floor(0.5 * max(packed, 0.0)); }
-fn lightUse(packed: f32) -> u32 { return u32(0.5 * max(packed, 0.0)); }
+fn lightUse(packed: f32) -> u32 {
+  let usage = u32(0.5 * max(packed, 0.0));
+  return select(usage, ${lightUse.front}u, usage == ${lightUse.known}u);
+}
+fn lightKnown(packed: f32) -> bool { return u32(0.5 * max(packed, 0.0)) == ${lightUse.known}u; }
 `;
 
 export function updatesMaterial(object?: T.Object3D) {
-  return !!object && object.onBeforeRender !== T.Object3D.prototype.onBeforeRender;
+  const before = object?.onBeforeRender;
+  // A batch has one of its own, which only notes that the list of its draws changes.
+  return !!before && before !== T.Object3D.prototype.onBeforeRender && before !== T.BatchedMesh.prototype.onBeforeRender;
 }
 
 function standardVariants(m: Surface, object?: T.Object3D) {
@@ -354,6 +364,12 @@ function lobes(material: T.Material) {
 export function hasCoat(material: T.Material) {
   const m = material as Surface;
   return m.clearcoat > 0 || !!m.clearcoatNode;
+}
+
+/** Whether `reflectionSurface` has nodes of the material in it. */
+export function ownGloss(material: T.Material) {
+  const { roughnessNode, clearcoatRoughnessNode } = material as Surface;
+  return !!roughnessNode || !!clearcoatRoughnessNode;
 }
 
 /** Change the light a gloss and a clear coat reflect, before Three evaluates either BRDF. */

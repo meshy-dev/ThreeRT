@@ -7,7 +7,7 @@
 //   (opcodes below mirror webgpu/src/cmd.rs); `finish()` is the only native call of an
 //   encoder. A finished render bundle owns native commands and replays by id.
 // * Creation dictionaries are passed as JSON with GPU objects replaced by their ids.
-import { RayUpdates } from "./ray-updates.ts";
+import { RayUpdates, type Deforming } from "./ray-updates.ts";
 import { installThreeRTCapabilities } from "../../runtime/js/core/capabilities.ts";
 import { Event, EventTarget } from "../../runtime/js/core/events.ts";
 import { surfaces, type CanvasHost } from "../../runtime/js/shared/surfaces.ts";
@@ -160,8 +160,16 @@ function sceneWorld(scene: number, updates: RayUpdates) {
     discardBindings: N.worldDiscardBindings ? () => { N.worldDiscardBindings(scene); } : undefined,
     bindSlots: bindings ? (id: number, slots: Int32Array, count: number) =>
       !!N.worldBindSlots(scene, id, slots, count) && (!direct || updates.bindBatch(id, slots, count)) : undefined,
-    retainBatch: direct ? (id: number, slots: Int32Array, count: number, moved: boolean) =>
-      updates.retainBatch(id, slots, count, moved) : undefined,
+    holds: direct ? (id: number, slots: Int32Array) => updates.holds(id, slots) : undefined,
+    retainBatch: direct ? (id: number, slots: Int32Array, moved: boolean) => updates.retainBatch(id, slots, moved) : undefined,
+    leave: direct ? (slot: number) => { updates.leave(slot); } : undefined,
+    places: direct && !!N.worldPlaces?.(),
+    moved: (id: number, balls: Float32Array, regions: Float64Array): number => N.worldMoved(scene, id, balls, regions),
+    poses: (id: number, out: Float32Array): boolean => !!N.worldPoses?.(scene, id, out),
+    writeMotion: (movement: GPUBuffer, movers: GPUBuffer | undefined, rows: Uint32Array, length: number): void => {
+      if (wbOps) flushWriteBatch();
+      N.worldWriteMotion(scene, movement._id, movers?._id ?? 0, rows, length);
+    },
     upsertMesh: (id: number, pos: GPUBuffer, posRev: number, verts: number, idx: GPUBuffer | null, idxRev: number, idxCount: number, idxWidth: number): number =>
       N.worldUpsertMesh(id, pos._id, posRev, verts, idx?._id ?? 0, idxRev, idxCount, idxWidth, scene),
     removeMesh: (id: number): void => { N.worldRemoveMesh(id, scene); },
@@ -211,7 +219,6 @@ class GPURayScene extends GPUObjectBase {
     }
     return error && error[1];
   }
-  readonly vertexInputLimit = N.rayVertexInputLimit;
   prepareReconstruction(mode: string, iw: number, ih: number, w: number, h: number) {
     return JSON.parse(N.prepareReconstruction(this._id, mode, iw, ih, w, h));
   }
@@ -227,9 +234,7 @@ class GPURayScene extends GPUObjectBase {
   get changes() { return this.updates.changes; }
   get blasRefits() { return this.updates.refits; }
   get blasQualityRebuilds() { return this.updates.qualityRebuilds; }
-  get blasSampled() { return this.updates.sampled; }
   get blasCount() { return N.rayRefit ? this.updates.live : undefined; }
-  get tlasRefit() { return this.updates.topRefit; }
 
   constructor() {
     super(N.createRayScene(), "ThreeRT scene", false);
@@ -247,6 +252,7 @@ class GPURayScene extends GPUObjectBase {
   }
 
   get supportsSections(): boolean { return !!N.raySections; }
+  get supportsSides(): boolean { return !!N.raySides; }
   retain(slot: number) { this.updates.retain(slot); }
   retainRange(slots: Int32Array, start: number, end: number) {
     return this.updates.retainRange(slots, start, end);
@@ -254,16 +260,16 @@ class GPURayScene extends GPUObjectBase {
 
   add(key: number, position: GPUBuffer, vertices: number, positionVersion: number,
       index: GPUBuffer | null, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming = false) {
+      mask: number, world: ArrayLike<number>, sections?: Uint32Array, deforming: Deforming = false) {
     return this.updates.add(key, position._id, vertices, positionVersion,
-      index?._id ?? 0, indices, indexSize, indexVersion, mask, world, sections, deforming && !!N.rayRefit);
+      index?._id ?? 0, indices, indexSize, indexVersion, mask, world, sections, !!N.rayRefit && deforming);
   }
 
   addRowMajor(key: number, position: GPUBuffer, vertices: number, positionVersion: number,
       index: GPUBuffer | null, indices: number, indexSize: number, indexVersion: number,
-      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming = false) {
+      mask: number, world3x4: Float32Array, offset: number, sections?: Uint32Array, deforming: Deforming = false) {
     return this.updates.addRowMajor(key, position._id, vertices, positionVersion,
-      index?._id ?? 0, indices, indexSize, indexVersion, mask, world3x4, offset, sections, deforming && !!N.rayRefit);
+      index?._id ?? 0, indices, indexSize, indexVersion, mask, world3x4, offset, sections, !!N.rayRefit && deforming);
   }
 
   /** Regroups the triangles of static meshes in space, natively (webgpu/src/ray/chunks.rs). */
@@ -967,6 +973,56 @@ export class GPUBuffer extends GPUObjectBase {
   }
 }
 
+/** What has become of a request: a buffer to copy from, whose owner destroys it, and what the page itself is to know.
+ *  Without a buffer the request has failed. */
+export type Streamed = (buffer: GPUBuffer | undefined, data: ArrayBuffer | string) => void;
+
+/** Parts of the program's own files on their way to the GPU (webgpu/src/stream.rs): the host reads them, unpacks them and
+ *  puts them into a buffer that is ready to be copied from. `@threert/three/streaming` uses it where a device has it, and
+ *  `fetch` where not. */
+export class GPUStreaming {
+  private readonly waiting = new Map<number, Streamed | undefined>();
+  /** The number of a file, or undefined if it is not one that came with the program. */
+  open(url: string): number | undefined {
+    const at = new URL(url, location.href), file = at.origin === location.origin ? (globalThis as any).__native.sys.files?.[decodeURIComponent(at.pathname)] : undefined;
+    return file ? N.streamOpen(file[0]) : undefined;
+  }
+  /** Steps of a virtual mesh. `steps`: the totals before the first of them, then those of each, as vertices, clusters,
+   *  vertex numbers and where the step begins in the bytes that are read. `ranges`: where the vertices of the whole mesh
+   *  are in the pool, as first and count. The buffer has the vertices and then the triangles, the data the table of the
+   *  clusters. */
+  mesh(file: number, offset: number, bytes: number, steps: Uint32Array, ranges: Uint32Array, errorScale: number, done: Streamed): number {
+    const ticket = N.streamMesh(file, offset, bytes, steps, ranges, errorScale);
+    this.waiting.set(ticket, done);
+    return ticket;
+  }
+  /** Triangles with 16-bit corners and four bytes a vertex. `counts`: vertices, indices, bytes of an index, and where the
+   *  bytes, the indices and the corners begin. `bounds`: the least corner and the size. `tables`: what the first three bytes
+   *  mean as a colour, and what the fourth means as the first texture coordinate. The buffer has positions, indices filled
+   *  up to a multiple of four bytes, and the hit records: 16 bytes a triangle for its normals and 48 for its corners. The
+   *  data are positions and indices once more if `keep` is set. */
+  shape(file: number, offset: number, bytes: number, counts: Uint32Array, bounds: Float64Array, tables: Float32Array, keep: boolean, done: Streamed): number {
+    const ticket = N.streamShape(file, offset, bytes, counts, bounds, tables, keep);
+    this.waiting.set(ticket, done);
+    return ticket;
+  }
+  /** Its `done` is not called any more. */
+  cancel(ticket: number) { if (this.waiting.get(ticket)) { this.waiting.set(ticket, undefined); N.streamCancel(ticket); } }
+  /** Hands over what has arrived since the last call. */
+  take() {
+    if (!this.waiting.size) return;
+    for (let r = N.streamPoll(); r; r = N.streamPoll()) {
+      const [ticket, id, size, data] = r, done = this.waiting.get(ticket);
+      const buffer = id ? new GPUBuffer(id, { size, usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, label: "ThreeRT streamed" }) : undefined;
+      this.waiting.delete(ticket);
+      if (done) done(buffer, data);
+      else buffer?.destroy();
+    }
+  }
+  /** Bytes read so far, and the milliseconds that all threads together took to read and to unpack them. */
+  get times(): { bytes: number; read: number; unpack: number } { const [bytes, read, unpack] = N.streamTimes(); return { bytes, read, unpack }; }
+}
+
 export class GPUTextureView extends GPUObjectBase {}
 
 export class GPUTexture extends GPUObjectBase {
@@ -1291,6 +1347,8 @@ export class GPUDevice extends EventTarget {
   declare readonly createRayScene?: () => GPURayScene;
   /** With ray queries: the hybrid's per-triangle hit records packed natively (webgpu/src/ray/pack.rs). */
   declare readonly hitRecords?: { normals: Function; colors: Function; uv: Function };
+  /** Where the host has the program's files on a drive: reads and unpacks parts of them into buffers, off this thread. */
+  declare readonly streaming?: GPUStreaming;
   readonly features: GPUSupportedFeatures;
   readonly limits: GPUSupportedLimits;
   readonly adapterInfo: GPUAdapterInfo;
@@ -1304,6 +1362,7 @@ export class GPUDevice extends EventTarget {
     this.features = features; this.limits = limits; this.adapterInfo = info;
     if (N.createRayScene) this.createRayScene = () => new GPURayScene();
     if (N.hitNormals) this.hitRecords = { normals: N.hitNormals, colors: N.hitColors, uv: N.hitUV };
+    if (N.streamOpen) this.streaming = new GPUStreaming();
     this.lost = new Promise((r) => (this._lost = r));
     devices.add(this);
   }
@@ -1332,6 +1391,7 @@ export class GPUDevice extends EventTarget {
   createSampler(desc?: any) { return new GPUSampler(this._create("createSampler", desc), desc?.label); }
   createBindGroupLayout(desc: any) { return new GPUBindGroupLayout(this._create("createBindGroupLayout", desc), desc.label); }
   createPipelineLayout(desc: any) { return new GPUPipelineLayout(this._create("createPipelineLayout", desc), desc.label); }
+  /** The resource of an entry can also be a list of views or of samplers, for a `binding_array` in WGSL. */
   createBindGroup(desc: any) {
     const refs: GPUObjectBase[] = [];
     const group = new GPUBindGroup(this._create("createBindGroup", desc, refs), desc.label);
@@ -1584,6 +1644,7 @@ export function installWebGPU() {
   }
   // (A driver that does not tell has no number.)
   if (N.memoryAvailable?.() != null) installThreeRTCapabilities().addMemorySource({ features: ["available-gpu"], availableGpu: () => N.memoryAvailable() });
+  if (N.streamOpen) installThreeRTCapabilities().setStreamingFeatures(["direct"]);
   if (N.raster === 1) Object.defineProperty(GPURenderPassEncoder.prototype, "_raster", {value: raster, configurable: true});
   else if (GPURenderPassEncoder.prototype._raster === raster) delete GPURenderPassEncoder.prototype._raster;
   N.reportError ??= (_k: number, m: string) => console.warn("[webgpu]", m);

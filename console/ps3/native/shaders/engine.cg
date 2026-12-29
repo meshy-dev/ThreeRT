@@ -3,6 +3,8 @@
 //   o[0]           a part's centre and unit
 //   o[1] to o[3]   a node's matrix, by rows
 //   o[4] to o[7]   a node's values; a still part has o[4]
+//   o[8]           how much a node has of each of four poses, if it bends
+//   o[9]           metres from a node's origin down to the ground, in the picture of that from above
 //   o[8] to o[10]  a still part's local lights: place, one over the radius
 //   o[11] to o[13] and their colours, black for one that is missing
 //   o[14]          around.cg's
@@ -23,6 +25,11 @@ float3 part_position(float3 p) { return p * O_UNIT + O_CENTER; }
 float3 node_point(float3 p) {
   float4 q = float4(p, 1);
   return float3(dot(q, o[1]), dot(q, o[2]), dot(q, o[3]));
+}
+// Where something in the world is for a node that is as large as in its model.
+float3 node_own(float3 p) {
+  float3 d = p - float3(o[1].w, o[2].w, o[3].w);
+  return d.x * o[1].xyz + d.y * o[2].xyz + d.z * o[3].xyz;
 }
 // Up to four bones a vertex. The pack numbers a bone by its first row.
 uniform float4 e_bones[180] : register(c60);

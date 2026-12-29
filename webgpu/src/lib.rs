@@ -73,6 +73,7 @@ pub mod image;
 mod js;
 mod memory;
 pub mod overlay;
+pub mod pace;
 mod pipelines;
 #[cfg(feature = "native-raster")]
 #[doc(hidden)]
@@ -81,6 +82,7 @@ mod reclaim;
 mod replay;
 pub mod res;
 mod shader;
+pub mod stream;
 pub mod timing;
 mod uploads;
 pub mod world;
@@ -138,6 +140,11 @@ pub fn install(c: Ctx, native: Value) {
     install_with_tuning(c, native, false);
 }
 
+/// Lets the page have the files of `directory` read and unpacked straight into GPU buffers. Call after `install`.
+pub fn install_streams(c: Ctx, native: Value, directory: std::path::PathBuf) {
+    js::install_streams(c, native, directory);
+}
+
 /// Mobile tuning is per page so the host can benchmark against the same app
 /// with the original allocation and marshaling paths. Returns true only if
 /// fast number marshaling passed the live JSC representation checks.
@@ -180,11 +187,27 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
-    fn finish_belt(&mut self) {
+    pub(crate) fn finish_belt(&mut self) {
         if let Some(belt) = self.belt.as_mut() {
             belt.finish();
         }
         self.belt_active = false;
+    }
+
+    /// Records a copy of `bytes` into a buffer of the host's own.
+    #[cfg(feature = "ray-query")]
+    fn copy_into(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, to: &wgpu::Buffer, bytes: &[u8]) {
+        // What is nearly as large in every frame finds the chunk of an earlier one.
+        let room = if bytes.len() as u64 > BELT_CHUNK { bytes.len().next_power_of_two() } else { bytes.len() };
+        let Some(room) = wgpu::BufferSize::new(room as u64) else { return };
+        let belt = self.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK));
+        self.belt_active = true;
+        let slice = belt.allocate(room, wgpu::BufferSize::new(TEXEL_ALIGNMENT).unwrap()).slice(..bytes.len() as u64);
+        // (a lost device has no memory to give, and draws nothing either)
+        if let Ok(mut range) = slice.get_mapped_range_mut() {
+            range.copy_from_slice(bytes);
+        }
+        encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), to, 0, bytes.len() as u64);
     }
 
     /// Keep a small texture write in order with the buffer writes, as rows padded for a copy, instead of flushing
@@ -268,8 +291,8 @@ impl TextureRegion {
     }
 }
 
-/// The belt's chunk size. A batch of writes larger than this gets a staging buffer of its own,
-/// dropped once used, so the belt never holds more than what a few frames of small writes need.
+/// The belt's chunk size. A batch of the page's writes larger than this gets a staging buffer of its own, dropped once
+/// used, so the belt never holds more of those than a few frames of small writes need.
 const BELT_CHUNK: u64 = 64 * 1024;
 
 /// CPU time spent in the binding (for measurements; see [`stats`]).
@@ -652,7 +675,8 @@ pub(crate) fn submit_mode() -> SubmitMode {
             Ok("batch") => SubmitMode::Batch,
             // Keep unmeasured backends opt-in. Tuned and timestamped pages
             // retain their inline paths regardless of the default.
-            Err(_) if cfg!(target_os = "windows") => SubmitMode::Threaded,
+            // On an iPhone 17 Pro it takes a sixth of a page's instructions off its thread.
+            Err(_) if cfg!(any(target_os = "windows", target_os = "ios")) => SubmitMode::Threaded,
             _ => SubmitMode::Batch,
         }
     })
@@ -879,6 +903,27 @@ pub fn wait_present_for(budget: std::time::Duration) -> bool {
     STATE.with(|s| replay::wait_present_for(&mut s.borrow_mut(), Some(budget)))
 }
 
+/// Waiting for a surface image can take most of a frame. The GPU gets what the page has submitted so far first, and
+/// works on it meanwhile. Otherwise it idles in every frame that is late, looks less busy than it is, and a phone takes
+/// that for a reason to keep its clock low.
+pub(crate) fn submit_before_acquire(g: &Gpu) {
+    let waits = WINDOW.with(|w| {
+        let w = w.borrow();
+        w.target.is_none() && w.lazy.as_ref().is_some_and(|l| !l.attempted)
+    });
+    if !waits {
+        return;
+    }
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.replay.pending() {
+            replay::push(&mut st);
+        } else if submit_mode() != SubmitMode::Each && !st.finished.is_empty() {
+            flush_inline(&mut st, g, false);
+        }
+    });
+}
+
 /// If the window canvas handed out a deferred texture id this frame, acquire the
 /// host surface image now (outside any `STATE` borrow) and replace the deferred
 /// slab slots in-place with real `wgpu::Texture` and `wgpu::TextureView` handles.
@@ -898,6 +943,7 @@ pub fn materialize_window_canvas() -> Result<(), String> {
         return Ok(());
     }
     let Some(g) = gpu::get() else { return Ok(()) };
+    submit_before_acquire(g.as_ref());
     let reused = WINDOW.with(|w| {
         let mut w = w.borrow_mut();
         if let Err(e) = w.acquire() {

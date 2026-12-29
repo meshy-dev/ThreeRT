@@ -16,6 +16,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+pub mod placed;
+
 // -----------------------------------------------------------------------------
 // Generational handles (22-bit index, 10-bit generation; 0 = invalid/none)
 // -----------------------------------------------------------------------------
@@ -165,6 +167,14 @@ pub const SYNC_HAS_COLORS: u32 = 1 << 3;
 /// Request a batch submission against the last committed slot mapping.
 /// Only opted-in callers receive flags above the low 21 bits of the count.
 pub const SYNC_RAY_BATCH: u32 = 1 << 4;
+/// The same, with copies that the GPU places (`world/placed.rs`). The batch may have got others, or another count.
+pub const SYNC_PLACE: u32 = 1 << 5;
+/// Of a batch that the GPU places: there is an entry with the pose for every copy that moves.
+pub const SYNC_POSES: u32 = 1 << 6;
+/// Copies have come to rest that the GPU has moved.
+pub const RAY_BATCH_STOPPED: u32 = 1 << 27;
+/// The GPU places the copies. Entries are for those that come or go, or that look different, and none is `DIRTY_MOVED`.
+pub const RAY_BATCH_PLACED: u32 = 1 << 28;
 pub const RAY_BATCH_READY: u32 = 1 << 29;
 pub const RAY_BATCH_MOVED: u32 = 1 << 30;
 
@@ -370,7 +380,7 @@ fn gpu_basis_valid(m: &[f32; 12]) -> bool {
     m.iter().all(|v| v.is_finite()) && det != 0.0
 }
 
-/// Keep the composed pose at the parent matrix's precision through reprojection.
+/// Keep the composed pose at the parent matrix's precision through reprojection. Both are affine.
 #[inline]
 fn compose_instance(parent: &[f64; 16], local: &[u32]) -> [f64; 16] {
     let mut out = [0.0; 16];
@@ -378,7 +388,7 @@ fn compose_instance(parent: &[f64; 16], local: &[u32]) -> [f64; 16] {
         let x = f64::from(f32::from_bits(local[col]));
         let y = f64::from(f32::from_bits(local[col + 1]));
         let z = f64::from(f32::from_bits(local[col + 2]));
-        let w = f64::from(f32::from_bits(local[col + 3]));
+        let w = if col == 12 { 1.0 } else { 0.0 };
         for row in 0..4 {
             out[col + row] =
                 parent[row] * x + parent[row + 4] * y + parent[row + 8] * z + parent[row + 12] * w;
@@ -441,6 +451,10 @@ struct InstanceShadow {
     // consume a selection synchronized for this scene's current epoch.
     ray_epoch: u64,
     ray_moves: Vec<u32>,
+    /// The records are out of date: the GPU has placed the copies.
+    away: bool,
+    /// The epoch and the number of its last entry in [`placed::Placed`].
+    listed: (u64, usize),
 }
 
 impl InstanceShadow {
@@ -642,7 +656,8 @@ pub struct PrimitiveDesc {
     pub object_id: u64,
     pub flags: PrimFlags,
     pub layers: u32,
-    pub rt_mask: u8,
+    /// The visibility mask in the low byte, then the faces, as in a row of `buildRayScene`.
+    pub rt_mask: u16,
     pub mesh: MeshId,
     pub material: MaterialId,
     pub group_order: f64,
@@ -729,7 +744,7 @@ struct PrimitiveSoA {
     object_id: Vec<u64>,
     flags: Vec<PrimFlags>,
     layers: Vec<u32>,
-    rt_mask: Vec<u8>,
+    rt_mask: Vec<u16>,
     mesh: Vec<MeshId>,
     material: Vec<MaterialId>,
     group_order: Vec<f64>,
@@ -899,7 +914,7 @@ impl RayChanges {
 #[cfg(feature = "ray-query")]
 pub(crate) struct RayBatch<'a> {
     pub mesh: &'a MeshRecord,
-    pub mask: u8,
+    pub mask: u16,
     pub slots: &'a [u32],
     pub records: &'a [GpuInstance],
     pub moved: &'a [u32],
@@ -916,6 +931,7 @@ pub struct RetainedWorld {
     epoch: u64,
     next_ordinal: u64,
     ray_changes: Option<RayChanges>,
+    placed: placed::Placed,
     #[cfg(feature = "native-raster")]
     gpu_instances: GpuSceneBuffer,
 }
@@ -938,6 +954,7 @@ impl RetainedWorld {
             epoch: 0,
             next_ordinal: 1,
             ray_changes: None,
+            placed: Default::default(),
             #[cfg(feature = "native-raster")]
             gpu_instances: GpuSceneBuffer::default(),
         }
@@ -947,6 +964,7 @@ impl RetainedWorld {
     pub fn begin_frame(&mut self) -> u64 {
         self.epoch += 1;
         self.dirty_instances.clear();
+        self.placed.clear();
         self.epoch
     }
 
@@ -979,6 +997,11 @@ impl RetainedWorld {
     /// None means there is no complete publication to consume.
     pub fn ray_changes(&self) -> Option<&RayChanges> {
         self.ray_changes.as_ref()
+    }
+
+    /// How many copies a primitive has, and 0 if it is gone.
+    pub fn instance_count(&self, id: PrimitiveId) -> u32 {
+        self.prims.resolve(id).map_or(0, |idx| self.prims.instance_count[idx])
     }
 
     pub fn ray_slot(&self, id: PrimitiveId, instance: usize) -> Option<u32> {
@@ -1370,15 +1393,24 @@ impl RetainedWorld {
             }
         }
 
-        let shadow = &mut self.prims.shadow[idx];
-        let slots = &self.prims.ray_slots[idx];
-        let mut batch = sync_flags & SYNC_RAY_BATCH != 0
-            && sync_flags & (SYNC_FORCE_ALL | SYNC_RESET_HISTORY) == 0
+        let follows = sync_flags & SYNC_RESET_HISTORY == 0
             && self
                 .ray_changes
                 .as_ref()
-                .is_some_and(|r| r.epoch + 1 == self.epoch)
-            && slots.len() == count;
+                .is_some_and(|r| r.epoch + 1 == self.epoch);
+        if follows
+            && sync_flags & SYNC_PLACE != 0
+            && let (Some(local), Some(out)) = (local_matrices, output.as_deref_mut())
+            && let Some(result) = self.place(idx, sync_flags, world_matrix, local, local_colors, out)
+        {
+            return Some((SyncOutcome::default(), result));
+        }
+        let mut batch = follows
+            && sync_flags & (SYNC_RAY_BATCH | SYNC_FORCE_ALL) == SYNC_RAY_BATCH
+            && self.prims.ray_slots[idx].len() == count;
+        let shadow = &mut self.prims.shadow[idx];
+        let slots = &self.prims.ray_slots[idx];
+        let returns = std::mem::take(&mut shadow.away);
         shadow.ray_epoch = 0;
         shadow.ray_moves.clear();
         let was_instanced = !shadow.local_bits.is_empty();
@@ -1474,7 +1506,7 @@ impl RetainedWorld {
             }
 
             let transform_dirty =
-                !shadow.has_prev[i] || parent_changed || local_changed || instanced_changed;
+                !shadow.has_prev[i] || parent_changed || local_changed || instanced_changed || returns && shadow.valid[i];
             let was_moving = shadow.was_moving[i];
             let mut moved = false;
             if transform_dirty {
@@ -1491,7 +1523,7 @@ impl RetainedWorld {
                     if batch {
                         if slots[i] == u32::MAX {
                             batch = false;
-                        } else if rec.world_3x4 != transform {
+                        } else if returns || rec.world_3x4 != transform {
                             shadow.ray_moves.push(i as u32);
                         }
                     }

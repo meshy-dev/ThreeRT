@@ -7,14 +7,14 @@ import struct
 
 import numpy as np
 
-MAGIC = 0x52504B36
+MAGIC = 0x52504B3B
 PAGE = 65536
 LEVELS = 8
 BONES = 60
 CLUSTER = 84                        # triangles, so one command draws one
-PASSES = ("forward", "forward1", "forward3", "matte", "matte1", "matte3", "far", "farlit", "mirror", "mirrorlit", "depth")
+PASSES = ("forward", "forward1", "forward3", "matte", "matte1", "matte3", "far", "farlit", "mirror", "mirrorlit", "depth", "above", "near", "neardry", "beyond", "beyonddry", "flat", "flatdry")
 FLAGS = {"two_sided": 1, "blend": 2, "add": 4, "no_depth_write": 8, "alpha_test": 16,
-         "no_prepass": 32, "offset": 64, "sky": 128, "no_shadow": 256}
+         "no_prepass": 32, "offset": 64, "sky": 128, "no_shadow": 256, "premultiplied": 512, "wet": 1024}
 # GCM codes. LINEAR marks an image stored row by row; the rest is in Morton order.
 RGB565, ARGB8, DXT1, DXT23, DXT45, B8, G8B8 = 4, 5, 6, 7, 8, 1, 11
 LINEAR = 0x20
@@ -147,6 +147,7 @@ class Pack:
         self.index_count = 0
         self.clusters, self.cluster_count = [], 0
         self.cells = None
+        self.groups, self.runs, self.links = None, None, None
         self.poses, self.pose_rows = [], 0
         self.texture_ids, self.layout_ids = {}, {}
 
@@ -161,12 +162,13 @@ class Pack:
         self.texture_ids[label] = len(self.textures) - 1
         return self.texture_ids[label]
 
-    def layout(self, label, stride, attributes):
-        """attributes: (register, offset, size, type)"""
-        raw = struct.pack(">2I", len(attributes), stride)
-        for register, offset, size, kind in attributes:
-            raw += struct.pack(">4B", register, offset, size, TYPES[kind])
-        self.layouts.append(raw.ljust(8 + 12 * 4, b"\0"))
+    def layout(self, label, stride, attributes, posed=0):
+        """attributes: (register, offset, size, type), and for what is in one of the four poses that a program reads which one, from 1.
+        `posed`: bytes that a vertex has in each."""
+        raw = struct.pack(">3I", len(attributes), stride, posed)
+        for register, offset, size, kind, *key in attributes:
+            raw += struct.pack(">5B3x", register, *(key or [0]), offset, size, TYPES[kind])
+        self.layouts.append(raw.ljust(12 + 12 * 8, b"\0"))
         self.layout_ids[label] = len(self.layouts) - 1
 
     def material(self, label, layout, programs, textures=(), flags=()):
@@ -202,14 +204,16 @@ class Pack:
         self.cluster_count += len(records) // 16
         return at
 
-    def part(self, center, unit, half, material, vertices, levels, lights=(), value=(0, 0, 0, 0)):
+    def part(self, center, unit, half, material, vertices, levels, lights=(), value=(0, 0, 0, 0), origin=None, under=0, poses=(0, 0)):
         """levels: (first, count) for distances of 0, 4, 8, 16...; the last one repeats.
-        A third number is the first of the clusters its triangles are in."""
-        lights = (list(lights) + [255] * 4)[:4]
+        A third number is the first of the clusters its triangles are in. The places
+        count from `origin`, or from the middle of the box. `poses`: bytes from its vertices to the first of its poses, that were
+        added right after them, and from one to the next."""
+        lights = [*(list(lights) + [255] * 3)[:3], under]
         levels = [(*level, 0xFFFFFFFF)[:3] for level in levels]
         levels += [levels[-1]] * (LEVELS - len(levels))
-        self.parts.append(struct.pack(">3ff3f4f2I4B24I", *center, unit, *half, *value, material,
-                                      vertices, *lights, *(v for level in levels for v in level)))
+        self.parts.append(struct.pack(">3ff3f4f2I4B24I3f2I", *center, unit, *half, *value, material,
+                                      vertices, *lights, *(v for level in levels for v in level), *(center if origin is None else origin), *poses))
         return len(self.parts) - 1
 
     def model(self, label, first, count, radius, poses=None):
@@ -231,6 +235,19 @@ class Pack:
         packed = np.concatenate([packed, bits.any(-1)[..., None].astype("u1")], axis=3)
         self.cells = struct.pack(">3I6f3I", *count[::-1], *first, *step, n, packed.shape[3], 0) + packed.tobytes()
 
+    def detail(self, boxes, reach, made, into, links):
+        """For parts that are runs of a prepared scene, the first of model 0 in
+        order: boxes [n, 6] and `reach` [n] of the groups, which of them made and
+        which replaces each run, -1 for none, and which stands on which."""
+        n = len(reach)
+        assert n < 0xFFFF, "too many groups"
+        rows = np.zeros((-(-n // 4) * 4, 7), "f4")
+        rows[:, 6] = 1e18
+        rows[:n, :6], rows[:n, 6] = boxes, reach
+        self.groups = rows.reshape(-1, 4, 7).transpose(0, 2, 1).astype(">f4").tobytes()
+        self.runs = np.column_stack([made, into]).astype("i4").astype(">u2").tobytes()
+        self.links = np.asarray(links).reshape(-1, 2).astype(">u2").tobytes()
+
     def write(self, path):
         sections = [("TEXS", self.textures), ("LAYO", self.layouts), ("MATS", self.materials), ("MODL", self.models),
                     ("PART", self.parts)]
@@ -239,6 +256,9 @@ class Pack:
             table.append(("POSE", b"".join(self.poses), self.pose_rows))
         if self.clusters:
             table.append(("CLUS", b"".join(self.clusters), self.cluster_count))
+        if self.groups:
+            table += [("GRPS", self.groups, len(self.groups) // 112), ("RUNS", self.runs, len(self.runs) // 4),
+                      ("LINK", self.links, len(self.links) // 4)]
         if self.cells:
             table.append(("CELL", self.cells, 1))
         table += [("TEXL", bytes(self.texels), 0), ("VERT", bytes(self.vertices), 0), ("INDX", b"".join(self.indices), self.index_count)]

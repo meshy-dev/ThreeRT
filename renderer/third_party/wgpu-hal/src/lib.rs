@@ -1508,6 +1508,20 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// This `CommandEncoder` must be in the "closed" state.
     unsafe fn begin_encoding(&mut self, label: Label) -> Result<(), DeviceError>;
 
+    /// Say that the encoding just begun runs right after `last`.
+    ///
+    /// A backend may then record both into one native command buffer. The default does nothing.
+    ///
+    /// # Safety
+    ///
+    /// - This `CommandEncoder` must be in the "recording" state, with nothing recorded since [`begin_encoding`].
+    /// - `last` must come from this `CommandEncoder`, and must not have been submitted.
+    /// - The two must be submitted together. What stands between them in that submission must hold no commands other than
+    ///   transitions and resets of queries.
+    ///
+    /// [`begin_encoding`]: CommandEncoder::begin_encoding
+    unsafe fn continue_encoding(&mut self, _last: &<Self::A as Api>::CommandBuffer) {}
+
     /// Discard the command list under construction.
     ///
     /// If an error has occurred while recording commands, this
@@ -3328,6 +3342,11 @@ pub struct AccelerationStructureTriangleTransform<'a, B: DynBuffer + ?Sized> {
 
 pub use wgt::AccelerationStructureFlags as AccelerationStructureBuildFlags;
 pub use wgt::AccelerationStructureGeometryFlags;
+
+/// Rays that cull one side of the triangles meet both sides of this instance.
+/// wgpu-types has no name for the bit.
+pub const INSTANCE_BOTH_SIDES: wgt::AccelerationStructureInstanceFlags =
+    wgt::AccelerationStructureInstanceFlags::from_bits_retain(1 << 3);
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

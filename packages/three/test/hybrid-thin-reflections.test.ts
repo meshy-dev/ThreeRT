@@ -5,6 +5,7 @@ import * as T from "three/webgpu";
 import { context, float, reflector, uniform, vec3, vec4 } from "three/tsl";
 import { LightLoop } from "../src/hybrid/lights/light-loop.ts";
 import { CameraLighting, type CameraLightingFrame, type CameraLightingSetup } from "../src/hybrid/raster/camera-lighting.ts";
+import { MeshletVelocity } from "../src/hybrid/raster/meshlet.ts";
 import { NormalMaterials } from "../src/hybrid/raster/prepass.ts";
 import { KeepLookup } from "../src/hybrid/raster/overrides.ts";
 import { PaneReflections } from "../src/hybrid/raster/panes.ts";
@@ -14,20 +15,25 @@ import { flow, type Builder } from "../src/three-compat.ts";
 import { cameraShader } from "./camera-shader.ts";
 import { shadersOf } from "./view-program.ts";
 
-test("the rays of the receivers trace panes too and share one material program with them",()=>{
+test("the rays of the receivers trace panes too, in one loop or with a queue in a run of their own",()=>{
   const base={paths:()=>"// test",motion:true,grid:planRayGrid({rayScale:0.5}),guide:true};
   for(const code of Object.values(shadersOf(base))) assert.ok(!code.includes("thinGuide"));
   const {"receiver rays":rays,"pane filter":filter,...others}=shadersOf({...base,thinReflections:true});
   const main=rays.slice(rays.indexOf("fn indirectLight("));
   assert.equal(main.split("indirect(").length-1,1);
   assert.equal(main.split("textureStore(thinOutput").length-1,1);
-  assert.ok(main.includes("paneZ>=textureLoad(depth,spot,0)") && main.includes("query = EyeRay("));
-  assert.ok(main.includes("n,n,0.0,0.0,0u,1u)"),"one ray in the mirror direction, whatever the sample count");
+  assert.ok(main.includes("!paneRay(vec2i(reflectionCell),size,&query)") && main.includes("query = EyeRay("));
+  assert.ok(rays.includes("if (z>=textureLoad(depth,spot,0)) { return false; }"),"nothing solid in front");
+  assert.ok(rays.includes("n,n,0.0,0.0,0u,1u)"),"one ray in the mirror direction, whatever the sample count");
   assert.ok(main.includes("query.specular,layer==0u)"));
   assert.ok(filter.includes("fn thinHorizontal(") && filter.includes("fn thinVertical("));
   for(const code of Object.values(others)) assert.ok(!code.includes("thinGuide"));
-  const repair=shadersOf({...base,thinReflections:true,coverageRepair:true})["receiver rays"];
-  assert.ok(repair.includes("query.specular,layer==0u && !repair)"));
+
+  const queued=shadersOf({...base,thinReflections:true,materialBinning:true})["receiver rays"]!;
+  const entry=(name:string)=>queued.slice(queued.indexOf(`fn ${name}(@builtin`)).split("@compute")[0]!;
+  for(const name of ["traceHits","indirectLight"]) assert.ok(!/paneRay|thinOutput/.test(entry(name)),name);
+  assert.ok(entry("tracePanes").includes("traceDirections(") && entry("lightPanes").includes("textureStore(thinOutput"));
+  for(const name of ["tracePanes","lightPanes"]) assert.equal(entry(name).split("paneRay(").length-1,1,name);
 });
 
 test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
@@ -61,11 +67,11 @@ test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
 test("a pane is changed once when its lights move into a loop",()=>{
   const lamp=new T.PointLight(), loop=new LightLoop([lamp]);
   const setup={mask:{first:vec4(1)},outputs:[new T.Texture(),new T.Texture()],panes:new PaneReflections(),skyTint:new SkyTint(),
-    media:{cameraCount:0},writer:{finiteLightSpecular:true,lampRadius:0.1},loops:{of:()=>loop},grid:{reflection:1},
+    media:{cameraCount:0},writer:{finiteLightSpecular:true,lampRadius:0.1},loops:{of:()=>loop},
     specularVisibility:uniform(1),receives:()=>false} as unknown as CameraLightingSetup;
   let filtered=0;
   const specularAA={filterMaterial:()=>{ filtered++; }};
-  const frame={original:context({}),lights:[],candidates:[],variant:{},glass:true,environment:true,directSpecular:true,specularAA} as unknown as CameraLightingFrame;
+  const frame={original:context({}),lights:[],candidates:[],variant:{},grid:{reflection:1},glass:true,environment:true,directSpecular:true,specularAA} as unknown as CameraLightingFrame;
   const lighting=new CameraLighting(setup);
   const {overrideNodes}=flow(lighting.update(frame,false));
   const pane=new T.MeshStandardNodeMaterial({transparent:true});
@@ -74,6 +80,10 @@ test("a pane is changed once when its lights move into a loop",()=>{
   assert.equal(filtered,1,"one filter");
   assert.equal(code.match(/\bradiance = mix\( nodeVar\d+, radiance, /g)?.length,1,"one tint");
   assert.equal(code.match(/\bradiance = \( mix\( radiance, /g)?.length,1,"one exchange");
+  // A display provider that denoises gets a ray for every pixel. The picture then finds one there, and not four around it.
+  const loads=(reflection:1|2)=>cameraShader(new T.MeshStandardNodeMaterial({transparent:true}),[],
+    ()=>flow(lighting.update({...frame,grid:{...frame.grid,reflection}},false)).overrideNodes!,false,{environmentNode:vec3(0.2,0.3,0.4)}).match(/textureLoad\(/g)?.length ?? 0;
+  assert.equal(loads(2)-loads(1),3);
   setup.panes?.dispose();
   lighting.dispose();
 });
@@ -135,4 +145,27 @@ test("a thin guide writes independent depth and preserves the source alpha blend
   materials.dispose();
   pane.dispose();
   geometry.dispose();
+});
+
+test("what streams in needs room for its poses, and no new programs",()=>{
+  const setup={mask:{first:vec4(1)},outputs:[new T.Texture(),new T.Texture()],panes:new PaneReflections(),skyTint:new SkyTint(),
+    media:{cameraCount:0},writer:{finiteLightSpecular:true,lampRadius:0.1},loops:{of:()=>undefined},
+    specularVisibility:uniform(1),receives:()=>true,batch:()=>undefined} as unknown as CameraLightingSetup;
+  const velocity=new MeshletVelocity(), camera=new T.PerspectiveCamera(), lighting=new CameraLighting(setup);
+  const frame={original:context({}),lights:[],candidates:[],variant:{},grid:{reflection:1},environment:true,velocity} as unknown as CameraLightingFrame;
+  let last: T.StorageBufferAttribute | undefined;
+  const contexts=[1,16,17,2000].map((count,i)=>{
+    const crowd=new T.InstancedMesh(new T.BoxGeometry(),new T.MeshBasicMaterial(),count);
+    velocity.begin(camera,i+1);
+    velocity.add(crowd,count,0);
+    const lit=lighting.update(frame,false), table=velocity.finish()!;
+    assert.ok(table.count>=count);
+    assert.equal(table===last,count===16,"the table grows where it has to");
+    last=table;
+    return lit;
+  });
+  assert.equal(new Set(contexts).size,1);
+  assert.equal((velocity as unknown as {matrices: T.StorageBufferNode<"mat4">}).matrices.value,last,"and is read where it is now");
+  velocity.dispose();
+  lighting.dispose();
 });

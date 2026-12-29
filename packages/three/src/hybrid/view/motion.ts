@@ -2,7 +2,7 @@
 // and two exact base-2048 digits to one RGBA16F attachment. The sign of
 // the high digit distinguishes packed copies from individual rows.
 import * as THREE from "three/webgpu";
-import { instanceIndex, uniform, vec4 } from "three/tsl";
+import { Fn, batchIndirectIndex, instanceIndex, uniform, vec4 } from "three/tsl";
 import { packNormal, packReceiver, unpackReceiver, zeroReflection } from "./receiver.ts";
 import { Rows } from "../graph/rows.ts";
 import type { NativeWorld } from "../../three-compat.ts";
@@ -21,6 +21,13 @@ fn frameLimit(pos: vec3f) -> u32 {
 }
 `;
 
+type Bounded = Pick<THREE.BufferGeometry, "boundingSphere"> & { computeBoundingSphere?(): void };
+/** A copy with a shape of its own in the geometry it shares with others (`BatchedObjects`). */
+export interface OwnShape extends Bounded {
+  /** Of what stands in the place of this copy. Another one starts its history over. */
+  revision: number;
+}
+
 // Tight world bounds for rigid motion. Fold nearby parts of a rigid
 // assembly together before using a slot. Unbounded geometry only raises
 // the residual test, it must not restart the whole temporal filter.
@@ -28,6 +35,9 @@ class MotionRegions {
   private readonly items: THREE.Sphere[] = [];
   private readonly first = new THREE.Sphere();
   private readonly second = new THREE.Sphere();
+  /** Their number, and four numbers for each. */
+  private readonly balls = new Float64Array(1 + 4 * regionCapacity);
+  private readonly around = new Float32Array(4);
   count = 0;
   incomplete = false;
 
@@ -49,9 +59,9 @@ class MotionRegions {
     (this.items[this.count++] ??= new THREE.Sphere()).copy(s);
   }
 
-  moved(g: THREE.BufferGeometry, from: THREE.Matrix4, to: THREE.Matrix4) {
+  moved(g: Bounded, from: THREE.Matrix4, to: THREE.Matrix4) {
     if (this.incomplete) return;
-    if (!g.boundingSphere) g.computeBoundingSphere();
+    if (!g.boundingSphere) g.computeBoundingSphere?.();
     const bounds = g.boundingSphere;
     if (!bounds) { this.incomplete = true; return; }
     const old = this.first.copy(bounds).applyMatrix4(from);
@@ -65,8 +75,8 @@ class MotionRegions {
   }
 
   /** Transform bounding sphere directly by affine row-major 3×4 matrices. */
-  moved3x4(g: THREE.BufferGeometry, from: Float32Array, fromOff: number, to: Float32Array, toOff: number) {
-    if (!g.boundingSphere) g.computeBoundingSphere();
+  moved3x4(g: Bounded, from: Float32Array, fromOff: number, to: Float32Array, toOff: number) {
+    if (!g.boundingSphere) g.computeBoundingSphere?.();
     const bounds = g.boundingSphere;
     if (!bounds) { this.incomplete = true; return; }
     const cx = bounds.center.x, cy = bounds.center.y, cz = bounds.center.z, r = bounds.radius * 1.5;
@@ -85,6 +95,31 @@ class MotionRegions {
     apply(next, to, toOff);
     if (old.intersectsSphere(next)) this.include(old.union(next));
     else { this.include(old); this.include(next); }
+  }
+
+  /** For the copies of a batch that the GPU places, whose poses the host has. `own` has a ball for each of them. Returns
+   * how many have moved. */
+  placed(g: Bounded, world: NativeWorld, id: number, own?: Float32Array) {
+    if (!own && !g.boundingSphere) g.computeBoundingSphere?.();
+    const { items, balls, around } = this, bounds = g.boundingSphere;
+    if (!own) {
+      if (bounds) bounds.center.toArray(around);
+      around[3] = bounds?.radius ?? NaN;
+    }
+    balls[0] = this.count;
+    for (let i = 0; i < this.count; i++) {
+      items[i].center.toArray(balls, 4 * i + 1);
+      balls[4 * i + 4] = items[i].radius;
+    }
+    const moved = world.moved!(id, own ?? around, balls);
+    if (balls[0] < 0) this.incomplete = true;
+    this.count = balls[0] < 0 ? ~balls[0] : balls[0];
+    for (let i = 0; i < this.count; i++) {
+      const item = items[i] ??= new THREE.Sphere();
+      item.center.fromArray(balls, 4 * i + 1);
+      item.radius = balls[4 * i + 4];
+    }
+    return moved;
   }
 
   write(params: ViewParams) {
@@ -124,7 +159,6 @@ type MotionBatch = {
   /** Without entries while there are `flat` ones. */
   instances: Previous[];
   flat?: Copies;
-  prevWorlds?: Float32Array;
   registered: number;
   frame: number;
   frames?: Float64Array;
@@ -138,6 +172,8 @@ type MotionBatch = {
   rewrite: boolean;
   appearance?: Appearance;
   recolored?: boolean;
+  /** The frame in which the GPU has written the motion of its copies last. */
+  followed?: number;
 };
 
 const MAX_ROWS = 2048 * 2048;
@@ -258,6 +294,10 @@ class Appearance extends HistoryInputs {
   }
 }
 
+/** The number of the copy a pixel is on. The draws of a BatchedMesh are in another order for every camera. */
+const copyIndex = Fn((_: [], { object }: THREE.NodeBuilder) =>
+  ((object as THREE.BatchedMesh).isBatchedMesh ? batchIndirectIndex : instanceIndex).toFloat());
+
 const byte = (x: number) => Math.round(Math.max(0, Math.min(1, x)) * 255);
 
 function colorMorphs(mesh: THREE.InstancedMesh, material: THREE.Material) {
@@ -266,8 +306,6 @@ function colorMorphs(mesh: THREE.InstancedMesh, material: THREE.Material) {
 
 export class MotionTable {
   classifyReflections = false;
-  // A replayed bundle can bypass the per-draw visibility callback.
-  hasBundle = false;
   readonly rows = new Rows(16);
   /** For every instance that a ray can hit, one more than its row while it moves, and zero while it stands still. */
   readonly movers = new Rows(1);
@@ -275,6 +313,15 @@ export class MotionTable {
   private readonly moverFrames = new Map<number, number>();
   private readonly mover = new Float32Array(1);
   readonly bounds = new MotionRegions();
+  /** The batches with a motion that the GPU writes, as pairs of their numbers in `world` and their first rows. To the
+   * script their copies stand still. */
+  private readonly followed: number[] = [];
+  private world?: NativeWorld;
+  /** The rows with a motion that only the GPU knows. */
+  private written: { batch: MotionBatch; first: number; end: number }[] = [];
+  private uploaded = 0;
+  /** The last frame in which it has written into `movers`, if they are not as the script knows them. */
+  private moversWritten = 0;
   private objects = new WeakMap<THREE.Object3D, MotionBatch>();
   private groups = new WeakMap<THREE.Object3D, WeakMap<THREE.Material, MotionBatch>>();
   private readonly appearances = new WeakMap<THREE.Material, MaterialAppearance>();
@@ -305,8 +352,7 @@ export class MotionTable {
       this.groups = new WeakMap();
       this.next = 0;
     }
-    this.count = this.records = this.moving = 0;
-    this.hasBundle = false;
+    this.count = this.records = this.moving = this.followed.length = this.now.length = 0;
     this.bounds.begin();
     this.rows.begin();
     this.movers.begin();
@@ -381,6 +427,9 @@ export class MotionTable {
     return batch;
   }
 
+  /** The camera draws the rows of `batch` with this object. */
+  drawnBy(object: THREE.Object3D, batch: MotionBatch) { this.objects.set(object, batch); }
+
   retain(batch: MotionBatch, instance: number) {
     const { flat } = batch;
     if (flat) {
@@ -442,7 +491,7 @@ export class MotionTable {
       flat.indices === g.index && flat.position === p.version && flat.index === idx && p.usage !== THREE.DynamicDrawUsage &&
       g.index?.usage !== THREE.DynamicDrawUsage;
     Object.assign(flat, { material: m, materialVersion: m.version, geometry: g, positions: p, indices: g.index, position: p.version, index: idx });
-    const { poses, ids } = flat, { frame, placed: now, step } = this;
+    const { poses, ids } = flat, { frame, pose: now, step } = this;
     for (let i = 0; i < count; i++) {
       if (slots[i] >= 0) {
         if (frames[i] < 0 || batch.rewrite) this.retain(batch, i);
@@ -481,16 +530,49 @@ export class MotionTable {
     }
     return true;
   }
-  private readonly placed = new Float32Array(12);
+  private readonly pose = new Float32Array(12);
   private readonly step = new Float32Array(12);
   /** Its copies are records again. None of them knows where it was. */
   private unpack(batch: MotionBatch) { batch.flat = undefined; }
 
-  add(mesh: THREE.Mesh, batch: MotionBatch, instance: number, world: THREE.Matrix4, g = mesh.geometry, material?: THREE.Material, positionVersion?: number) {
+  /** The GPU writes how far those of `count` copies came that have moved or come to rest. `moved` says how many move, and
+   * `highest` the last slot of them. The host knows them as `id`. */
+  follow(batch: MotionBatch, count: number, world: NativeWorld, id: number, moved: number, highest: number) {
+    this.world = world;
+    this.followed.push(id, batch.offset);
+    this.movers.reserve(highest + 1);
+    batch.followed = this.frame;
+    if (!moved) return;
+    this.moving += moved;
+    this.now.push({ batch, first: batch.offset, end: batch.offset + count });
+  }
+  private now: typeof this.written = [];
+
+  /** The rows of this frame, and `hits` for what rays meet. The GPU adds the motion that it knows. */
+  upload(device: GPUDevice, hits = false) {
+    const { rows, movers, followed, frame, written } = this, missed = this.uploaded !== frame - 1;
+    // Nobody writes over these any more.
+    const left = written.filter(({ batch }) => missed || batch.followed !== frame);
+    for (const { first, end } of left) rows.renew(first, end);
+    this.written = this.now;
+    this.now = written;
+    this.now.length = 0;
+    this.uploaded = frame;
+    let bytes = rows.upload(device);
+    if (hits) {
+      if (this.moversWritten && (left.length || this.moversWritten !== frame - 1)) movers.renew(0, movers.capacity);
+      bytes += movers.upload(device);
+      this.moversWritten = this.written.length ? frame : 0;
+    }
+    if (followed.length) this.world!.writeMotion!(rows.buffer!, hits ? movers.buffer : undefined, new Uint32Array(followed), followed.length);
+    return bytes;
+  }
+
+  add(mesh: THREE.Mesh, batch: MotionBatch, instance: number, world: THREE.Matrix4, g = mesh.geometry, material?: THREE.Material, positionVersion?: number, own?: OwnShape) {
     const m = (material ?? mesh.material) as THREE.MeshStandardMaterial;
     const p = g.getAttribute("position") as THREE.BufferAttribute;
-    const idx = g.index?.version ?? 0;
-    const revision = positionVersion ?? p.version;
+    const idx = own ? 0 : g.index?.version ?? 0;
+    const revision = own?.revision ?? positionVersion ?? p.version;
     if (batch.flat) this.unpack(batch);
     let old = batch.instances[instance];
     const previous = old ? Math.abs(batch.frames ? batch.frames[instance] : batch.frame) : -1;
@@ -540,7 +622,7 @@ export class MotionTable {
     old.moved = !!valid && !matrix.equals(world);
     if (old.moved) {
       this.moving += batch.copies;
-      if (batch.copies === 1) this.bounds.moved(g, matrix, world);
+      if (batch.copies === 1) this.bounds.moved(own ?? g, matrix, world);
       else this.bounds.incomplete = true;
       this.transform.copy(world).invert().premultiply(matrix);
     } else this.transform.identity();
@@ -584,22 +666,15 @@ export class MotionTable {
     colorChanged: boolean,
     g = mesh.geometry,
     material?: THREE.Material,
-    positionVersion?: number
+    own?: OwnShape
   ) {
     const m = (material ?? mesh.material) as THREE.MeshStandardMaterial;
     const p = g.getAttribute("position") as THREE.BufferAttribute;
-    const idx = g.index?.version ?? 0;
-    const revision = positionVersion ?? p.version;
+    const idx = own ? 0 : g.index?.version ?? 0;
+    const revision = own?.revision ?? p.version;
     if (batch.flat) this.unpack(batch);
     let old = batch.instances[instance];
     const previous = old ? Math.abs(batch.frames ? batch.frames[instance] : batch.frame) : -1;
-    let prevWorlds = batch.prevWorlds;
-    const need = batch.instances.length * 12;
-    if (!prevWorlds || prevWorlds.length < need) {
-      const next = new Float32Array(Math.max(need, (prevWorlds?.length ?? 0) * 2));
-      if (prevWorlds) next.set(prevWorlds);
-      prevWorlds = batch.prevWorlds = next;
-    }
     const valid = old?.nativeWorld === nativeWorld && !batch.recolored && !(this.validateColor && colorChanged) &&
       previous === this.frame - 1 && old.geometry === g && old.material === m &&
       old.materialVersion === m.version && old.positions === p && old.indices === g.index &&
@@ -614,13 +689,20 @@ export class MotionTable {
     } else {
       old.nativeWorld = nativeWorld;
     }
-    const prevOff = instance * 12;
     const stopped = old.moved;
     old.moved = valid && movedHint;
     if (old.moved) {
       this.moving += batch.copies;
-      if (batch.copies === 1) this.bounds.moved3x4(g, prevWorlds, prevOff, world3x4, worldOff);
-      else this.bounds.incomplete = true;
+      if (batch.copies !== 1) this.bounds.incomplete = true;
+      else if (!this.bounds.incomplete) {
+        const from = this.pose;
+        for (let r = 0; r < 12; r += 4) {
+          const a = motion3x4[motionOff + r], b = motion3x4[motionOff + r + 1], c = motion3x4[motionOff + r + 2];
+          for (let k = 0; k < 4; k++) from[r + k] = a * world3x4[worldOff + k] + b * world3x4[worldOff + 4 + k] + c * world3x4[worldOff + 8 + k];
+          from[r + 3] += motion3x4[motionOff + r + 3];
+        }
+        this.bounds.moved3x4(own ?? g, from, 0, world3x4, worldOff);
+      }
     }
     if (!valid && previous !== this.frame) {
       old.id = this.next + 1;
@@ -644,7 +726,6 @@ export class MotionTable {
     old.indices = g.index;
     old.position = revision;
     old.index = idx;
-    for (let k = 0; k < 12; k++) prevWorlds[prevOff + k] = world3x4[worldOff + k];
   }
 
   private write3x4(batch: MotionBatch, instance: number, id: number, motion3x4: Float32Array | undefined, off: number) {
@@ -685,6 +766,9 @@ export class MotionTable {
     this.movers.set(slot, this.mover);
   }
 
+  /** Rays no longer meet anything at `slot`. */
+  leave(slot: number) { this.movers.renew(slot, slot + 1); }
+
   /** All instances have their places. */
   end() {
     this.mover[0] = 0;
@@ -708,7 +792,7 @@ export class MotionTable {
 
   pack(n: THREE.Node<"vec3">, material?: THREE.Material, row?: THREE.Node<"float">) {
     const index = row ?? uniform(0).onObjectUpdate(({ object }) =>
-      this.prepassOffset(object!, material)).add(instanceIndex.toFloat());
+      this.prepassOffset(object!, material)).add(copyIndex());
     const oct = packNormal(n);
     // Binary16 represents every integer from -2048 through 2048 exactly.
     const high = index.div(2048).floor();
@@ -725,7 +809,7 @@ export class MotionTable {
 export const decodeMotion = /* wgsl */ `
 struct PackedMovement { x: vec4f, y: vec4f, z: vec4f, info: vec4f }
 @group(0) var<storage,read> movement: array<PackedMovement>;
-struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool, lightUse: u32 }
+struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool, lightUse: u32, lightKnown: bool }
 ${unpackReceiver}
 
 // Neighbour checks need a distinct address even for copies sharing a row.
@@ -739,11 +823,12 @@ fn movementAt(val: vec4f) -> Movement {
   let row = movement[slot];
   let copy = select(0u, id % ${COPIES_PER_ROW}u, packed);
   let info = vec4f(abs(row.info.x) + f32(copy), lobeWidth(row.info.y), row.info.zw);
-  return Movement(row.x, row.y, row.z, info, row.info.x < 0.0, lightUse(row.info.y));
+  return Movement(row.x, row.y, row.z, info, row.info.x < 0.0, lightUse(row.info.y), lightKnown(row.info.y));
 }
 fn receiver(p: vec2i) -> vec4f {
   let val = textureLoad(normals,p,0);
   return vec4f(decodeOct(val.xy), movementAt(val).info.y);
 }
 fn receiverUse(p: vec2i) -> u32 { return movementAt(textureLoad(normals,p,0)).lightUse; }
+fn receiverKnown(p: vec2i) -> bool { return movementAt(textureLoad(normals,p,0)).lightKnown; }
 `;
