@@ -484,6 +484,9 @@ pub(crate) fn build_acceleration_structures(
                         .1 += 1;
                     *slots.kinds.entry(kind(b, *index)).or_insert(0) += 1;
                 }
+                if new.is_some() {
+                    slots.end = slots.end.max(k + 1);
+                }
                 slots.blas[k] = new;
             }
             let at = instance_buffer_staging_source.len();
@@ -545,6 +548,10 @@ pub(crate) fn build_acceleration_structures(
                 copies.sort_by_key(|c| c.dst_offset);
             }
         }
+        slots.end = slots.end.min(total);
+        while slots.end > 0 && slots.blas[slots.end - 1].is_none() {
+            slots.end -= 1;
+        }
         // The TLAS's dependencies: each BLAS once (the null one among them).
         let mut dependencies: Vec<Arc<Blas>> =
             slots.refs.values().map(|(b, _)| b.clone()).collect();
@@ -567,12 +574,9 @@ pub(crate) fn build_acceleration_structures(
             )
         });
         let max_intersection_idx = required_intersection_types.iter().map(|t| t.index).max();
-        // (no BLAS at all: an empty TLAS)
-        let instance_count = if slots.null.is_some() {
-            total as u32
-        } else {
-            0
-        };
+        // The empty slots after the last instance stay out of the build. All at one point, they cost it more than as
+        // many instances do.
+        let instance_count = slots.end as u32;
 
         let scratch_buffer_offset = reserve_scratch(
             &mut scratch_buffer_tlas_size,

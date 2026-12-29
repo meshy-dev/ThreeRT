@@ -81,7 +81,9 @@ far up a slot was touched, nothing uses it, and its comment says as much.
     structure lost a scene's only wall to every ray, and a ray from the world origin its hits: a scene with room
     for edits has a thousand empty slots.) The slots left empty before the first BLAS came are written so when it
     comes (the builds until then take no instance);
-  - builds over all `total` slots, from the instance buffer as it now is;
+  - builds from the instance buffer as it now is, up to the last slot that holds an instance (`TlasSlots::end`). An
+    owner keeps up to twice the slots it needs, and the empty ones, all at one point, cost a build more than instances
+    do: 35,000 instances in 65,536 slots took 1.0 ms on an RTX 5070, and 0.27 ms without the slots after them;
   - gives the TLAS its BLASes once each as its dependencies, and its highest intersection index and the kinds of
     geometry its intersection indices name, all from the slots it keeps (an empty slot is never hit and is not among
     them).

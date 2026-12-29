@@ -3946,6 +3946,8 @@ pub(crate) struct TlasSlots {
     /// Each slot's BLAS and intersection index (None: an empty slot, written as `null`'s copy with mask 0, at a point:
     /// `null_at`).
     pub(crate) blas: Vec<Option<(Arc<Blas>, u32)>>,
+    /// One past the last slot with an instance: a build takes the slots before it.
+    pub(crate) end: usize,
     /// The BLASes the slots name, each once, with how many slots name it: the TLAS's dependencies.
     pub(crate) refs: crate::FastHashMap<usize, (Arc<Blas>, u32)>,
     /// The intersection index and kind of geometry the slots name, each pair once, with how many slots name it: what a

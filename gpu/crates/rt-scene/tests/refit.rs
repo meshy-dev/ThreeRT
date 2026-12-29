@@ -295,6 +295,41 @@ fn build_only_tlas_restores_the_right_table_after_cloning_or_dropping_a_frame() 
     assert_eq!(hits(&g, &scene), [0, 0, 41, 0]);
 }
 
+/// A build takes the slots up to the last instance alone.
+#[test]
+fn instances_leave_the_end_of_the_scene_and_come_back_to_it() {
+    let Some(g) = common::gpu() else { return };
+    let m = mesh(&g.device, MeshUsage::Static);
+    let v = vertices(&g, 0.);
+    let at = |x| {
+        let mut world = WORLD;
+        world[3] = x;
+        world
+    };
+    let mut scene = RayScene::new(&g.device, 32, Flags::PREFER_FAST_TRACE);
+    scene.place(3, m.handle(), at(0.), 41, 1, Faces::Both);
+    scene.place(20, m.handle(), at(1.), 42, 1, Faces::Both);
+    g.queue
+        .submit([encode(&g, &m, &v, 12, Build, Some((&scene, Build)))]);
+    let mut build = |edit: &dyn Fn(&mut RayScene)| {
+        edit(&mut scene);
+        g.queue.submit([top_only(&g, &scene, Build)]);
+        hits(&g, &scene)
+    };
+    assert_eq!(build(&|_| ()), [41, 42, 0, 0]);
+    assert_eq!(build(&|s| s.remove(20)), [41, 0, 0, 0]);
+    // Every slot before it is empty, some of them for the first time in a build.
+    assert_eq!(build(&|s| {
+        s.remove(3);
+        s.place(31, m.handle(), at(2.), 43, 1, Faces::Both);
+    }), [0, 0, 43, 0]);
+    assert_eq!(build(&|s| s.remove(31)), [0; 4]);
+    assert_eq!(build(&|s| {
+        s.place(0, m.handle(), at(3.), 44, 1, Faces::Both);
+        s.place(12, m.handle(), at(1.), 45, 1, Faces::Both);
+    }), [0, 45, 0, 44]);
+}
+
 #[test]
 fn updates_validate_at_submission_and_failed_writes_are_not_reused() {
     let Some(g) = common::gpu() else { return };
