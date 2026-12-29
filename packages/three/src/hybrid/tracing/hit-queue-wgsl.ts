@@ -14,6 +14,7 @@ export const valueBytes = 8;
 /** Values that the origin of a cell takes. */
 export const originValues = 2;
 export const frameBytes = 112;
+export const tileBytes = 32;
 export const shadeWidth = 64;
 
 const queueWGSL = /* wgsl */ `
@@ -74,7 +75,6 @@ struct SurfaceIntersection {
 `;
 
 /** For a shader that traces rays and shades their hits in a pass named `shade`. It brings these functions along:
- * - `cellRays()`: how many rays a cell has room for
  * - `startPath(address, mirror, spread, leads)`: puts a ray in the state that its path begins with
  * - `missLight(d)`: the light and the distance of a ray that meets nothing
  * - `pathSegments(mirror)`: how far its path goes
@@ -90,7 +90,9 @@ struct ObjectFrame {
 ${surfaceIntersection}
 @group(0) var<storage,read_write> hitFrames: array<ObjectFrame>;
 @group(0) var<storage,read_write> rayValues: array<vec2u>;
-@group(0) var<uniform> rayTile: vec4u;
+// A part of the grid whose rays are on their way. Each of its cells has room for as many samples.
+struct RayTile { corner: vec2u, size: vec2u, samples: u32 }
+@group(0) var<uniform> rayTile: RayTile;
 // A path that resumes has met its first surface in an earlier pass.
 var<private> resumes: bool;
 var<private> firstIntersection: SurfaceIntersection;
@@ -98,14 +100,14 @@ var<private> firstIntersection: SurfaceIntersection;
 // Each cell owns one origin followed by its sample slots in sequence order.
 // A ray leaves its light in its own slot, or its direction if the hit waits.
 // No origin is overwritten, even when workgroups shade neighboring samples.
-fn cellStride() -> u32 { return ${originValues}u + cellRays(); }
+fn cellStride() -> u32 { return ${originValues}u + rayTile.samples; }
 fn cellAddress(cell: vec2u) -> u32 {
-  let local = cell - rayTile.xy;
-  return (local.y * rayTile.z + local.x) * cellStride();
+  let local = cell - rayTile.corner;
+  return (local.y * rayTile.size.x + local.x) * cellStride();
 }
 fn cellOf(address: u32) -> vec2u {
   let index = address / cellStride();
-  return rayTile.xy + vec2u(index % rayTile.z, index / rayTile.z);
+  return rayTile.corner + vec2u(index % rayTile.size.x, index / rayTile.size.x);
 }
 fn sampleAddress(cell: vec2u, ray: u32) -> u32 { return cellAddress(cell) + ${originValues}u + ray; }
 fn sampleOf(address: u32) -> u32 { return address % cellStride() - ${originValues}u; }

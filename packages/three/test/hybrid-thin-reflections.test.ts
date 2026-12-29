@@ -15,25 +15,33 @@ import { flow, type Builder } from "../src/three-compat.ts";
 import { cameraShader } from "./camera-shader.ts";
 import { shadersOf } from "./view-program.ts";
 
-test("the rays of the receivers trace panes too, in one loop or with a queue in a run of their own",()=>{
+test("panes have passes of their own next to the receivers, with a ray for every pixel",()=>{
   const base={paths:()=>"// test",motion:true,grid:planRayGrid({rayScale:0.5}),guide:true};
   for(const code of Object.values(shadersOf(base))) assert.ok(!code.includes("thinGuide"));
   const {"receiver rays":rays,"pane filter":filter,...others}=shadersOf({...base,thinReflections:true});
-  const main=rays.slice(rays.indexOf("fn indirectLight("));
-  assert.equal(main.split("indirect(").length-1,1);
-  assert.equal(main.split("textureStore(thinOutput").length-1,1);
-  assert.ok(main.includes("!paneRay(vec2i(reflectionCell),size,&query)") && main.includes("query = EyeRay("));
-  assert.ok(rays.includes("if (z>=textureLoad(depth,spot,0)) { return false; }"),"nothing solid in front");
-  assert.ok(rays.includes("n,n,0.0,0.0,0u,1u)"),"one ray in the mirror direction, whatever the sample count");
-  assert.ok(main.includes("query.specular,layer==0u)"));
-  assert.ok(filter.includes("fn thinHorizontal(") && filter.includes("fn thinVertical("));
+  const entryOf=(code:string,name:string)=>code.slice(code.indexOf(`fn ${name}(@builtin`)).split("@compute")[0]!;
+  for(const name of ["indirectLight","lightPanes"]) assert.equal(entryOf(rays,name).split("indirect(").length-1,1,name);
+  assert.ok(rays.includes("if (z>=textureLoad(depth,pixel,0)) { return false; }"),"nothing solid in front");
+  assert.ok(entryOf(rays,"lightPanes").includes("ray.normal, 0.0, 0.0, pixel, 0u, 1u, false)"),"one ray in the mirror direction, whatever the sample count");
+  // The scale of the other reflections is not theirs: one ray for four pixels of a ripple flickers.
+  for(const code of [entryOf(rays,"lightPanes"),filter.slice(filter.indexOf("fn paneAt("))]) assert.ok(!code.includes("Stride"));
+  for(const name of ["thinHalf","thinHorizontal","thinVertical","thinFull"]) assert.ok(filter.includes(`fn ${name}(`),name);
   for(const code of Object.values(others)) assert.ok(!code.includes("thinGuide"));
 
   const queued=shadersOf({...base,thinReflections:true,materialBinning:true})["receiver rays"]!;
-  const entry=(name:string)=>queued.slice(queued.indexOf(`fn ${name}(@builtin`)).split("@compute")[0]!;
+  const entry=(name:string)=>entryOf(queued,name);
   for(const name of ["traceHits","indirectLight"]) assert.ok(!/paneRay|thinOutput/.test(entry(name)),name);
   assert.ok(entry("tracePanes").includes("traceDirections(") && entry("lightPanes").includes("textureStore(thinOutput"));
   for(const name of ["tracePanes","lightPanes"]) assert.equal(entry(name).split("paneRay(").length-1,1,name);
+});
+
+test("only a pane with a lobe takes part in the blur",()=>{
+  // That of a mirror has no width: divided by it, a row would never be covered and go on along the whole pane.
+  const filter=shadersOf({paths:()=>"// test",motion:true,guide:true,thinReflections:true})["pane filter"]!;
+  const entry=(name:string)=>filter.slice(filter.indexOf(`fn ${name}(`)).split("@compute")[0]!;
+  assert.match(entry("thinHalf"),/if \(blurred\(c\)>0\.0\) \{\s*for /,"its cells stay empty");
+  assert.match(entry("filterThin"),/if \(centre\.a<=0\.0\) \{[^}]*return; \}/,"and an empty cell has no row");
+  assert.match(entry("thinFull"),/let blur = blurred\(c\);\s*if \(blur>0\.0\)/);
 });
 
 test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
@@ -42,7 +50,7 @@ test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
     const pane=new T.MeshPhysicalNodeMaterial({transparent:true,opacity:0.4,clearcoat});
     pane.envNode=vec3(0.2,0.3,0.4);
     const code=cameraShader(pane,[new T.AmbientLight()],lights=>new Map([[lights,(b:Builder)=>{
-      panes.light(b,true,uniform(1));
+      panes.light(b,uniform(1));
       sky.apply(b);
       return new KeepLookup(lights,entries=>entries);
     }]])).split("fn main(")[1]!;
@@ -59,7 +67,7 @@ test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
       assert.ok(from>0 && inside.length===1 && inside[0]![0].includes("0.2, 0.3, 0.4"),code);
       assert.ok(Math.max(...gathered.concat(tinted).map(({index})=>index))<exchanged[0]!.index && exchanged[0]!.index<shaded,code);
     }
-    assert.equal(code.match(/textureLoad\(/g)?.length,4,"one bilinear fetch for all lobes");
+    assert.equal(code.match(/textureLoad\(/g)?.length,1,"one fetch for all lobes");
   }
   panes.dispose();
 });
@@ -71,7 +79,7 @@ test("a pane is changed once when its lights move into a loop",()=>{
     specularVisibility:uniform(1),receives:()=>false} as unknown as CameraLightingSetup;
   let filtered=0;
   const specularAA={filterMaterial:()=>{ filtered++; }};
-  const frame={original:context({}),lights:[],candidates:[],variant:{},grid:{reflection:1},glass:true,environment:true,directSpecular:true,specularAA} as unknown as CameraLightingFrame;
+  const frame={original:context({}),lights:[],candidates:[],variant:{},glass:true,environment:true,directSpecular:true,specularAA} as unknown as CameraLightingFrame;
   const lighting=new CameraLighting(setup);
   const {overrideNodes}=flow(lighting.update(frame,false));
   const pane=new T.MeshStandardNodeMaterial({transparent:true});
@@ -80,10 +88,6 @@ test("a pane is changed once when its lights move into a loop",()=>{
   assert.equal(filtered,1,"one filter");
   assert.equal(code.match(/\bradiance = mix\( nodeVar\d+, radiance, /g)?.length,1,"one tint");
   assert.equal(code.match(/\bradiance = \( mix\( radiance, /g)?.length,1,"one exchange");
-  // A display provider that denoises gets a ray for every pixel. The picture then finds one there, and not four around it.
-  const loads=(reflection:1|2)=>cameraShader(new T.MeshStandardNodeMaterial({transparent:true}),[],
-    ()=>flow(lighting.update({...frame,grid:{...frame.grid,reflection}},false)).overrideNodes!,false,{environmentNode:vec3(0.2,0.3,0.4)}).match(/textureLoad\(/g)?.length ?? 0;
-  assert.equal(loads(2)-loads(1),3);
   setup.panes?.dispose();
   lighting.dispose();
 });
@@ -152,7 +156,7 @@ test("what streams in needs room for its poses, and no new programs",()=>{
     media:{cameraCount:0},writer:{finiteLightSpecular:true,lampRadius:0.1},loops:{of:()=>undefined},
     specularVisibility:uniform(1),receives:()=>true,batch:()=>undefined} as unknown as CameraLightingSetup;
   const velocity=new MeshletVelocity(), camera=new T.PerspectiveCamera(), lighting=new CameraLighting(setup);
-  const frame={original:context({}),lights:[],candidates:[],variant:{},grid:{reflection:1},environment:true,velocity} as unknown as CameraLightingFrame;
+  const frame={original:context({}),lights:[],candidates:[],variant:{},environment:true,velocity} as unknown as CameraLightingFrame;
   let last: T.StorageBufferAttribute | undefined;
   const contexts=[1,16,17,2000].map((count,i)=>{
     const crowd=new T.InstancedMesh(new T.BoxGeometry(),new T.MeshBasicMaterial(),count);

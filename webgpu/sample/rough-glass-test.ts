@@ -76,6 +76,38 @@ async function main() {
     console.log("rough glass", turn, parted ? "parted" : "whole", pass.stats.denoiser, "mean", (sum / count).toFixed(4), "unevenness", (100 * worst).toFixed(2) + "%");
     if (sum / count < 0.1 || worst > 0.03) throw Error("stripes on rough glass");
   }
+  // Ripples turn the ray from pixel to pixel. Each has its own, also where other reflections have one for four pixels.
+  bar.visible = false;
+  pane.rotation.z = 0;
+  pane.material.roughness = 0;
+  const ripples = pane.geometry = new T.PlaneGeometry(1.6, 1.4, 200, 200), { position, normal } = ripples.attributes;
+  for (let i = 0; i < normal!.count; i++) {
+    const tilt = new T.Vector3(0.05 * Math.sin(90 * position!.getX(i)), 0.05 * Math.sin(70 * position!.getY(i)), 1).normalize();
+    normal!.setXYZ(i, tilt.x, tilt.y, tilt.z);
+  }
+  const pictures = [];
+  for (const [reflectionRayScale, materialBinning] of [[1, false], [0.5, false], [0.5, true]] as const) {
+    const pass = setup({ reflectionRayScale, materialBinning, denoiser: "off", upscaler: "off" });
+    for (let i = 0; i < 3; i++) {
+      await next();
+      renderer.setRenderTarget(target);
+      pass.render(scene, camera);
+      renderer.setRenderTarget(null);
+    }
+    if (pass.stats.reflectionRayWidth !== size * reflectionRayScale) throw Error("wrong scale " + pass.stats.reflectionRayWidth);
+    pictures.push(await read());
+    pass.dispose();
+  }
+  const [full, ...halves] = pictures;
+  for (const half of halves) {
+    let detail = 0, off = 0;
+    for (let y = 40; y < size - 40; y++) for (let x = 40; x < size - 40; x++) {
+      detail += Math.abs(full!(x, y) - full!(x + 1, y));
+      off += Math.abs(full!(x, y) - half(x, y));
+    }
+    console.log("rippled glass off by", (100 * off / detail).toFixed(3) + "% of its detail", (detail / (size - 80) ** 2).toFixed(4));
+    if (detail < 0.003 * (size - 80) ** 2 || off > 0.01 * detail) throw Error("the ray scale reaches glass");
+  }
   console.log("rough glass checks passed");
   __native.sys.exit(0);
 }

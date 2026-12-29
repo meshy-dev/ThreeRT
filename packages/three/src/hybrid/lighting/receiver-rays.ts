@@ -9,7 +9,7 @@ import { probeLookupWGSL } from "./probes.ts";
 import { radianceWGSL } from "./radiance.ts";
 import { rayBudget, reflectionLimitWGSL, tally, tallyReceiver } from "../view/sampling.ts";
 import { leavesProxy, rayOriginWGSL } from "./shadows.ts";
-import { thinDeclarations, thinTrace } from "./thin-reflections.ts";
+import { thinDeclarations } from "./thin-reflections.ts";
 import type { ViewProgram } from "../view/program.ts";
 
 // The rays of the receivers on the screen, for their reflections and, without probes, for their diffuse light. The two
@@ -64,7 +64,7 @@ const sampleDirections = (view: ViewProgram, queues: boolean) => /* wgsl */ `  l
     ${!queues ? "var weight = 1.0; var pdfRatio = 1.0; var chosen = 4u;" : ""}
     ${continues(view) ? `// On separate grids the diffuse prefix may be absent at a mirror
     // receiver. Reserve its logical slots so the mirror sequence stays fixed.
-    let sampleSlot = ray + select(0u, params.diffuseRays - samples, mirror && diffuseStride != reflectionStride);
+    let sampleSlot = ray + select(0u, params.diffuseRays - samples, mirror && sharedWeight && diffuseStride != reflectionStride);
     ${queues ? "" : "diffuseSeed = pathSeed(cell, sampleSlot, mirror);"}` : ""}
     if (mirror) {
       // A single tap without history can't resolve a subpixel lobe.
@@ -165,14 +165,12 @@ export function receiverRaysWGSL({ grid, ...others }: ViewProgram) {
   const counted = !!view.counters?.sampling, adaptive = view.sampling === "adaptive", leaves = leavesProxy(view);
   // With a queue the ray itself finds out whether it began inside of a stand-in.
   const later = queued && leaves && !view.origins;
-  // The panes need an origin and a direction of their own in each cell. With a queue they have a run of its passes.
-  const together = thin && !queued;
   const begin = (name: string) => /* wgsl */ `
 @compute @workgroup_size(8, 8)
 fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u) {
   let size = textureDimensions(depth);
-  ${queued ? `if (any(local.xy >= rayTile.zw)) { return; }
-  let thread = local + vec3u(rayTile.xy,0u);` : ""}
+  ${queued ? `if (any(local.xy >= rayTile.size)) { return; }
+  let thread = local + vec3u(rayTile.corner,0u);` : ""}
   ${cellWGSL(queued ? undefined : "diffuseOut", view)}`;
   const entry = (queues: boolean) => /* wgsl */ `${begin(queues ? "traceHits" : "indirectLight")}
   let traceDiffuse = ${cellTraces(view, grid.diffuse)};
@@ -181,7 +179,6 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
   let z = textureLoad(depth, pixel, 0);
   let material = receiver(pixel);
   ${queues ? "" : "var radiance: mat2x4f;"}
-  ${together ? "let reflectionCell = vec2u(pixel / reflectionStride);\n  var query: EyeRay;" : ""}
   if (z < 1.0 && material.w >= 0.0) {
     let world = unproject(pixel, size, z);
     let normal = normalize(material.xyz);
@@ -205,24 +202,28 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
     ${leaves && !later ? `var pos = world.xyz;
     if (samples + mirrors > 0u) { pos = rayOrigin(pixel, size, z, pos, normal, bias) - normal * bias; }` : "let pos = world.xyz;"}
     ${queues ? "if (samples + mirrors > 0u) { traceDirections(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true); }"
-      : together ? "query = EyeRay(pos, bias, normal, lobe.xyz, lobe.w, metalness, samples, mirrors);"
       : "if (samples + mirrors > 0u) { radiance = indirect(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true); }"}
   }
-  ${together ? thinTrace : ""}
   ${queues ? "" : `// The unfiltered diffuse alpha also carries the reflection sample weight.
   if (traceDiffuse || traceReflection) { textureStore(diffuseOut, id.xy, radiance[0]); }
   if (traceReflection) { textureStore(specularOut, id.xy, radiance[1]); }`}
 }
 `;
-  const paneEntry = (queues: boolean) => /* wgsl */ `${begin(queues ? "tracePanes" : "lightPanes")}
-  if (!${cellTraces(view, grid.reflection)}) { return; }
-  let cell = pixel / reflectionStride;
-  var ray: EyeRay;
-  let found = paneRay(cell, size, &ray);
-  ${queues ? `if (found) { traceDirections(ray.position, ray.bias, ray.normal, ray.gloss, ray.rough, ray.metal, id.xy, 0u, 1u, false); }`
+  // Every pixel of a pane has one ray in the mirror direction, and the filter widens it to the lobe. A ray for four pixels
+  // would flicker on ripples: it moves with the subpixel shift of the camera, and there is no history to average it.
+  const paneArguments = "ray.position, ray.bias, ray.normal, ray.normal, 0.0, 0.0, pixel, 0u, 1u, false";
+  const paneEntry = (queues: boolean) => /* wgsl */ `
+@compute @workgroup_size(8, 8)
+fn ${queues ? "tracePanes" : "lightPanes"}(@builtin(global_invocation_id) thread: vec3u) {
+  ${queued ? `if (any(thread.xy >= rayTile.size)) { return; }
+  let pixel = thread.xy + rayTile.corner;` : `let pixel = thread.xy;
+  if (any(pixel >= textureDimensions(thinOutput))) { return; }`}
+  var ray: PaneRay;
+  let found = paneRay(vec2i(pixel), textureDimensions(depth), &ray);
+  ${queues ? `if (found) { traceDirections(${paneArguments}); }`
     : `var reflected = vec4f(0);
-  if (found) { reflected = paneLight(indirect(ray.position, ray.bias, ray.normal, ray.gloss, ray.rough, ray.metal, id.xy, 0u, 1u, false)[1]); }
-  textureStore(thinOutput, cell, reflected);`}
+  if (found) { reflected = paneLight(indirect(${paneArguments})[1]); }
+  textureStore(thinOutput, pixel, reflected);`}
 }
 `;
   return /* wgsl */ `
@@ -242,7 +243,6 @@ ${emitterFeedbackWGSL(emitterFeedback)}
 ${emitterSampling}
 ${glossWeightWGSL}
 ${queued ? `${hitQueueWGSL("shadeHits", candidates, radianceCache, later ? view.proxyTolerance : 0)}
-fn cellRays() -> u32 { return params.diffuseRays + params.reflectionRays; }
 // Sorting must not change the sample sequence, so it comes from the place of the ray.
 fn startPath(address: u32, mirror: bool, spread: f32, leads: bool) {
   ${continues(view) ? `let cell = cellOf(address);
@@ -269,7 +269,7 @@ ${entry(true)}${thin ? paneEntry(true) : ""}` : ""}
 @group(0) var diffuseOut: texture_storage_2d<rgba16float, write>;
 @group(0) var specularOut: texture_storage_2d<rgba16float, write>;
 ${indirectWGSL(view)}
-${entry(false)}${thin && queued ? paneEntry(false) : ""}
+${entry(false)}${thin ? paneEntry(false) : ""}
 `;
 }
 

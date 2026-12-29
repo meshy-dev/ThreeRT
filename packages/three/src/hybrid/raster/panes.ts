@@ -19,7 +19,10 @@ export interface Panes {
   mapped: Set<THREE.Material>;
 }
 
-const passes = { thinHorizontal: "thin reflection horizontal", thinVertical: "thin reflection vertical" };
+const passes = {
+  thinHalf: "thin reflection cells", thinHorizontal: "thin reflection horizontal",
+  thinVertical: "thin reflection vertical", thinFull: "thin reflection pixels",
+};
 
 /** Reflections in glass and water. The nearest sharp surface has a depth buffer and normals of its own, and a ray. */
 export class PaneReflections implements Feature {
@@ -90,21 +93,23 @@ export class PaneReflections implements Feature {
 
   /** What the rays read and write. */
   record(view: ViewRecording): Resources {
-    const { reflectionRayWidth, reflectionRayHeight } = view.stats, { guide } = this;
-    this.radiance.setSize(reflectionRayWidth, reflectionRayHeight, 1);
+    const { guide } = this, { width, height } = view;
     return {
       thinDepth: view.attachment("pane depth", guide.depthTexture!), thinGuide: view.attachment("pane normals", guide.texture),
-      thinOutput: view.import("pane reflections", this.radiance),
+      thinOutput: view.graph.createTexture({ name: "pane rays", width, height, format: "rgba16float" }),
     };
   }
 
-  /** Across, then down. */
+  /** The blur goes across, then down. */
   filter(view: ViewRecording, resources: Resources) {
-    const { thinHorizontal, thinVertical } = view.kernels<typeof passes>();
-    const { reflectionRayWidth: width, reflectionRayHeight: height } = view.stats, { thinOutput } = resources;
-    const rows = view.graph.createTexture({ name: "pane reflections by row", width, height, format: "rgba16float" });
-    view.dispatch(thinHorizontal, { ...resources, thinInput: thinOutput, thinOutput: rows }, width, height);
-    view.dispatch(thinVertical, { ...resources, thinInput: rows }, width, height);
+    const { thinHalf, thinHorizontal, thinVertical, thinFull } = view.kernels<typeof passes>();
+    const { thinOutput: rays } = resources, width = Math.ceil(view.width / 2), height = Math.ceil(view.height / 2);
+    const [cells, rows] = ["pane cells", "pane rows"].map(name => view.graph.createTexture({ name, width, height, format: "rgba16float" }));
+    view.dispatch(thinHalf, { ...resources, thinInput: rays, thinOutput: cells }, width, height);
+    view.dispatch(thinHorizontal, { ...resources, thinInput: cells, thinOutput: rows }, width, height);
+    view.dispatch(thinVertical, { ...resources, thinInput: rows, thinOutput: cells }, width, height);
+    this.radiance.setSize(view.width, view.height, 1);
+    view.dispatch(thinFull, { ...resources, thinInput: rays, thinCells: cells, thinOutput: view.import("pane reflections", this.radiance) }, view.width, view.height);
   }
 
   /** Without rays there is nothing to reflect. */
@@ -120,12 +125,12 @@ export class PaneReflections implements Feature {
   /** Lets a pane reflect them in the camera pass, with its own BRDF. Where there are none it keeps the environment.
    * Three skips the light in a context for transparent materials, so this exchanges what the lights and the
    * environment have gathered, before the lighting model turns it into indirect light. */
-  light(builder: Builder, half: boolean, visible: THREE.Node<"float">) {
+  light(builder: Builder, visible: THREE.Node<"float">) {
     const { lightingModel: model } = builder.context;
     if (!model) return;
     const { radiance } = this, { indirect } = model, ortho = builder.camera instanceof THREE.OrthographicCamera;
     model.indirect = function (b) {
-      const hit = resolveThinRadiance(radiance, half, ortho).toVar();
+      const hit = resolveThinRadiance(radiance, ortho).toVar();
       mapRadiance(b, incoming => mix(incoming, hit.rgb, hit.a).mul(visible));
       indirect.call(this, b);
     };

@@ -123,7 +123,6 @@ export const passLabels = {
   testCutouts: "cutouts",
 } as const;
 export type Entry = keyof typeof passLabels;
-export const paneEntries = ["tracePanes", "lightPanes"] as const;
 
 /** The passes that put waiting hits in order, for everyone who has a queue. */
 export type SortKernels = Record<"hitOffsets" | "groupHits", Kernel>;

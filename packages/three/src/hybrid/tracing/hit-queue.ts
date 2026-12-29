@@ -1,5 +1,5 @@
 /// <reference types="@webgpu/types" />
-import { frameBytes, headerBytes, maxBinHits, originValues, rayBytes, shadeWidth, valueBytes } from "./hit-queue-wgsl.ts";
+import { frameBytes, headerBytes, maxBinHits, originValues, rayBytes, shadeWidth, tileBytes, valueBytes } from "./hit-queue-wgsl.ts";
 import type { Handle, RenderGraph, Resources } from "../graph/graph.ts";
 import type { Kernel } from "../graph/shader.ts";
 import type { HybridStats } from "../settings/options.ts";
@@ -26,7 +26,7 @@ export function rayCapacity(
   const frames = matrixBytes(slots);
   if (frames > binding || !width || !height || !samples) return 0;
   const fixed = frames + headerBytes + indirectBytes;
-  const alignment = Math.max(limits.minUniformBufferOffsetAlignment, 16);
+  const alignment = Math.max(limits.minUniformBufferOffsetAlignment, tileBytes);
   const limit = Math.min(
     (budget - fixed) / (sampleBytes + originBytes / samples),
     (binding - headerBytes) / rayBytes,
@@ -131,7 +131,7 @@ export class HitQueue {
   constructor(device: GPUDevice, budgetMiB = 64) {
     this.device = device;
     this.budget = budgetMiB * 1024 * 1024;
-    this.alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, 16);
+    this.alignment = Math.max(device.limits.minUniformBufferOffsetAlignment, tileBytes);
   }
 
   /** Why a view has no queue for these grids. */
@@ -176,8 +176,8 @@ export class HitQueue {
       const cells = wanted[i]!, tiles: GPUBufferBinding[] = [];
       for (let y = 0; y < cells.height; y += h) for (let x = 0; x < cells.width; x += w) {
         const offset = next++ * alignment;
-        data.set([x, y, Math.min(w, cells.width - x), Math.min(h, cells.height - y)], offset / 4);
-        tiles.push({ buffer: storage.tiles, offset, size: 16 });
+        data.set([x, y, Math.min(w, cells.width - x), Math.min(h, cells.height - y), cells.samples], offset / 4);
+        tiles.push({ buffer: storage.tiles, offset, size: tileBytes });
       }
       return { cells, w, h, tiles };
     });

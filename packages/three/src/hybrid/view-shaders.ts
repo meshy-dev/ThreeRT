@@ -8,7 +8,7 @@ import { lightSlotsWGSL } from "./lighting/shadow-slots.ts";
 import { shadowHistoryWGSL, shadowsWGSL } from "./lighting/shadows.ts";
 import { reprojectionWGSL } from "./lighting/temporal.ts";
 import { hitSortWGSL } from "./tracing/hit-queue-wgsl.ts";
-import { type EffectShader, type Entry, paneEntries, passLabels, type ViewProgram } from "./view/program.ts";
+import { type EffectShader, type Entry, passLabels, type ViewProgram } from "./view/program.ts";
 import { filteredHere, type Signal } from "./view/signals.ts";
 
 /** Every effect of a view has a shader of its own, so that a driver compiles them side by side, and one that changes
@@ -37,7 +37,8 @@ export function viewShaders(view: ViewProgram): EffectShader[] {
   shaders.push(...featureShaders(view));
   // Queue the most expensive one last.
   if (view.materialBinning) add("hit queue", hitSortWGSL, "hitOffsets", "groupHits");
-  const waiting: Entry[] = view.materialBinning ? ["traceHits", "shadeHits", ...(view.thinReflections ? paneEntries : [])] : [];
-  if (view.paths) add("receiver rays", receiverRaysWGSL(view), ...waiting, "indirectLight");
+  const panes = view.thinReflections;
+  const waiting: Entry[] = view.materialBinning ? ["traceHits", "shadeHits", ...(panes ? ["tracePanes"] as const : [])] : [];
+  if (view.paths) add("receiver rays", receiverRaysWGSL(view), ...waiting, ...(panes ? ["lightPanes"] as const : []), "indirectLight");
   return shaders;
 }

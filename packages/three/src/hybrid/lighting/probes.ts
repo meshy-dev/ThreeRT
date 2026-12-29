@@ -721,7 +721,6 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
 // one in place of its light.
 const queuedWGSL = (view: ViewProgram) => /* wgsl */ `
 ${hitQueueWGSL("shadeProbes", !!view.coverage, true)}
-fn cellRays() -> u32 { return ${texels}u; }
 fn startPath(address: u32, mirror: bool, spread: f32, leads: bool) {
   beginProbe(probeTable.slots[cellOf(address).x].probes[probeNow()], sampleOf(address));
 }
@@ -736,8 +735,8 @@ fn probeLit(index: u32, probe: Probe) -> bool { return index < probeTable.views[
 @compute @workgroup_size(64)
 fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   // The last tile can be narrower than the others.
-  if (group.x >= rayTile.z) { return; }
-  let index = rayTile.x + group.x;
+  if (group.x >= rayTile.size.x) { return; }
+  let index = rayTile.corner.x + group.x;
   let probe = probeTable.slots[index].probes[probeNow()];
   let lit = probeLit(index, probe);
   let aim = aimProbe(index, probe, lit, lane);
@@ -752,8 +751,8 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
 }
 @compute @workgroup_size(64)
 fn gatherProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-  if (group.x >= rayTile.z) { return; }
-  let index = rayTile.x + group.x;
+  if (group.x >= rayTile.size.x) { return; }
+  let index = rayTile.corner.x + group.x;
   let probe = probeTable.slots[index].probes[probeNow()];
   if (probeLit(index, probe)) {
     let note = probeTable.slots[index].traced[lane];

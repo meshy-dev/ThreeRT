@@ -472,11 +472,14 @@ export class VisibilityPass {
     return this.queue.blocker(buffers, slots, grids, this.materialBinning === undefined);
   }
 
-  /** Who puts hits into the queue: the receivers, then the probes if they bring the diffuse light. */
-  private queuedCells({ rays: { spread, grid } }: FramePlan, width: number, height: number, probes: boolean): RayCells[] {
-    const samples = (probes ? 0 : raysOf(this.diffuseRays, spread.diffuse)) + raysOf(this.most.reflectionRays, spread.reflection);
-    const receivers = { width: Math.ceil(width / grid.receivers), height: Math.ceil(height / grid.receivers), samples: Math.max(samples, 1) };
-    return probes ? [receivers, probeCells(width, height, probeSpacing(this.samplingPlan))] : [receivers];
+  /** Who puts hits into the queue: the receivers, then the probes if they bring the diffuse light, and last the glass. */
+  private queuedCells({ rays: { spread, grid } }: FramePlan, width: number, height: number, on: FeatureSwitches): RayCells[] {
+    const samples = (on.screenProbes ? 0 : raysOf(this.diffuseRays, spread.diffuse)) + raysOf(this.most.reflectionRays, spread.reflection);
+    return [
+      { width: Math.ceil(width / grid.receivers), height: Math.ceil(height / grid.receivers), samples: Math.max(samples, 1) },
+      ...on.screenProbes ? [probeCells(width, height, probeSpacing(this.samplingPlan))] : [],
+      ...on.thinReflections ? [{ width, height, samples: 1 }] : [],
+    ];
   }
 
   /** The features that the view gets, or nothing if it has no room for the rays. */
@@ -499,7 +502,7 @@ export class VisibilityPass {
       const feedback = this.materialBinning === undefined && this.setup.emitterFeedback &&
         plan.rays.denoiser === "temporal" && supportsEmitterFeedback(limits, used);
       stats.materialBinningReason = this.queueIssue(hits, used + Number(feedback), estimate?.slots ?? hits.slots,
-        this.queuedCells(plan, width, height, features.screenProbes));
+        this.queuedCells(plan, width, height, features));
       return !stats.materialBinningReason;
     });
     return features;
@@ -1052,13 +1055,14 @@ export class VisibilityPass {
     if (batch.traceHits) {
       const { traceHits, shadeHits, indirectLight, tracePanes, lightPanes } = batch;
       const cells = (kernel: Kernel, resources: Resources, w: number, h: number) => view.dispatch(kernel, resources, w, h);
-      queue = this.queue!.begin(graph, batch, this.hits.slots, this.queuedCells(plan, width, height, variant.screenProbes), stats);
+      const grids = this.queuedCells(plan, width, height, variant);
+      queue = this.queue!.begin(graph, batch, this.hits.slots, grids, stats);
       queue.run(0, { trace: traceHits, shade: shadeHits, light: indirectLight }, rays, cells);
-      // Glass has an origin of its own in the same cells, so it takes a second run.
-      if (tracePanes) queue.run(0, { trace: tracePanes, shade: shadeHits, light: lightPanes! }, rays, cells);
+      if (tracePanes) queue.run(grids.length - 1, { trace: tracePanes, shade: shadeHits, light: lightPanes! }, rays, cells);
     } else {
       this.queue?.dispose();
       if (batch.indirectLight) view.dispatch(batch.indirectLight, rays, lightWidth, lightHeight);
+      if (batch.lightPanes) view.dispatch(batch.lightPanes, rays, width, height);
     }
     if (probes) screenProbes!.record(view, { ...rays, ...probes }, queue);
     const air = lightVolume?.record(view, rays);
@@ -1082,7 +1086,6 @@ export class VisibilityPass {
       lights: view.lights,
       candidates: this.draws.camera.shadowCandidates,
       variant,
-      grid: view.plan.rays.grid,
       coatsApart: this.coatsApart(view),
       environment: view.seesSky,
       glass: !!this.features.parts.thinReflections,

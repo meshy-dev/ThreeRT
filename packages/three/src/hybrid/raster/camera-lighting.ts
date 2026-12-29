@@ -4,7 +4,6 @@ import * as THREE from "three/webgpu";
 import { ambientOcclusion, clearcoatRoughness, context, diffuseColor, Fn, float, int, ivec2, mix, normalWorld, normalWorldGeometry, output, roughness, screenCoordinate, textureLoad, uniform, vec3, vec4 } from "three/tsl";
 import type { LightVolume } from "../lighting/light-volume.ts";
 import type { VolumetricFog } from "../lighting/volumetric-fog.ts";
-import type { RayGrid } from "../settings/options.ts";
 import { directLights } from "../lights/highlights.ts";
 import type { LightLoops } from "../lights/light-loop.ts";
 import type { DirectLight, LightWriter } from "../lights/lights.ts";
@@ -111,7 +110,6 @@ export interface CameraLightingFrame {
   lights: readonly DirectLight[];
   candidates: readonly DirectLight[];
   variant: VisibilityVariant;
-  grid: RayGrid;
   /** The rays of a surface with a clear coat are for the coat, and the probes light a rougher base. */
   coatsApart: boolean;
   /** Rays that miss see the environment. */
@@ -195,7 +193,7 @@ export class CameraLighting {
     const lights = routed ? candidates : frame.lights;
     const poses = frame.velocity?.finish();
     const key = [
-      original.version, frame.environment, this.setup.media.cameraCount, variant.volumetricFog, frame.glass, frame.grid.reflection, frame.air, variant.colored, variant.lightSlots,
+      original.version, frame.environment, this.setup.media.cameraCount, variant.volumetricFog, frame.glass, frame.air, variant.colored, variant.lightSlots,
       variant.interleavedGI, variant.screenProbes, frame.coatsApart, routed, !!poses, frame.meshlets, frame.mixed, !!frame.specularAA, frame.directSpecular, ...lights.map(light => light.id),
     ].join();
     const known = kinds.findIndex(kind => kind.original === original && kind.key === key);
@@ -259,7 +257,7 @@ export class CameraLighting {
    * a pane its reflections. */
   private shadowOverrides(frame: CameraLightingFrame, lights: readonly DirectLight[], { accepts, traced, receiver }: Receivers, slots: Kind["slots"]) {
     const { mask, writer, loops, panes, air, fog, skyTint, diffuseVisibility, specularVisibility } = this.setup, { skipsMap } = this;
-    const { variant, grid, specularAA: aa, directSpecular } = frame, sparse = variant.interleavedGI;
+    const { variant, specularAA: aa, directSpecular } = frame, sparse = variant.interleavedGI;
     const received = (b: Builder, factor: THREE.Node<"vec3">) => {
       const m = b.material as THREE.Material & { receivedShadowNode?: (v: THREE.Node<"vec3">) => THREE.Node<"vec3"> };
       return typeof m.receivedShadowNode === "function" ? vec3(m.receivedShadowNode(factor)) : factor;
@@ -299,7 +297,7 @@ export class CameraLighting {
           const sky = skyOf(b, frame.environment), carries = frame.environment && carriesMap(b.material);
           const pane = frame.glass && reflectivePane(b.material, sky), airy = frame.air && takesAirLight(b.material, sky);
           if (pane || airy) keepStrength(b, () => {
-            if (pane) panes!.light(b, grid.reflection === 2, specularVisibility);
+            if (pane) panes!.light(b, specularVisibility);
             // The last one comes first, so that a ray counts for more.
             if (airy) air!.light(b, diffuseVisibility, specularVisibility);
           });

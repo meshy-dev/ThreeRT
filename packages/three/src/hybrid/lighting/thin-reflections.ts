@@ -1,5 +1,5 @@
 import type * as THREE from "three/webgpu";
-import { Fn, cameraNear, float, ivec2, positionView, screenCoordinate, textureLoad, vec2, vec3, vec4 } from "three/tsl";
+import { Fn, cameraNear, ivec2, positionView, screenCoordinate, textureLoad, vec4 } from "three/tsl";
 import { pixelsWGSL } from "../view/pixels.ts";
 import type { ViewProgram } from "../view/program.ts";
 
@@ -15,27 +15,21 @@ const thinTargets = /* wgsl */ `
 @group(0) var thinOutput: texture_storage_2d<rgba16float,write>;
 // How far a ray went that met nothing.
 const MISSED = 65504.0;
-// Without a history the layer keeps to one pixel of each cell. Taking turns would only shake the image.
-fn thinPixel(cell: vec2i) -> vec2i { return cell*reflectionStride; }
 fn thinEye(pixel: vec2i, size: vec2u) -> vec3f {
   return select(unproject(pixel,size,0.0).xyz,params.eye,params.perspective>0.5);
 }
 `;
 export const thinDeclarations = thinTargets + /* wgsl */ `
-struct EyeRay {
-  position: vec3f, bias: f32, normal: vec3f, gloss: vec3f,
-  rough: f32, metal: f32, diffuse: u32, specular: u32
-}
-// The pane of a cell and the ray in its mirror direction, if nothing solid is in front of it.
-fn paneRay(cell: vec2i, size: vec2u, ray: ptr<function,EyeRay>) -> bool {
-  let spot = thinPixel(cell);
-  let z = textureLoad(thinDepth,spot,0);
-  if (z>=textureLoad(depth,spot,0)) { return false; }
-  let n = decodeOct(textureLoad(thinGuide,spot,0).xy);
-  let p = unproject(spot,size,z);
+struct PaneRay { position: vec3f, bias: f32, normal: vec3f }
+// Where the ray of a pixel leaves its pane, if nothing solid is in front of it.
+fn paneRay(pixel: vec2i, size: vec2u, ray: ptr<function,PaneRay>) -> bool {
+  let z = textureLoad(thinDepth,pixel,0);
+  if (z>=textureLoad(depth,pixel,0)) { return false; }
+  let n = decodeOct(textureLoad(thinGuide,pixel,0).xy);
+  let p = unproject(pixel,size,z);
   // A bump can face away from the eye.
-  if (dot(n,thinEye(spot,size)-p.xyz)<=0.0) { return false; }
-  *ray = EyeRay(p.xyz,receiverBias(p,n,size),n,n,0.0,0.0,0u,1u);
+  if (dot(n,thinEye(pixel,size)-p.xyz)<=0.0) { return false; }
+  *ray = PaneRay(p.xyz,receiverBias(p,n,size),n);
   return true;
 }
 // The light, and how far away it is.
@@ -49,15 +43,47 @@ export const thinFilterWGSL = (view: ViewProgram) => /* wgsl */ `
 ${pixelsWGSL(view)}
 ${thinTargets}
 @group(0) var thinInput: texture_2d<f32>;
+@group(0) var thinCells: texture_2d<f32>;
 
-struct Pane { position: vec3f, normal: vec3f, view: vec3f, rough: f32, range: f32 }
-fn paneAt(cell: vec2i) -> Pane {
+// The slope is what the normal turns by from one pixel to the next where both see the same distant thing.
+struct Pane { position: vec3f, normal: vec3f, view: vec3f, rough: f32, range: f32, slope: f32 }
+fn paneAt(pixel: vec2i) -> Pane {
   let size = textureDimensions(thinGuide);
-  let pixel = thinPixel(cell);
   let guide = textureLoad(thinGuide,pixel,0);
-  let position = unproject(pixel,size,textureLoad(thinDepth,pixel,0)).xyz;
-  let away = thinEye(pixel,size)-position;
-  return Pane(position,decodeOct(guide.xy),normalize(away),guide.z,length(away));
+  let p = unproject(pixel,size,textureLoad(thinDepth,pixel,0));
+  let away = thinEye(pixel,size)-p.xyz;
+  let halfPixel = abs(p.w)*length(params.worldFromClip[1].xyz)/f32(size.y);
+  return Pane(p.xyz,decodeOct(guide.xy),normalize(away),guide.z,length(away),halfPixel/length(away));
+}
+
+// A lobe that lies within a pixel needs no blur, like that of a mirror. One that reaches a pixel to each side has all of it.
+fn blurred(c: Pane) -> f32 { return saturate(2.0*c.rough*c.rough/c.slope-1.0); }
+
+// How well a pixel fits into the surface of a pane, however flat it is seen.
+fn beside(c: Pane, q: Pane) -> f32 {
+  return saturate(1.0-abs(dot(c.normal,q.position-c.position))/(c.range*0.014+0.002));
+}
+
+// The blur adds up the lobe for cells of 2x2 pixels, which it is wider than, and each has the mean of its rays.
+@compute @workgroup_size(8,8)
+fn thinHalf(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy>=textureDimensions(thinOutput))) { return; }
+  let first = vec2i(id.xy)*2;
+  var sum = vec4f(0);
+  var count = 0.0;
+  if (textureLoad(thinInput,first,0).a>0.0) {
+    let c = paneAt(first);
+    if (blurred(c)>0.0) {
+      for (var i=0; i<4; i++) {
+        let at = min(first+vec2i(i&1,i>>1),vec2i(textureDimensions(thinInput))-1);
+        let ray = textureLoad(thinInput,at,0);
+        if (ray.a<=0.0 || beside(c,paneAt(at))<=0.0) { continue; }
+        sum += vec4f(ray.rgb,1.0/ray.a);
+        count += 1.0;
+      }
+    }
+  }
+  textureStore(thinOutput,id.xy,select(vec4f(0),vec4f(sum.rgb/count,min(count/sum.a,MISSED)),count>0.0));
 }
 
 // The slope a facet of c needs to show it what the ray of q has found.
@@ -73,7 +99,7 @@ fn within(slope: f32) -> f32 { return slope/sqrt(1.0+slope*slope); }
 // Whether a cell is part of the same pane, this many cells away from one that is.
 fn samePane(c: Pane, range: f32, at: vec2i, away: i32) -> bool {
   if (any(at<vec2i(0)) || any(at>=vec2i(textureDimensions(thinInput))) || textureLoad(thinInput,at,0).a<=0.0) { return false; }
-  let q = paneAt(at);
+  let q = paneAt(at*2);
   return abs(q.range-range)<=max(0.002,c.range*0.022)*f32(away) && abs(q.rough-c.rough)<=0.08;
 }
 
@@ -83,12 +109,12 @@ fn samePane(c: Pane, range: f32, at: vec2i, away: i32) -> bool {
 // of. Farther out more cells share the shape of the pane, but each keeps the distance of its own hit. Gaps, folds and
 // other panes end the row at the very cell. What was seen last then stands for the rest, but only as far as the row has
 // shown of the lobe: next to an edge the other side counts.
-fn filterThin(cell: vec2i, axis: vec2i, last: bool) {
+fn filterThin(cell: vec2i, axis: vec2i) {
   let size = vec2i(textureDimensions(thinInput));
   if (any(cell>=size)) { return; }
   let centre = textureLoad(thinInput,cell,0);
   if (centre.a<=0.0) { textureStore(thinOutput,cell,vec4f(0)); return; }
-  let c = paneAt(cell);
+  let c = paneAt(cell*2);
   let alpha = c.rough*c.rough;
   var mass = 1e-4;
   var sum = mass*vec4f(centre.rgb,1.0/centre.a);
@@ -110,7 +136,7 @@ fn filterThin(cell: vec2i, axis: vec2i, last: bool) {
         }
       }
       if (cells>0) {
-        let q = paneAt(cell+axis*side*(k+cells));
+        let q = paneAt((cell+axis*side*(k+cells))*2);
         range = q.range;
         // For each cell, from the pane itself and from how close the hit is.
         let bend = facet(c,q,MISSED)/(alpha*f32(k+cells));
@@ -136,54 +162,50 @@ fn filterThin(cell: vec2i, axis: vec2i, last: bool) {
     mass += covered+rest;
   }
   sum /= mass;
-  // The camera pass finds its own pane by the range.
-  textureStore(thinOutput,cell,vec4f(sum.rgb,select(min(1.0/sum.a,MISSED),min(c.range,MISSED),last)));
+  textureStore(thinOutput,cell,vec4f(sum.rgb,min(1.0/sum.a,MISSED)));
 }
 @compute @workgroup_size(8,8)
-fn thinHorizontal(@builtin(global_invocation_id) id: vec3u) { filterThin(vec2i(id.xy),vec2i(1,0),false); }
+fn thinHorizontal(@builtin(global_invocation_id) id: vec3u) { filterThin(vec2i(id.xy),vec2i(1,0)); }
 @compute @workgroup_size(8,8)
-fn thinVertical(@builtin(global_invocation_id) id: vec3u) { filterThin(vec2i(id.xy),vec2i(0,1),true); }
+fn thinVertical(@builtin(global_invocation_id) id: vec3u) { filterThin(vec2i(id.xy),vec2i(0,1)); }
+
+// Every pixel has its own ray, or the blur between the cells around it.
+@compute @workgroup_size(8,8)
+fn thinFull(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(thinInput);
+  if (any(id.xy>=size)) { return; }
+  let ray = textureLoad(thinInput,id.xy,0);
+  if (ray.a<=0.0) { textureStore(thinOutput,id.xy,vec4f(0)); return; }
+  let c = paneAt(vec2i(id.xy));
+  var light = ray.rgb;
+  let blur = blurred(c);
+  if (blur>0.0) {
+    let place = vec2f(id.xy)*0.5-0.25;
+    let base = vec2i(floor(place));
+    let part = fract(place);
+    var sum = vec4f(0);
+    for (var i=0; i<4; i++) {
+      let side = vec2i(i&1,i>>1);
+      let cell = base+side;
+      if (any(cell<vec2i(0)) || any(cell>=vec2i(textureDimensions(thinCells)))) { continue; }
+      let tap = textureLoad(thinCells,cell,0);
+      if (tap.a<=0.0) { continue; }
+      let near = select(1.0-part,part,side==vec2i(1));
+      sum += vec4f(tap.rgb,1.0)*near.x*near.y*beside(c,paneAt(cell*2));
+    }
+    light = mix(light,sum.rgb/max(sum.a,1e-4),select(0.0,blur,sum.a>1e-4));
+  }
+  // The camera pass finds its own pane by the range.
+  textureStore(thinOutput,id.xy,vec4f(light,min(c.range,MISSED)));
+}
 `;
 
-// Share the indirect call site with opaque receivers. A second call can
-// double the complete inlined secondary material program on real devices.
-// Sky behind a pane is valid, even when no opaque guide was generated.
-export const thinTrace = /* wgsl */ `
-  var reflected = vec4f(0);
-  for (var layer=0u; layer<2u; layer++) {
-    if (layer==0u) {
-      if (query.specular+query.diffuse==0u) { continue; }
-    } else {
-      if (!traceReflection || !paneRay(vec2i(reflectionCell),size,&query)) { break; }
-    }
-    // Only opaque taps share the PDF weight.
-    let light = indirect(query.position,query.bias,query.normal,query.gloss,query.rough,query.metal,
-                         id.xy,query.diffuse,query.specular,layer==0u);
-    if (layer==0u) { radiance=light; }
-    else { reflected=paneLight(light[1]); }
-  }
-  if (traceReflection) { textureStore(thinOutput,reflectionCell,reflected); }`;
-
-// Only the front pane owns the sample. Depth-gate each tap and retain
-// Three's radiance on deeper layers, at silhouettes or when no ray fits.
-export function resolveThinRadiance(
-  target: THREE.StorageTexture, half: boolean, ortho: boolean
-) {
+// Only the front pane owns the sample, which its range tells. Three's radiance stays on deeper layers and where no ray fits.
+export function resolveThinRadiance(target: THREE.StorageTexture, ortho: boolean) {
   return Fn(() => {
     const range = (ortho ? positionView.z.negate().sub(cameraNear) : positionView.length()).toVar();
-    // The first pixel of a cell has its sample.
-    const coord = screenCoordinate.xy.sub(0.5).mul(half ? 0.5 : 1).toVar();
-    const base = coord.floor().toVar(), delta = coord.fract().toVar();
-    const sum = vec3(0).toVar(), mass = float(0).toVar();
-    for (let i=0;i<(half?4:1);i++) {
-      const x=i&1, y=i>>1;
-      const tap = textureLoad(target,ivec2(base.add(vec2(x,y)))).toVar();
-      const spatial = (x?delta.x:delta.x.oneMinus()).mul(y?delta.y:delta.y.oneMinus());
-      const error = range.sub(tap.a).abs().div(range.mul(half?0.014:0.002).add(0.002));
-      const w = tap.a.greaterThan(0).select(spatial.mul(error.oneMinus().saturate()),0).toVar();
-      sum.addAssign(tap.rgb.mul(w));
-      mass.addAssign(w);
-    }
-    return vec4(sum.div(mass.max(0.0001)), mass.mul(5).saturate());
+    const light = textureLoad(target,ivec2(screenCoordinate.xy)).toVar();
+    const error = range.sub(light.a).abs().div(range.mul(0.002).add(0.002));
+    return vec4(light.rgb, light.a.greaterThan(0).select(error.oneMinus().mul(5).saturate(),0));
   })();
 }
