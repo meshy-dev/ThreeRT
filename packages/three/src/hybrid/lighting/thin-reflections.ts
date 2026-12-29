@@ -64,18 +64,29 @@ fn beside(c: Pane, q: Pane) -> f32 {
   return saturate(1.0-abs(dot(c.normal,q.position-c.position))/(c.range*0.014+0.002));
 }
 
-// The blur adds up the lobe for cells of 2x2 pixels, which it is wider than, and each has the mean of its rays.
+// The blur adds up the lobe for cells of 2x2 pixels, which it is wider than. The first pixel that shows a pane stands for
+// its cell: at an edge that is not always the first of the four.
+fn pixelOf(cell: vec2i) -> vec2i {
+  let last = vec2i(textureDimensions(thinGuide))-1;
+  for (var i=0; i<3; i++) {
+    let pixel = min(cell*2+vec2i(i&1,i>>1),last);
+    if (textureLoad(thinDepth,pixel,0)<textureLoad(depth,pixel,0)) { return pixel; }
+  }
+  return min(cell*2+1,last);
+}
+
+// Each cell has the mean of its rays.
 @compute @workgroup_size(8,8)
 fn thinHalf(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy>=textureDimensions(thinOutput))) { return; }
-  let first = vec2i(id.xy)*2;
+  let first = pixelOf(vec2i(id.xy));
   var sum = vec4f(0);
   var count = 0.0;
   if (textureLoad(thinInput,first,0).a>0.0) {
     let c = paneAt(first);
     if (blurred(c)>0.0) {
       for (var i=0; i<4; i++) {
-        let at = min(first+vec2i(i&1,i>>1),vec2i(textureDimensions(thinInput))-1);
+        let at = min(vec2i(id.xy)*2+vec2i(i&1,i>>1),vec2i(textureDimensions(thinInput))-1);
         let ray = textureLoad(thinInput,at,0);
         if (ray.a<=0.0 || beside(c,paneAt(at))<=0.0) { continue; }
         sum += vec4f(ray.rgb,1.0/ray.a);
@@ -99,7 +110,7 @@ fn within(slope: f32) -> f32 { return slope/sqrt(1.0+slope*slope); }
 // Whether a cell is part of the same pane, this many cells away from one that is.
 fn samePane(c: Pane, range: f32, at: vec2i, away: i32) -> bool {
   if (any(at<vec2i(0)) || any(at>=vec2i(textureDimensions(thinInput))) || textureLoad(thinInput,at,0).a<=0.0) { return false; }
-  let q = paneAt(at*2);
+  let q = paneAt(pixelOf(at));
   return abs(q.range-range)<=max(0.002,c.range*0.022)*f32(away) && abs(q.rough-c.rough)<=0.08;
 }
 
@@ -114,7 +125,7 @@ fn filterThin(cell: vec2i, axis: vec2i) {
   if (any(cell>=size)) { return; }
   let centre = textureLoad(thinInput,cell,0);
   if (centre.a<=0.0) { textureStore(thinOutput,cell,vec4f(0)); return; }
-  let c = paneAt(cell*2);
+  let c = paneAt(pixelOf(cell));
   let alpha = c.rough*c.rough;
   var mass = 1e-4;
   var sum = mass*vec4f(centre.rgb,1.0/centre.a);
@@ -136,7 +147,7 @@ fn filterThin(cell: vec2i, axis: vec2i) {
         }
       }
       if (cells>0) {
-        let q = paneAt((cell+axis*side*(k+cells))*2);
+        let q = paneAt(pixelOf(cell+axis*side*(k+cells)));
         range = q.range;
         // For each cell, from the pane itself and from how close the hit is.
         let bend = facet(c,q,MISSED)/(alpha*f32(k+cells));
@@ -191,7 +202,7 @@ fn thinFull(@builtin(global_invocation_id) id: vec3u) {
       let tap = textureLoad(thinCells,cell,0);
       if (tap.a<=0.0) { continue; }
       let near = select(1.0-part,part,side==vec2i(1));
-      sum += vec4f(tap.rgb,1.0)*near.x*near.y*beside(c,paneAt(cell*2));
+      sum += vec4f(tap.rgb,1.0)*near.x*near.y*beside(c,paneAt(pixelOf(cell)));
     }
     light = mix(light,sum.rgb/max(sum.a,1e-4),select(0.0,blur,sum.a>1e-4));
   }
