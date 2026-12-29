@@ -9,6 +9,8 @@ export const SYNC_WORLD_UNCHANGED = 1 << 2;
 export const SYNC_HAS_COLORS = 1 << 3;
 // Paired with world.rs. Only opt-in hosts return flags alongside the count.
 export const SYNC_RAY_BATCH = 1 << 4;
+export const SYNC_PLACE = 1 << 5;
+export const RAY_BATCH_PLACED = 1 << 28;
 export const RAY_BATCH_READY = 1 << 29;
 export const RAY_BATCH_MOVED = 1 << 30;
 export const DIRTY_VALID = 1 << 0;
@@ -78,6 +80,8 @@ class Batch {
   };
   private groups?: { material: THREE.Material; version: number; track: object }[];
   rayHighest?: number;
+  /** The GPU places the copies in this frame. */
+  placed = false;
   private surface?: Float32Array;
   frame = -1;
 
@@ -275,7 +279,8 @@ class Batch {
     history?: object,
     sections?: Uint32Array,
     groups?: ReadonlyMap<THREE.Material, object>,
-    reshaped = false
+    reshaped = false,
+    places = false
   ): number {
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
@@ -355,10 +360,15 @@ class Batch {
     const colAttr = mesh.instanceColor;
     if (colAttr) syncFlags |= SYNC_HAS_COLORS;
     this.rayHighest = undefined;
+    this.placed = false;
     // Copies that only move go to the native scene without their geometry.
-    if (reuse && h.committed && !h.pendingSlots && !reshaped && world.retainBatch) syncFlags |= SYNC_RAY_BATCH;
-    const dirty = world.syncInstanced(
-      h.primId,
+    if (reuse && h.committed && !h.pendingSlots && !reshaped && world.retainBatch) {
+      syncFlags |= SYNC_RAY_BATCH;
+      if (places && world.places) syncFlags |= SYNC_PLACE;
+    }
+    const id = h.primId;
+    const sync = () => world.syncInstanced(
+      id,
       syncFlags,
       worldMatF64,
       mesh.instanceMatrix.array as Float32Array,
@@ -366,6 +376,19 @@ class Batch {
       mesh.count,
       outU32
     );
+    let dirty = sync();
+    if (dirty !== 0xffff_ffff && dirty & RAY_BATCH_PLACED) {
+      this.rayHighest = world.retainBatch!(id, this.slots, mesh.count, true);
+      if (this.rayHighest !== undefined) {
+        h.seen = frame;
+        this.placed = true;
+        return 0;
+      }
+      // The slots are no longer its own. Copy by copy, it gets new ones.
+      h.pendingSlots = this.slots;
+      syncFlags &= ~(SYNC_RAY_BATCH | SYNC_PLACE);
+      dirty = sync();
+    }
     if (dirty === 0xffff_ffff) {
       this.bindings = undefined;
       this.count = 0;
@@ -401,6 +424,8 @@ export interface NativeSyncResult {
   dirty: number;
   outU32: Uint32Array;
   outF32: Float32Array;
+  /** The batch as the host knows it, if the GPU places the copies. Then none of them is in the stream. */
+  placed?: number;
 }
 
 /** Owned by one hybrid pass. Snapshots from an abandoned gather, an invisible
@@ -459,7 +484,8 @@ export class InstanceTracker {
     history?: object,
     sections?: Uint32Array,
     groups?: ReadonlyMap<THREE.Material, object>,
-    reshaped = false
+    reshaped = false,
+    places = false
   ): NativeSyncResult | undefined {
     if (world.parentMatrixBytes !== this.worldMatF64.byteLength) return;
     if (!comparable(mesh) || mesh.morphTexture) return;
@@ -492,11 +518,12 @@ export class InstanceTracker {
       history,
       sections,
       groups,
-      reshaped
+      reshaped,
+      places
     );
     if (dirty === 0xffff_ffff) return;
     batch.frame = frame;
-    return { world, batch, dirty, outU32: this.outU32, outF32: this.outF32 };
+    return { world, batch, dirty, outU32: this.outU32, outF32: this.outF32, placed: batch.placed ? batch.native!.primId : undefined };
   }
 
   // The TLAS is authoritative. Only successfully synchronized batches

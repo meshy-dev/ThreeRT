@@ -221,6 +221,22 @@ pub struct CoreDevice {
 }
 
 impl CoreDevice {
+    pub(crate) fn create_tlas_in(
+        &self,
+        desc: &crate::CreateTlasDescriptor<'_>,
+        instances: Option<&crate::Buffer>,
+    ) -> dispatch::DispatchTlas {
+        let (wgpu_tlas, error) = self.wgpu_device.create_tlas_in(
+            &desc.map_label(|l| l.map(Borrowed)),
+            instances.map(|b| b.inner.as_core().wgpu_buffer.clone()),
+        );
+        if let Some(cause) = error {
+            self.wgpu_device
+                .handle_error(cause, desc.label, "Device::create_tlas");
+        }
+        CoreTlas { wgpu_tlas }.into()
+    }
+
     pub unsafe fn as_hal<A: hal::Api>(&self) -> Option<impl Deref<Target = A::Device>> {
         unsafe { self.wgpu_device.clone().as_hal::<A>() }
     }
@@ -1614,14 +1630,7 @@ impl dispatch::DeviceInterface for CoreDevice {
     }
 
     fn create_tlas(&self, desc: &crate::CreateTlasDescriptor<'_>) -> dispatch::DispatchTlas {
-        let (wgpu_tlas, error) = self
-            .wgpu_device
-            .create_tlas(&desc.map_label(|l| l.map(Borrowed)));
-        if let Some(cause) = error {
-            self.wgpu_device
-                .handle_error(cause, desc.label, "Device::create_tlas");
-        }
-        CoreTlas { wgpu_tlas }.into()
+        self.create_tlas_in(desc, None)
     }
 
     fn create_sampler(&self, desc: &crate::SamplerDescriptor<'_>) -> dispatch::DispatchSampler {
@@ -2483,6 +2492,7 @@ impl dispatch::CommandEncoderInterface for CoreCommandEncoder {
                             mask: instance.mask,
                             intersection_index: instance.intersection_index,
                             flags: instance.flags,
+                            placed: instance.placed,
                         })
                 })
                 .collect();

@@ -167,6 +167,8 @@ interface Copies {
   emitter: ReturnType<ReflectionEmitters["prepare"]>;
   reuse: boolean;
   batched?: BatchedObjects;
+  /** The GPU places them, and writes their motion. */
+  placed: boolean;
 }
 
 // Outside of the loops over the scene, where a function would be made again for every mesh.
@@ -1571,7 +1573,10 @@ export class SceneDraws {
               history,
               sections,
               tracks,
-              batched?.reshaped
+              batched?.reshaped,
+              // Whatever is to be known of a single copy, the script has to find out.
+              parts.length === 1 && !tracks && !batched && !emitter && !reuse && !history?.recolored &&
+                !(view.velocity && this.camera.receivers.has(o))
             )
           : undefined;
       if (native) {
@@ -1585,7 +1590,8 @@ export class SceneDraws {
             ? hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer)
             : undefined;
         const sameSurface = surface && batch.sameSurface(surface) && !(history?.recolored && reuse);
-        const copies: Copies = { o, parts, batch, surface, sameSurface: !!sameSurface, tint, tracks, emitter, reuse, batched };
+        const copies: Copies = { o, parts, batch, surface, sameSurface: !!sameSurface, tint, tracks, emitter, reuse, batched, placed: native.placed !== undefined };
+        if (native.placed !== undefined && history) motion!.addPlaced(history, slots, count, native.world, native.placed, geometry);
         let cursor = 0;
         for (let k = 0; k < dirty; k++) {
           const off = k * WORLD_SYNC_STRIDE;
@@ -1906,10 +1912,10 @@ export class SceneDraws {
     const { hits, stats } = view;
     const { o, parts, batch, surface, sameSurface, tint, tracks, emitter, reuse } = copies;
     const { slots, rayHighest } = batch;
-    const [first] = parts, { history } = first;
+    const [first] = parts, history = copies.placed ? undefined : first.history;
     const direct = rayHighest !== undefined;
     const fast = !tracks && (!first.hit || sameSurface) && !!rays.retainRange;
-    const length = end - start;
+    const length = end - start, reused = copies.placed ? 0 : 1;
     if (length <= 0) return;
     if (emitter) emitters!.retainRange(emitter, o, slots, start, end);
     if (fast && batch.singularCount === 0) {
@@ -1923,7 +1929,7 @@ export class SceneDraws {
         if (history) motion!.retainRange(history, start, end);
         if (first.hit) hits.retain(highest);
       }
-      stats.reusedInstances += length;
+      stats.reusedInstances += length * reused;
       stats.instances += length;
       return;
     }
@@ -1936,7 +1942,7 @@ export class SceneDraws {
         const highest = rayHighest ?? rays.retainRange!(slots, j, e);
         if (history) motion!.retainRange(history, j, e);
         if (first.hit) hits.retain(highest);
-        stats.reusedInstances += e - j;
+        stats.reusedInstances += (e - j) * reused;
         stats.instances += e - j;
         j = e - 1;
         continue;
@@ -1955,7 +1961,7 @@ export class SceneDraws {
         } else if (sameSurface) hits.retain(s);
         else hits.add(surfaceOf(hits, copies, j), s, tint ?? undefined, j, reuse ? history?.instances[j]?.id : undefined);
       }
-      stats.reusedInstances++;
+      stats.reusedInstances += reused;
       stats.instances++;
     }
   }

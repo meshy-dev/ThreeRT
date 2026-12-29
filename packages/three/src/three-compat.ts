@@ -58,6 +58,13 @@ export interface NativeWorld {
   bindSlots?(id: number, slots: Int32Array, count: number): boolean;
   /** Visit the committed slots as one group. Undefined requests individual submission. */
   retainBatch?(id: number, slots: Int32Array, count: number, moved: boolean): number | undefined;
+  /** Batches of copies that move together can be placed by the GPU (`SYNC_PLACE`). */
+  readonly places?: boolean;
+  /** Of a batch that the GPU places in this frame: adds where its copies are and were to the first `count` balls in
+   * `regions`, four numbers each. Returns how many there are then, or if there is no room for all, `~` of it. */
+  regions?(id: number, x: number, y: number, z: number, radius: number, regions: Float64Array, count: number): number;
+  /** Has the GPU write how far the copies came since the last frame. `rows` has pairs of a batch and its first row. */
+  writeMotion?(movement: GPUBuffer, rows: Uint32Array, length: number): void;
   /** Discard incomplete membership without changing the already built ray scene. */
   discardBindings?(): void;
   upsertMesh(

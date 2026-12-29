@@ -432,3 +432,83 @@ fn culling_rays_meet_the_chosen_side_of_an_instance() {
     g.queue.submit([top_only(&g, &scene, Build)]);
     assert_eq!(sides(&g, &scene), [[0, 1002, 0, 1004], [1001, 2, 1003, 0]]);
 }
+
+/// Records a pass that moves the instance in `slot` to `x`.
+fn place(gpu: &GpuContext, e: &mut wgpu::CommandEncoder, scene: &RayScene, slot: u32, x: f32) {
+    let d = &gpu.device;
+    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(format!(r#"
+        @group(0) @binding(0) var<storage, read_write> instances: array<array<vec4f, 4>>;
+        @compute @workgroup_size(1) fn place() {{
+            instances[{slot}][0] = vec4f(1, 0, 0, {x:?});
+            instances[{slot}][1] = vec4f(0, 1, 0, 0);
+            instances[{slot}][2] = vec4f(0, 0, 1, 0);
+        }}"#).into()),
+    });
+    let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("place"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &p.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene.instances().unwrap().as_entire_binding() }],
+    });
+    let mut pass = e.begin_compute_pass(&Default::default());
+    pass.set_pipeline(&p);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(1, 1, 1);
+}
+
+#[test]
+fn rays_find_an_instance_where_a_shader_has_put_it() {
+    let Some(gpu) = common::gpu() else { return };
+    if !RayScene::can_be_placed(&gpu.device) { return }
+    let at = |x| {
+        let mut pose = WORLD;
+        pose[3] = x;
+        pose
+    };
+    let checks = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shape = mesh(&gpu.device, MeshUsage::Static);
+    let corners = vertices(&gpu, 0.);
+    let mut scene = RayScene::new_placeable(&gpu.device, 4, Flags::PREFER_FAST_TRACE);
+    scene.place(0, shape.handle(), at(0.), 10, 1, Faces::Both);
+    scene.place(1, shape.handle(), at(1.), 11, 1, Faces::Both);
+    gpu.queue.submit([encode(&gpu, &shape, &corners, 12, Build, Some((&scene, Build)))]);
+    assert_eq!(hits(&gpu, &scene), [10, 11, 0, 0]);
+
+    // The pass and the build that reads it go out in one command buffer.
+    let step = |scene: &RayScene, x: Option<f32>| {
+        let mut e = gpu.device.create_command_encoder(&Default::default());
+        if let Some(x) = x { place(&gpu, &mut e, scene, 0, x); }
+        scene.encode(&mut e, &[]);
+        gpu.queue.submit([e.finish()]);
+    };
+    scene.leave_to_shader(0);
+    step(&scene, Some(2.));
+    assert_eq!(hits(&gpu, &scene), [0, 11, 10, 0]);
+    // The host moves another one in the same build.
+    assert!(scene.update(1, at(3.), None));
+    step(&scene, Some(0.));
+    assert_eq!(hits(&gpu, &scene), [10, 0, 0, 11]);
+    // What the host writes of a placed instance leaves its pose alone.
+    scene.rebind(0, shape.handle());
+    step(&scene, None);
+    assert_eq!(hits(&gpu, &scene), [10, 0, 0, 11]);
+    // A larger scene has another buffer.
+    assert!(scene.grow(&gpu.device, 64));
+    step(&scene, Some(1.));
+    assert_eq!(hits(&gpu, &scene), [0, 10, 0, 11]);
+    // The host takes it back, even to the pose that it knew before.
+    assert!(scene.update(0, at(0.), None));
+    step(&scene, None);
+    assert_eq!(hits(&gpu, &scene), [10, 0, 0, 11]);
+    assert!(!scene.update(0, at(0.), None));
+    assert!(pollster::block_on(checks.pop()).is_none());
+}

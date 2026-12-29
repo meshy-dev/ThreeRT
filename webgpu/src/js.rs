@@ -331,6 +331,34 @@ pub fn install(c: Ctx, native: Value) {
         }));
         o.set(c, "rayRefit", c.num(1.0));
         o.set(c, "rayWorldBatches", c.num(1.0));
+        // Copies that move together, placed by the GPU: `world/placed.rs`.
+        o.set(c, "worldPlaces", c.function(|c, _, _| Ok(args::int_val(c, crate::ray::can_place(&gpu()?.device) as i32))));
+        o.set(c, "worldRegions", c.function(|c, _, a| {
+            use crate::world::{PrimitiveId, placed::Ball};
+            let ball = std::array::from_fn(|i| num(c, a, 2 + i));
+            let known = elements::<f64>(c, arg(a, 6), TypedArrayType::Float64).ok_or("worldRegions: expected a Float64Array")?;
+            let known = known.as_chunks_mut::<4>().0;
+            let count = (u(c, a, 7) as usize).min(known.len());
+            let mut regions: Vec<_> = known[..count].iter().map(|&[x, y, z, radius]| Ball { center: [x, y, z], radius }).collect();
+            let fits = with_world(u(c, a, 0), None, |world| {
+                let placed = world.placed();
+                Some(placed.regions(placed.batch(PrimitiveId(u(c, a, 1)))?, ball, &mut regions, known.len()))
+            }).ok_or("worldRegions: not a batch of this frame")?;
+            for (to, Ball { center: [x, y, z], radius }) in known.iter_mut().zip(&regions) {
+                *to = [*x, *y, *z, *radius];
+            }
+            let count = regions.len() as i32;
+            Ok(args::int_val(c, if fits { count } else { !count }))
+        }));
+        o.set(c, "worldWriteMotion", c.function(|c, _, a| {
+            let len = u(c, a, 3) as usize;
+            let rows = ids(c, arg(a, 2), len);
+            if rows.len() != len {
+                return Err("worldWriteMotion: truncated rows".into());
+            }
+            with(|st| crate::ray::follow(gpu()?, st, u(c, a, 0), u(c, a, 1), &rows))?;
+            Ok(args::undef(c))
+        }));
         install_reconstruction(c, o);
         install_hit_records(c, o);
         o.set(

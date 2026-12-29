@@ -187,11 +187,27 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
-    fn finish_belt(&mut self) {
+    pub(crate) fn finish_belt(&mut self) {
         if let Some(belt) = self.belt.as_mut() {
             belt.finish();
         }
         self.belt_active = false;
+    }
+
+    /// Records a copy of `bytes` into a buffer of the host's own.
+    #[cfg(feature = "ray-query")]
+    fn copy_into(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, to: &wgpu::Buffer, bytes: &[u8]) {
+        // What is nearly as large in every frame finds the chunk of an earlier one.
+        let room = if bytes.len() as u64 > BELT_CHUNK { bytes.len().next_power_of_two() } else { bytes.len() };
+        let Some(room) = wgpu::BufferSize::new(room as u64) else { return };
+        let belt = self.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK));
+        self.belt_active = true;
+        let slice = belt.allocate(room, wgpu::BufferSize::new(TEXEL_ALIGNMENT).unwrap()).slice(..bytes.len() as u64);
+        // (a lost device has no memory to give, and draws nothing either)
+        if let Ok(mut range) = slice.get_mapped_range_mut() {
+            range.copy_from_slice(bytes);
+        }
+        encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), to, 0, bytes.len() as u64);
     }
 
     /// Keep a small texture write in order with the buffer writes, as rows padded for a copy, instead of flushing
@@ -275,8 +291,8 @@ impl TextureRegion {
     }
 }
 
-/// The belt's chunk size. A batch of writes larger than this gets a staging buffer of its own,
-/// dropped once used, so the belt never holds more than what a few frames of small writes need.
+/// The belt's chunk size. A batch of the page's writes larger than this gets a staging buffer of its own, dropped once
+/// used, so the belt never holds more of those than a few frames of small writes need.
 const BELT_CHUNK: u64 = 64 * 1024;
 
 /// CPU time spent in the binding (for measurements; see [`stats`]).

@@ -71,6 +71,12 @@ pub enum CreateTlasError {
     DisallowedFlag(wgt::AccelerationStructureFlags),
     #[error("Limit `max_tlas_instance_count` is {0}, but the TLAS had a maximum of {1} instances")]
     TooManyInstances(u32, u32),
+    #[error(transparent)]
+    InvalidInstanceBuffer(#[from] InvalidResourceError),
+    #[error(transparent)]
+    InstanceBufferUsage(#[from] MissingBufferUsageError),
+    #[error("The instances of the TLAS take {0} bytes, but their buffer has {1}")]
+    InstanceBufferSize(BufferAddress, BufferAddress),
 }
 
 impl WebGpuError for CreateTlasError {
@@ -78,7 +84,11 @@ impl WebGpuError for CreateTlasError {
         match self {
             Self::Device(e) => e.webgpu_error_type(),
             Self::MissingFeatures(e) => e.webgpu_error_type(),
-            Self::DisallowedFlag(..) | Self::TooManyInstances(..) => ErrorType::Validation,
+            Self::DisallowedFlag(..) | Self::TooManyInstances(..) | Self::InstanceBufferSize(..) => {
+                ErrorType::Validation
+            }
+            Self::InvalidInstanceBuffer(e) => e.webgpu_error_type(),
+            Self::InstanceBufferUsage(e) => e.webgpu_error_type(),
         }
     }
 }
@@ -500,6 +510,9 @@ pub struct OwnedTlasInstance<R: ReferenceType> {
     pub mask: u8,
     pub intersection_index: u32,
     pub flags: wgt::AccelerationStructureInstanceFlags,
+    /// ThreeRT patch: a shader has written the transform into the instance buffer (PATCH.md).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placed: bool,
 }
 
 pub type ArcTlasInstance = OwnedTlasInstance<ArcReferences>;

@@ -24,6 +24,8 @@ import {
   DIRTY_VALID,
   RAY_BATCH_MOVED,
   RAY_BATCH_READY,
+  RAY_BATCH_PLACED,
+  SYNC_PLACE,
   SYNC_RAY_BATCH,
   SYNC_FORCE_ALL,
   SYNC_HAS_COLORS,
@@ -1839,6 +1841,173 @@ test("stable native batches skip per-copy ray packets while preserving hit and m
   assert.equal(frame().instances, 3);
   assert.equal(direct.live, 0);
   assert.ok(updates.changes > 0);
+});
+
+/** The motion and the movers as the GPU has them after an upload. */
+function onGpu(f: ReturnType<typeof nativeFixture>) {
+  const memory = new Map<GPUBuffer, Float32Array>();
+  const device = {
+    limits: { maxStorageBufferBindingSize: 1 << 27 },
+    createBuffer({ size }: GPUBufferDescriptor) {
+      const buffer = { size, destroy() {} } as GPUBuffer;
+      memory.set(buffer, new Float32Array(size / 4));
+      return buffer;
+    },
+    queue: {
+      writeBuffer(buffer: GPUBuffer, offset: number, data: Float32Array, start: number, length: number) {
+        memory.get(buffer)!.set(data.subarray(start, start + length), offset / 4);
+      },
+    },
+  } as unknown as GPUDevice;
+  return {
+    memory,
+    read() {
+      const { motion } = f;
+      motion.upload(device);
+      motion.movers.upload(device);
+      const [rows, movers] = [motion.rows, motion.movers].map(all => Array.from(memory.get(all.buffer!)!.subarray(0, all.bytes / 4)));
+      // A row without motion says what no row says.
+      const moving = movers.map(row => row && rows.slice(16 * row - 16, 16 * row - 4).some((v, i) => v !== +(i % 5 === 0)) ? row : 0);
+      while (moving.at(-1) === 0) moving.pop();
+      return { rows, moving };
+    },
+  };
+}
+
+/** Lets the host place batches, as webgpu/src/world/placed.rs does, whenever anything of them has moved. */
+function placing(f: ReturnType<typeof nativeFixture>, memory: Map<GPUBuffer, Float32Array>) {
+  const { world, updates, direct } = f, away = new Set<number>(), steps = new Map<number, Map<number, Float32Array>>();
+  const { syncInstanced: sync, beginFrame: begin } = world, seen = { placed: 0, lost: false };
+  let changed = 0;
+  Object.assign(world, {
+    places: true,
+    beginFrame() { steps.clear(); return begin(); },
+    bindSlots: (id: number, slots: Int32Array, count: number) => { away.delete(id); return updates.bindBatch(id, slots, count); },
+    retainBatch(id: number, slots: Int32Array, count: number, moved: boolean) {
+      if (seen.lost) return;
+      const highest = updates.retainBatch(id, slots, count, moved);
+      if (highest !== undefined) {
+        direct.live += slots.subarray(0, count).filter(slot => slot >= 0).length;
+        direct.changed += changed;
+      }
+      return highest;
+    },
+    regions(_id: number, _x: number, _y: number, _z: number, radius: number, regions: Float64Array, count: number) {
+      assert.ok(radius > 0);
+      regions.set([1, 2, 3, 4], 4 * count);
+      return ~(count + 1);
+    },
+    writeMotion(buffer: GPUBuffer, pairs: Uint32Array, length: number) {
+      for (let k = 0; k < length; k += 2)
+        for (const [i, step] of steps.get(pairs[k])!) memory.get(buffer)!.set(step, 16 * (pairs[k + 1] + i));
+    },
+    syncInstanced(...args: Parameters<NativeWorld["syncInstanced"]>) {
+      const [id, flags, world, local, colors, count, out] = args, floats = new Float32Array(out.buffer);
+      const before = f.prims.get(id)?.valid.slice();
+      const n = sync(id, away.delete(id) ? flags | SYNC_FORCE_ALL : flags, world, local, colors, count, out);
+      if (n === 0xffff_ffff || !(flags & SYNC_RAY_BATCH)) return n;
+      const { valid } = f.prims.get(id)!, live = valid.filter(Boolean).length;
+      const entries = Array.from({ length: n }, (_, k) => k * WORLD_SYNC_STRIDE), any = (flag: number) => entries.filter(at => out[at + 1] & DIRTY_VALID && out[at + 1] & flag).length;
+      changed = any(DIRTY_TRANSFORM);
+      if (valid.some((now, i) => now !== before![i])) return n;
+      if (!(flags & SYNC_PLACE) || !any(DIRTY_MOVED) || any(DIRTY_COLOR)) return n | RAY_BATCH_READY | (changed ? RAY_BATCH_MOVED : 0);
+      const step = new Map(valid.flatMap((there, i) => there ? [[i, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0])]] : []));
+      for (const at of entries) if (out[at + 1] & DIRTY_MOVED) step.set(out[at], floats.slice(at + 14, at + 26));
+      steps.set(id, step);
+      away.add(id);
+      seen.placed++;
+      changed = live;
+      return RAY_BATCH_READY | RAY_BATCH_MOVED | RAY_BATCH_PLACED;
+    },
+  });
+  return seen;
+}
+
+test("copies that the GPU places have the motion that the script would give them", context => {
+  Object.assign(globalThis, { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2 } });
+  context.after(() => { Reflect.deleteProperty(globalThis, "GPUBufferUsage"); });
+  const COUNT = 9, make = (places: boolean) => {
+    const f = nativeFixture(), gpu = onGpu(f), seen = places ? placing(f, gpu.memory) : undefined;
+    const wood = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), COUNT);
+    const first = new T.Mesh(wood.geometry, new T.MeshStandardMaterial()), last = new T.Mesh(wood.geometry, first.material);
+    f.scene.add(first, wood, last);
+    return { f, gpu, seen, wood, first, last };
+  };
+  const [plain, placed] = [make(false), make(true)], at = new T.Matrix4();
+  let time = 0, absent = -1;
+  /** `gone` is not there. */
+  const sway = (which: (i: number) => boolean, gone = 4) => {
+    time++;
+    absent = gone;
+    for (const { wood } of [plain, placed]) for (let i = 0; i < COUNT; i++)
+      if (which(i)) wood.setMatrixAt(i, i === gone ? at.makeScale(0, 0, 0) : at.makeRotationZ(0.1 * time + i).setPosition(i, 0.1 * time, 0));
+  };
+  /** One frame of each. How often the GPU has placed the batch. */
+  const both = (change?: (all: ReturnType<typeof make>) => void) => {
+    const [a, b] = [plain, placed].map(all => {
+      change?.(all);
+      const { instances, triangles } = all.f.frame(), tables = all.gpu.read(), offset = all.f.motion.offset(all.wood);
+      // Nobody reads the row of a copy that is not there.
+      if (absent >= 0 && offset !== undefined) tables.rows.fill(0, 16 * (offset + absent), 16 * (offset + absent + 1));
+      return { instances, triangles, ...tables };
+    });
+    const { placed: n } = placed.seen!;
+    placed.seen!.placed = 0;
+    assert.deepEqual(b, a);
+    return n;
+  };
+  const all = () => true;
+  sway(all);
+  assert.equal(both(), 0, "new copies are the script's");
+  for (let k = 0; k < 3; k++) { sway(all); assert.equal(both(), 1); }
+  assert.equal(placed.f.motion.moving, COUNT - 1);
+  assert.ok(placed.f.motion.bounds.incomplete && placed.f.motion.bounds.count === 1);
+  // Some of them rest, and then all.
+  sway(i => i % 2 === 0);
+  assert.equal(both(), 1);
+  assert.equal(both(), 0);
+  assert.equal(placed.f.motion.moving, 0);
+  assert.equal(both(), 0);
+  // They get other rows: a thing before them comes and goes, while they move and when they stop.
+  for (const visible of [false, true]) {
+    sway(all); assert.equal(both(), 1);
+    sway(all); assert.equal(both(({ first }) => { first.visible = visible; }), 1);
+    sway(all); assert.equal(both(), 1);
+    assert.equal(both(({ first }) => { first.visible = !visible; }), 0);
+  }
+  // Neighbours that move upload their rows, and all between them.
+  sway(all); assert.equal(both(), 1);
+  sway(all); assert.equal(both(({ first, last }) => { first.position.x += 1; last.position.x -= 1; }), 1);
+  // One comes back, which only the script can add.
+  sway(all, -1); assert.equal(both(), 0);
+  sway(all, -1); assert.equal(both(), 1);
+  // A tint of one, and another colour for all.
+  sway(all, -1); assert.equal(both(({ wood }) => wood.setColorAt(2, new T.Color(1, 0, 0))), 0);
+  sway(all, -1); assert.equal(both(), 1);
+  sway(all, -1); assert.equal(both(({ wood }) => { (wood.material as T.MeshStandardMaterial).color.set(0x00ff00); }), 0);
+  sway(all, -1); assert.equal(both(), 1);
+  // Fewer copies, none at all, and all of them again.
+  sway(all, -1); assert.equal(both(({ wood }) => { wood.count = 5; }), 0);
+  sway(all, -1); assert.equal(both(), 1);
+  sway(all, -1); assert.equal(both(({ wood }) => { wood.visible = false; }), 0);
+  sway(all, -1); assert.equal(both(({ wood }) => { wood.visible = true; wood.count = COUNT; }), 0);
+  sway(all, -1); assert.equal(both(), 1);
+  // Their slots are not theirs any more: the script adds each of them.
+  sway(all, -1);
+  placed.seen!.lost = true;
+  placed.f.frame();
+  assert.equal(placed.f.submitted.length, COUNT);
+  placed.seen!.lost = false;
+  placed.seen!.placed = 0;
+  plain.f.frame();
+  assert.equal(both(), 0);
+  sway(all, -1); assert.equal(both(), 1);
+  for (const { f, wood, first } of [plain, placed]) {
+    f.draws.dispose();
+    wood.geometry.dispose();
+    (wood.material as T.Material).dispose();
+    first.material.dispose();
+  }
 });
 
 test("copies that only the camera sees keep their motion history while they stand still", () => {

@@ -162,6 +162,13 @@ function sceneWorld(scene: number, updates: RayUpdates) {
       !!N.worldBindSlots(scene, id, slots, count) && (!direct || updates.bindBatch(id, slots, count)) : undefined,
     retainBatch: direct ? (id: number, slots: Int32Array, count: number, moved: boolean) =>
       updates.retainBatch(id, slots, count, moved) : undefined,
+    places: direct && !!N.worldPlaces?.(),
+    regions: N.worldRegions ? (id: number, x: number, y: number, z: number, radius: number, regions: Float64Array, count: number): number =>
+      N.worldRegions(scene, id, x, y, z, radius, regions, count) : undefined,
+    writeMotion: N.worldWriteMotion ? (movement: GPUBuffer, rows: Uint32Array, length: number): void => {
+      if (wbOps) flushWriteBatch();
+      N.worldWriteMotion(scene, movement._id, rows, length);
+    } : undefined,
     upsertMesh: (id: number, pos: GPUBuffer, posRev: number, verts: number, idx: GPUBuffer | null, idxRev: number, idxCount: number, idxWidth: number): number =>
       N.worldUpsertMesh(id, pos._id, posRev, verts, idx?._id ?? 0, idxRev, idxCount, idxWidth, scene),
     removeMesh: (id: number): void => { N.worldRemoveMesh(id, scene); },

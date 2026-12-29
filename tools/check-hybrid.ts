@@ -1644,6 +1644,31 @@ if (!log.includes("hardware ray queries: true")) {
   }
   console.log("[hybrid] Native bundle and direct G-buffer images match for", prepassFrames, "frames");
 
+  // Copies that move together are placed by the GPU, where it can write into the ray scene. Nothing of it is to be seen.
+  {
+    const source = join(out, "test/swaying-copies.js"), swayFrames = 40, images: Buffer[][] = [];
+    writeFileSync(source, await bundleHybridEntry(join(root, "webgpu/tests/entries/swaying-copies.ts"), { defaults: { quality: "medium", ...exact } }));
+    for (const placing of [false, true]) {
+      const dir = join(out, "test", placing ? "sway-gpu" : "sway-host"), env = { THREERT_RT_PLACING: placing ? "1" : "0" };
+      mkdirSync(dir, { recursive: true });
+      const paths = Array.from({ length: swayFrames }, (_, i) => join(dir, String(i).padStart(5, "0") + ".png"));
+      for (const p of paths) if (existsSync(p)) unlinkSync(p);
+      run(["--script", source, "--frames", String(swayFrames), "--sequence", dir], true, env);
+      images.push(paths.map(path => PNG.sync.read(readFileSync(path)).data));
+      // Half of the copies move in the last of these frames, one by one or all of them at once.
+      const log = run(["--script", source, "--frames", "10", "--cpu-profile"], true, env);
+      const { rayRetainedUpdates } = JSON.parse([...log.matchAll(/\[cpu-profile\] (\{[^\n]+\})/g)].at(-1)![1]);
+      assert.equal(rayRetainedUpdates, placing && process.platform !== "darwin" ? 99 : 50);
+    }
+    // A shader rounds the pose of a copy whose parent is turned in another way, and a history keeps that for a while.
+    for (const [i, host] of images[0].entries()) {
+      let apart = 0;
+      for (const [k, v] of host.entries()) if (Math.abs(v - images[1][i][k]) > 1) apart++;
+      assert.ok(apart < 100, apart + " values of copies placed by the GPU differ in frame " + i);
+    }
+    console.log("[hybrid] Copies placed by the GPU and by the host match for", swayFrames, "frames");
+  }
+
   // The floor that rays meet lies over the one that is drawn. Rays that know of it begin on its outside, and the picture is
   // the one of a floor that rays meet where it is. Without, all of the floor lies in its own shadow.
   for (const materialBinning of [false, true]) {

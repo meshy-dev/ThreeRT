@@ -215,19 +215,59 @@ impl TriangleMesh {
 pub struct RayScene {
     top: Tlas,
     flags: Flags,
+    /// What `top` holds, where shaders can place it.
+    instances: Option<Buffer>,
     /// The one before the last growth, empty now, until the next build has gone with it.
     old: std::cell::Cell<Option<Tlas>>,
 }
 
+/// The bytes of an instance in [`RayScene::instances`]: three rows of its pose, and 16 bytes that are none of a shader's
+/// business.
+pub const INSTANCE_BYTES: u64 = 64;
+
 impl RayScene {
     pub fn new(device: &Device, capacity: u32, flags: Flags) -> Self {
-        let top = device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("ThreeRT scene"),
-            max_instances: capacity.max(1),
-            flags,
-            update_mode: Mode::Build,
-        });
-        Self { top, flags, old: Default::default() }
+        Self::with(device, capacity, flags, false)
+    }
+
+    /// Of [`Self::new_placeable`]. (Metal has the pose in columns.)
+    pub fn can_be_placed(device: &Device) -> bool {
+        matches!(device.adapter_info().backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
+    }
+
+    /// A shader can write the poses of its instances into [`Self::instances`].
+    pub fn new_placeable(device: &Device, capacity: u32, flags: Flags) -> Self {
+        Self::with(device, capacity, flags, true)
+    }
+
+    fn with(device: &Device, capacity: u32, flags: Flags, placeable: bool) -> Self {
+        let max_instances = capacity.max(1);
+        let desc = wgpu::CreateTlasDescriptor { label: Some("ThreeRT scene"), max_instances, flags, update_mode: Mode::Build };
+        #[cfg(not(target_arch = "wasm32"))]
+        if placeable {
+            use wgpu::BufferUsages as U;
+            let instances = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ThreeRT instances"),
+                size: u64::from(max_instances) * INSTANCE_BYTES,
+                usage: U::TLAS_INPUT | U::COPY_DST | U::STORAGE,
+                mapped_at_creation: false,
+            });
+            return Self { top: device.create_tlas_in(&desc, &instances), flags, instances: Some(instances), old: Default::default() };
+        }
+        let _ = placeable;
+        Self { top: device.create_tlas(&desc), flags, instances: None, old: Default::default() }
+    }
+
+    /// The instances by slot, [`INSTANCE_BYTES`] each. Only of [`Self::new_placeable`].
+    pub fn instances(&self) -> Option<&Buffer> {
+        self.instances.as_ref()
+    }
+
+    /// From now on a shader places the instance in `slot`: before each build after which it is to stand elsewhere, and
+    /// after each growth. Ends with the next pose that the host gives it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn leave_to_shader(&mut self, slot: usize) {
+        self.top.leave_to_shader(slot);
     }
 
     pub fn handle(&self) -> &Tlas {
@@ -245,7 +285,7 @@ impl RayScene {
         if capacity as usize <= self.capacity() {
             return false;
         }
-        let mut next = Self::new(device, capacity, self.flags);
+        let mut next = Self::with(device, capacity, self.flags, self.instances.is_some());
         for (i, instance) in self.top.get().iter().enumerate() {
             if let Some(instance) = instance {
                 next.top[i] = Some(instance.clone());
@@ -310,12 +350,13 @@ impl RayScene {
             return false;
         };
         let mask = mask.unwrap_or(current.mask);
-        if current.transform == transform && current.mask == mask {
+        if current.transform == transform && current.mask == mask && !current.placed {
             return false;
         }
         let instance = self.top[slot].as_mut().unwrap();
         instance.transform = transform;
         instance.mask = mask;
+        instance.placed = false;
         true
     }
 

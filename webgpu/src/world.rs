@@ -16,6 +16,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+pub mod placed;
+
 // -----------------------------------------------------------------------------
 // Generational handles (22-bit index, 10-bit generation; 0 = invalid/none)
 // -----------------------------------------------------------------------------
@@ -165,6 +167,10 @@ pub const SYNC_HAS_COLORS: u32 = 1 << 3;
 /// Request a batch submission against the last committed slot mapping.
 /// Only opted-in callers receive flags above the low 21 bits of the count.
 pub const SYNC_RAY_BATCH: u32 = 1 << 4;
+/// The GPU may place the copies, if most of them move (`world/placed.rs`). Only with [`SYNC_RAY_BATCH`].
+pub const SYNC_PLACE: u32 = 1 << 5;
+/// It does, so there are no entries.
+pub const RAY_BATCH_PLACED: u32 = 1 << 28;
 pub const RAY_BATCH_READY: u32 = 1 << 29;
 pub const RAY_BATCH_MOVED: u32 = 1 << 30;
 
@@ -441,6 +447,7 @@ struct InstanceShadow {
     // consume a selection synchronized for this scene's current epoch.
     ray_epoch: u64,
     ray_moves: Vec<u32>,
+    stay: placed::Stay,
 }
 
 impl InstanceShadow {
@@ -917,6 +924,7 @@ pub struct RetainedWorld {
     epoch: u64,
     next_ordinal: u64,
     ray_changes: Option<RayChanges>,
+    placed: placed::Placed,
     #[cfg(feature = "native-raster")]
     gpu_instances: GpuSceneBuffer,
 }
@@ -939,6 +947,7 @@ impl RetainedWorld {
             epoch: 0,
             next_ordinal: 1,
             ray_changes: None,
+            placed: Default::default(),
             #[cfg(feature = "native-raster")]
             gpu_instances: GpuSceneBuffer::default(),
         }
@@ -948,6 +957,7 @@ impl RetainedWorld {
     pub fn begin_frame(&mut self) -> u64 {
         self.epoch += 1;
         self.dirty_instances.clear();
+        self.placed.clear();
         self.epoch
     }
 
@@ -1036,6 +1046,7 @@ impl RetainedWorld {
         let previous = &mut self.prims.ray_slots[idx];
         changes.replace(id, previous, &slots);
         *previous = slots;
+        self.prims.shadow[idx].stay = Default::default();
         true
     }
 
@@ -1371,15 +1382,24 @@ impl RetainedWorld {
             }
         }
 
-        let shadow = &mut self.prims.shadow[idx];
-        let slots = &self.prims.ray_slots[idx];
         let mut batch = sync_flags & SYNC_RAY_BATCH != 0
             && sync_flags & (SYNC_FORCE_ALL | SYNC_RESET_HISTORY) == 0
             && self
                 .ray_changes
                 .as_ref()
                 .is_some_and(|r| r.epoch + 1 == self.epoch)
-            && slots.len() == count;
+            && self.prims.ray_slots[idx].len() == count;
+        if batch
+            && sync_flags & SYNC_PLACE != 0
+            && local_matrices.is_some_and(|local| self.place(idx, id, world_matrix, local, local_colors))
+        {
+            return Some((SyncOutcome::default(), RAY_BATCH_READY | RAY_BATCH_MOVED | RAY_BATCH_PLACED));
+        }
+        let shadow = &mut self.prims.shadow[idx];
+        let slots = &self.prims.ray_slots[idx];
+        self.placed.withdraw(id);
+        // The records of a batch that the GPU has placed are those from before.
+        let returns = std::mem::take(&mut shadow.stay).away;
         shadow.ray_epoch = 0;
         shadow.ray_moves.clear();
         let was_instanced = !shadow.local_bits.is_empty();
@@ -1475,7 +1495,7 @@ impl RetainedWorld {
             }
 
             let transform_dirty =
-                !shadow.has_prev[i] || parent_changed || local_changed || instanced_changed;
+                !shadow.has_prev[i] || parent_changed || local_changed || instanced_changed || returns && shadow.valid[i];
             let was_moving = shadow.was_moving[i];
             let mut moved = false;
             if transform_dirty {
@@ -1492,7 +1512,7 @@ impl RetainedWorld {
                     if batch {
                         if slots[i] == u32::MAX {
                             batch = false;
-                        } else if rec.world_3x4 != transform {
+                        } else if returns || rec.world_3x4 != transform {
                             shadow.ray_moves.push(i as u32);
                         }
                     }
