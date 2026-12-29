@@ -18,7 +18,6 @@ const MAX = 1 << 20;
 // all of its live slots without writing a stamp for each copy.
 interface BoundBatch {
   id: number;
-  count: number;
   live: number;
   highest: number;
   frame: number;
@@ -37,6 +36,8 @@ export class RayUpdates {
   private readonly batches = new WeakMap<Int32Array, BoundBatch>();
   private readonly owners: (BoundBatch | undefined)[] = [];
   private readonly moving: BoundBatch[] = [];
+  /** Slots of retained groups whose copies are gone in this frame. */
+  private readonly left = new Set<number>();
   private batchIds = new Uint32Array(16);
   private readonly slots = new Map<number, number>();
   /** The key of each slot that has one. (A key can be negative.) A frame that lost something looks through it. */
@@ -78,12 +79,14 @@ export class RayUpdates {
     this.added.length = 0;
     this.count = this.visited = this.moving.length = 0;
     this.changed.clear();
+    this.left.clear();
   }
 
   begin() {
     if (this.added.length) this.abort();
     this.count = this.visited = this.moving.length = 0;
     this.changed.clear();
+    this.left.clear();
     if (++this.frame === 0xffff_ffff) {
       this.seen.fill(0);
       for (const owner of this.owners) if (owner) owner.frame = owner.individual = 0;
@@ -95,7 +98,7 @@ export class RayUpdates {
   // the source array alive after the owning mesh leaves the scene.
   bindBatch(id: number, slots: Int32Array, count: number): boolean {
     if (count > slots.length) return false;
-    const group: BoundBatch = { id, count, live: 0, highest: -1, frame: 0, individual: 0, valid: true, stale: false };
+    const group: BoundBatch = { id, live: 0, highest: -1, frame: 0, individual: 0, valid: true, stale: false };
     for (let i = 0; i < count; i++) {
       const slot = slots[i];
       if (slot === -1) continue;
@@ -113,9 +116,22 @@ export class RayUpdates {
     return group.valid;
   }
 
-  retainBatch(id: number, slots: Int32Array, count: number, moved: boolean): number | undefined {
+  /** Whether nothing but the batch itself has touched its slots since they were bound. */
+  holds(id: number, slots: Int32Array) {
     const group = this.batches.get(slots);
-    if (!group?.valid || group.id !== id || group.count !== count) return;
+    return !!group?.valid && group.id === id;
+  }
+
+  /** The copy at `slot` is gone, and the others of its retained batch are not. */
+  leave(slot: number) {
+    if (this.owners[slot]?.frame !== this.frame || this.left.has(slot)) throw new Error("Not a copy of a retained batch");
+    this.left.add(slot);
+    this.visited--;
+  }
+
+  retainBatch(id: number, slots: Int32Array, moved: boolean): number | undefined {
+    const group = this.batches.get(slots);
+    if (!group?.valid || group.id !== id) return;
     if (group.frame === this.frame || group.individual === this.frame) throw new Error("Duplicate ray instance");
     group.frame = this.frame;
     this.visited += group.live;
@@ -269,7 +285,7 @@ export class RayUpdates {
     if (this.visited < this.slots.size) for (let slot = 0; slot < this.high; slot++) {
       const key = this.keys[slot];
       if (key === undefined) continue;
-      if (this.seen[slot] === this.frame || this.owners[slot]?.frame === this.frame) continue;
+      if (this.seen[slot] === this.frame || this.owners[slot]?.frame === this.frame && !this.left.has(slot)) continue;
       removed.push(key);
       if (!this.previous[slot * RAY_STRIDE + 1]) continue;
       this.reserve();
@@ -290,6 +306,7 @@ export class RayUpdates {
     }
     this.committedHigh = this.high;
     this.added.length = 0;
+    this.left.clear();
     for (const group of this.moving) group.stale = true;
     this.moving.length = 0;
     this.changes = this.count / RAY_STRIDE + (typeof report === "number" ? 0 : report[6] ?? 0);

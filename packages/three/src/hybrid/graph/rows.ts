@@ -26,15 +26,33 @@ export class Rows {
   begin() { this.count = this.tail = 0; }
   // The row is already in the table. Include it in this draw's binding size.
   retain(slot: number) { this.count = Math.max(this.count, (slot + 1) * this.stride); }
-  set(slot: number, row: Float32Array) {
-    const start = slot * this.stride;
-    const end = start + this.stride;
+  private grow(end: number) {
     if (end > this.data.length) {
       const bigger = new Float32Array(Math.max(this.data.length * 2, end));
       bigger.set(this.data);
       this.data = bigger;
     }
     this.count = Math.max(this.count, end);
+  }
+  /** The table has at least so many rows, those that nobody has set with zeros. */
+  reserve(rows: number) { this.grow(rows * this.stride); }
+  /** The GPU has written into these rows, and is to have what was set here again. */
+  renew(first: number, end: number) {
+    const from = first * this.stride, until = Math.min(end * this.stride, this.data.length);
+    if (from < until) this.mark(from, until);
+  }
+  private mark(from: number, until: number) {
+    // Out-of-order edits may land in any earlier gap. Coalesce the prefix
+    // conservatively, including dirty rows left by an abandoned gather.
+    if (from < this.end) this.gaps.length = 0;
+    else if (this.end && from - this.end >= GAP_WORDS) this.gaps.push(this.end, from);
+    this.dirty = Math.min(this.dirty, from);
+    this.end = Math.max(this.end, until);
+  }
+  set(slot: number, row: Float32Array) {
+    const start = slot * this.stride;
+    const end = start + this.stride;
+    this.grow(end);
     for (let j = 0; j < this.stride; j++) {
       if (this.data[start + j] === row[j]) continue;
       // Large property records often change by one uniform. WebGPU permits
@@ -43,12 +61,7 @@ export class Rows {
       let until = end;
       if (this.sparse) while (until > from+1 && this.data[until-1] === row[until-start-1]) until--;
       this.data.set(row, start);
-      // Out-of-order edits may land in any earlier gap. Coalesce the prefix
-      // conservatively, including dirty rows left by an abandoned gather.
-      if (from < this.end) this.gaps.length = 0;
-      else if (this.end && from - this.end >= GAP_WORDS) this.gaps.push(this.end, from);
-      this.dirty = Math.min(this.dirty, from);
-      this.end = Math.max(this.end, until);
+      this.mark(from, until);
       break;
     }
   }

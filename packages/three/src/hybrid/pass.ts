@@ -388,8 +388,7 @@ export class VisibilityPass {
     const { device, hits } = this;
     const motion = this.temporal?.motion;
     if (motion) {
-      stats.motionUploadBytes = motion.upload(device);
-      if (this.features.parts.screenProbes) stats.motionUploadBytes += motion.movers.upload(device);
+      stats.motionUploadBytes = motion.upload(device, !!this.features.parts.screenProbes);
       stats.movingInstances = motion.moving;
     }
     stats.denoiser = this.samplingPlan.rays.own.denoiser;

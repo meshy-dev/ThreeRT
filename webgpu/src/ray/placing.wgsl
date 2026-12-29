@@ -1,11 +1,11 @@
-// What follows from the poses of copies that move together (webgpu/src/world/placed.rs): where rays meet them, and how
-// far each came since the last frame.
+// What follows from the poses of copies that have moved or come to rest (webgpu/src/world/placed.rs): where rays meet
+// them, and how far each came since the last frame.
 
 // The rows of an affine transform.
 struct Pose { x: vec4f, y: vec4f, z: vec4f }
 // Where the object of a batch stands, and what is to be added to that for the last frame.
 struct Parent { now: Pose, back: Pose }
-struct Copy { now: Pose, before: Pose, slot: u32, batch: u32, index: u32 }
+struct Copy { now: Pose, before: Pose, slot: u32, batch: u32, index: u32, moves: u32 }
 // The rest of an instance is the host's.
 struct Instance { pose: Pose, rest: vec4u }
 struct Row { motion: Pose, rest: vec4f }
@@ -16,6 +16,8 @@ struct Row { motion: Pose, rest: vec4f }
 // The first row of each batch, or none.
 @group(0) @binding(3) var<storage, read> rows: array<u32>;
 @group(0) @binding(4) var<storage, read_write> movement: array<Row>;
+// For each instance one more than its row while it moves, or zero.
+@group(0) @binding(5) var<storage, read_write> movers: array<f32>;
 
 fn mixed(a: vec4f, b: Pose) -> vec4f { return a.x * b.x + a.y * b.y + a.z * b.z; }
 fn times(a: vec4f, b: Pose) -> vec4f { return mixed(a, b) + vec4f(0, 0, 0, a.w); }
@@ -42,10 +44,18 @@ fn placed(copy: Copy) -> Pose {
   let row = rows[copy.batch];
   if (row == ~0u) { return; }
   let parent = parents[copy.batch];
+  if (copy.slot < arrayLength(&movers)) { movers[copy.slot] = select(0.0, f32(row + copy.index + 1u), copy.moves != 0u); }
   let step = Pose(copy.before.x - copy.now.x, copy.before.y - copy.now.y, copy.before.z - copy.now.z);
   let now = placed(copy);
-  let a = cross(now.y.xyz, now.z.xyz);
-  let inverse = mat3x3f(a, cross(now.z.xyz, now.x.xyz), cross(now.x.xyz, now.y.xyz)) * (1.0 / dot(now.x.xyz, a));
+  // Of a pose as large as one, for the volume of a small copy is none in these numbers.
+  let sizes = max(max(abs(now.x.xyz), abs(now.y.xyz)), abs(now.z.xyz));
+  let unit = 1.0 / max(sizes.x, max(sizes.y, sizes.z));
+  let x = now.x.xyz * unit;
+  let y = now.y.xyz * unit;
+  let z = now.z.xyz * unit;
+  let a = cross(y, z);
+  let volume = dot(x, a);
+  let inverse = mat3x3f(a, cross(z, x), cross(x, y)) * select(0.0, unit / volume, abs(volume) > 1e-30);
   let at = vec3f(now.x.w, now.y.w, now.z.w);
   movement[row + copy.index].motion = Pose(
     moved(times(parent.back.x, copy.before) + mixed(parent.now.x, step), vec3f(1, 0, 0), inverse, at),

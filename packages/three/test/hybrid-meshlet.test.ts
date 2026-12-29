@@ -396,19 +396,19 @@ test("new instances seed only missing history rows from their current transforms
   poses.dispose();
 });
 
-test("the first velocity draw reads native affine rows before stale per-instance matrices",()=>{
+test("the first velocity draw has the poses that the host knows, not stale matrices of the script",()=>{
   const poses = new MeshletVelocity();
   const mesh = new T.InstancedMesh(new T.BoxGeometry(),new T.MeshBasicMaterial(),2);
-  const previous = new Float32Array([0,-2,0,11, 3,0,0,12, 0,0,4,13]);
+  const previous = [0,3,0,0, -2,0,0,0, 0,0,4,0, 11,12,13,1];
   const other = new T.Matrix4().makeTranslation(5,6,7);
   const seed = [
     {nativeWorld:{},matrix:new T.Matrix4().makeTranslation(-1,-2,-3)},
     {matrix:other},
   ];
   poses.begin(new T.PerspectiveCamera(),1);
-  poses.add(mesh,2,3,seed,previous);
+  poses.add(mesh,2,3,seed,last => last.set(previous));
   const data = poses.finish()!.array;
-  assert.deepEqual([...data.slice(48,64)],[0,3,0,0, -2,0,0,0, 0,0,4,0, 11,12,13,1]);
+  assert.deepEqual([...data.slice(48,64)],previous);
   assert.deepEqual([...data.slice(64,80)],other.elements);
   poses.dispose();
   mesh.dispose();

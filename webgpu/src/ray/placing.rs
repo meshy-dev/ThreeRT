@@ -1,5 +1,5 @@
 //! Runs `placing.wgsl` over the copies of `world::placed`, on the way to the ray scene and to the rows of the view.
-use crate::world::placed::Placed;
+use crate::world::{PrimitiveId, RetainedWorld};
 use wgpu::BufferUsages as U;
 
 /// No row.
@@ -11,7 +11,10 @@ pub(crate) struct Placing {
     parents: wgpu::Buffer,
     copies: wgpu::Buffer,
     rows: wgpu::Buffer,
-    /// The copies of the last build, whose poses are in the buffers.
+    /// Stands in for `movers`.
+    none: wgpu::Buffer,
+    /// The frame of the scene's world whose copies are in the buffers, and how many they are.
+    epoch: u64,
     count: usize,
 }
 
@@ -58,11 +61,24 @@ impl Placing {
             parents: storage(device, 0),
             copies: storage(device, 0),
             rows: storage(device, 0),
+            none: storage(device, 0),
+            epoch: 0,
             count: 0,
         }
     }
 
-    fn dispatch(&self, to: Recorder<'_>, pipeline: &wgpu::ComputePipeline, rest: &[wgpu::BindGroupEntry<'_>]) {
+    /// Whichever pass is the first of a frame brings the copies along.
+    fn load(&mut self, to: &mut Recorder<'_>, world: &RetainedWorld) -> bool {
+        if self.epoch != world.epoch() {
+            let placed = world.placed();
+            (self.epoch, self.count) = (world.epoch(), placed.copies());
+            to.write(&mut self.parents, placed.parent_bytes());
+            to.write(&mut self.copies, placed.copy_bytes());
+        }
+        self.count > 0
+    }
+
+    fn dispatch(&self, to: &mut Recorder<'_>, pipeline: &wgpu::ComputePipeline, rest: &[wgpu::BindGroupEntry<'_>]) {
         let size = wgpu::BufferSize::new((self.count * size_of::<crate::world::placed::Copy>()) as u64);
         let copies = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.copies, offset: 0, size });
         let mut entries = vec![
@@ -78,21 +94,37 @@ impl Placing {
     }
 
     /// Puts the copies into `instances`, before a ray scene is built from them.
-    pub fn place(&mut self, mut to: Recorder<'_>, placed: &Placed, instances: &wgpu::Buffer) {
-        self.count = placed.copies();
-        to.write(&mut self.parents, placed.parent_bytes());
-        to.write(&mut self.copies, placed.copy_bytes());
-        self.dispatch(to, &self.place, &[wgpu::BindGroupEntry { binding: 2, resource: instances.as_entire_binding() }]);
+    pub fn place(&mut self, mut to: Recorder<'_>, world: &RetainedWorld, instances: &wgpu::Buffer) {
+        if self.load(&mut to, world) {
+            self.dispatch(&mut to, &self.place, &[wgpu::BindGroupEntry { binding: 2, resource: instances.as_entire_binding() }]);
+        }
     }
 
-    /// Writes how far the copies of the last build came. `rows` has the first row of each batch in `movement`.
-    pub fn follow(&mut self, mut to: Recorder<'_>, rows: &[u32], movement: &wgpu::Buffer) {
-        let bytes: Vec<u8> = rows.iter().flat_map(|r| r.to_ne_bytes()).collect();
-        to.write(&mut self.rows, &bytes);
-        self.dispatch(to, &self.follow, &[
-            wgpu::BindGroupEntry { binding: 3, resource: self.rows.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: movement.as_entire_binding() },
-        ]);
+    /// Writes how far the copies came. `pairs` has batches and their first rows in `movement`. A batch can have several,
+    /// and those in `movers` are of its first ones.
+    pub fn follow(&mut self, mut to: Recorder<'_>, world: &RetainedWorld, pairs: &[[u32; 2]], movement: &wgpu::Buffer, movers: Option<&wgpu::Buffer>) {
+        if !self.load(&mut to, world) {
+            return;
+        }
+        let mut rounds: Vec<Vec<u32>> = Vec::new();
+        for &[id, row] in pairs {
+            let Some(batch) = world.placed_batch(PrimitiveId(id)) else { continue };
+            let free = rounds.iter().position(|rows| rows[batch] == NONE).unwrap_or_else(|| {
+                rounds.push(vec![NONE; world.placed().batches()]);
+                rounds.len() - 1
+            });
+            rounds[free][batch] = row;
+        }
+        for (round, rows) in rounds.iter().enumerate() {
+            let bytes: Vec<u8> = rows.iter().flat_map(|r| r.to_ne_bytes()).collect();
+            to.write(&mut self.rows, &bytes);
+            let movers = movers.filter(|_| round == 0).unwrap_or(&self.none);
+            self.dispatch(&mut to, &self.follow, &[
+                wgpu::BindGroupEntry { binding: 3, resource: self.rows.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: movement.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: movers.as_entire_binding() },
+            ]);
+        }
     }
 }
 
@@ -102,13 +134,28 @@ mod tests {
     use crate::world::placed::tests::{ABSENT, COUNT, Wood, poses};
     use crate::world::{IDENTITY_4X4, SYNC_PLACE, SYNC_RAY_BATCH};
 
+    /// All that `buffers` have, as numbers.
+    fn read(gpu: &crate::Gpu, mut encoder: wgpu::CommandEncoder, writes: &mut crate::Writes, buffers: &[&wgpu::Buffer]) -> Vec<Vec<f32>> {
+        let copies: Vec<_> = buffers.iter().map(|from| {
+            let to = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: from.size(), usage: U::MAP_READ | U::COPY_DST, mapped_at_creation: false });
+            encoder.copy_buffer_to_buffer(from, 0, &to, 0, from.size());
+            to
+        }).collect();
+        writes.finish_belt();
+        gpu.queue.submit([encoder.finish()]);
+        for copy in &copies {
+            copy.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        }
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        copies.iter().map(|copy| copy.slice(..).get_mapped_range().unwrap().chunks_exact(4).map(|b| f32::from_ne_bytes(b.try_into().unwrap())).collect()).collect()
+    }
+
     /// The poses and the motion that the shader writes against those of the ordinary way, which are worked out in f64.
     #[test]
     #[ignore = "needs a GPU"]
     fn the_shader_agrees_with_the_host() {
         let gpu = crate::init(&Default::default()).unwrap();
-        let (device, queue) = (&gpu.device, &gpu.queue);
-        let mut placing = Placing::new(device);
+        let device = &gpu.device;
         for (far, turn) in [(5f32, 0f64), (5., 0.02), (4000., 0.), (4000., 0.0001)] {
             let parent = |t: f64| {
                 let mut m = IDENTITY_4X4.map(f64::from);
@@ -119,34 +166,34 @@ mod tests {
             };
             let [mut host, mut wood] = [0; 2].map(|_| Wood::new(&parent(0.), &poses(0., far)));
             host.frame(SYNC_RAY_BATCH, &parent(1.), &poses(1., far), None);
-            wood.frame(SYNC_RAY_BATCH | SYNC_PLACE, &parent(1.), &poses(1., far), None);
+            wood.frame(SYNC_PLACE, &parent(1.), &poses(1., far), None);
+            let mut placing = Placing::new(device);
             assert_eq!(wood.world.placed().copies(), COUNT - 1);
 
             let make = |size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
             let size = 2 * COUNT as u64 * 64;
             let instances = make(size, U::STORAGE | U::COPY_SRC);
-            let movement = make(size, U::STORAGE | U::COPY_SRC);
-            let read = make(2 * size, U::MAP_READ | U::COPY_DST);
+            let movement = make(size * 2, U::STORAGE | U::COPY_SRC);
+            let movers = make(2 * COUNT as u64 * 4, U::STORAGE | U::COPY_SRC);
             let mut writes = crate::Writes::default();
             let mut encoder = device.create_command_encoder(&Default::default());
-            let first = 3;
-            placing.place(Recorder { device, writes: &mut writes, encoder: &mut encoder }, wood.world.placed(), &instances);
-            placing.follow(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &[first], &movement);
-            encoder.copy_buffer_to_buffer(&instances, 0, &read, 0, size);
-            encoder.copy_buffer_to_buffer(&movement, 0, &read, size, size);
-            writes.finish_belt();
-            queue.submit([encoder.finish()]);
-            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let data: Vec<f32> = read.slice(..).get_mapped_range().unwrap().chunks_exact(4).map(|b| f32::from_ne_bytes(b.try_into().unwrap())).collect();
-            let row = |at: usize| <[f32; 12]>::try_from(&data[at * 16..at * 16 + 12]).unwrap();
+            // Two materials of its have a row for each copy.
+            let (first, again) = (3, 3 + COUNT as u32);
+            placing.place(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &instances);
+            placing.follow(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &[[wood.id.0, first], [wood.id.0, again]], &movement, Some(&movers));
+            let data = read(&gpu, encoder, &mut writes, &[&instances, &movement, &movers]);
+            let row = |of: usize, at: usize| <[f32; 12]>::try_from(&data[of][at * 16..at * 16 + 12]).unwrap();
             let mut worst = [0f32; 2];
             for (i, known) in host.records().iter().enumerate() {
-                let (pose, motion) = (row(2 * i), row(2 * COUNT + first as usize + i));
+                let motion = row(1, first as usize + i);
+                assert_eq!(motion, row(1, again as usize + i).map(|v| v + 0.));
                 if i == ABSENT {
-                    assert_eq!((pose, motion), ([0.; 12], [0.; 12]));
+                    assert_eq!(motion, [0.; 12]);
                     continue;
                 }
+                let slot = wood.slots[i] as usize;
+                assert_eq!((data[2][slot], data[2][slot + 1]), ((first as usize + i + 1) as f32, 0.));
+                let pose = row(0, slot);
                 let at = [pose[3], pose[7], pose[11]];
                 for r in 0..3 {
                     for c in 0..4 { worst[0] = worst[0].max((pose[4 * r + c] - known.world_3x4[4 * r + c]).abs()); }
@@ -157,6 +204,49 @@ mod tests {
             eprintln!("{far} m from the origin, turning by {turn}: poses differ by {} m, where they were by {} m", worst[0], worst[1]);
             // Seven digits.
             assert!(worst[0] <= 3e-7 * far.max(30.) * 2. && worst[1] <= 3e-7 * far.max(30.) * 2., "{worst:?}");
+        }
+    }
+
+    /// Copies of any size have a motion, those that come to rest lose theirs, and one that stays at rest keeps what it has.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn what_was_written_stays_until_a_copy_moves_or_rests() {
+        let gpu = crate::init(&Default::default()).unwrap();
+        let device = &gpu.device;
+        let make = |stride| device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 2 * COUNT as u64 * stride, usage: U::STORAGE | U::COPY_SRC, mapped_at_creation: false,
+        });
+        let (instances, movement, movers) = (make(64), make(64), make(4));
+        let here = IDENTITY_4X4.map(f64::from);
+        let sized = |size: f32, x: f32| {
+            let mut all = poses(0., 5.);
+            for i in [0, 5, 10] { all[i] = size.to_bits(); }
+            all[12] = x.to_bits();
+            all[12 + 16] = x.to_bits();
+            all
+        };
+        for size in [1e-16f32, 1., -1e16] {
+            let (mut wood, mut placing) = (Wood::new(&here, &sized(size, 1.)), Placing::new(device));
+            let mut frame = |x: f32| {
+                let n = wood.frame(SYNC_PLACE, &here, &sized(size, x), None) & 0xffff;
+                let (mut writes, mut encoder) = (crate::Writes::default(), device.create_command_encoder(&Default::default()));
+                placing.place(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &instances);
+                placing.follow(Recorder { device, writes: &mut writes, encoder: &mut encoder }, &wood.world, &[[wood.id.0, 0]], &movement, Some(&movers));
+                let data = read(&gpu, encoder, &mut writes, &[&instances, &movement, &movers]);
+                wood.commit(n as usize);
+                data
+            };
+            let data = frame(3.);
+            assert_eq!([data[0][3], data[0][64 / 4 * 2 + 3]], [3., 3.]);
+            for row in [&data[1][..12], &data[1][16..28]] {
+                let same = [1., 0., 0., -2., 0., 1., 0., 0., 0., 0., 1., 0.];
+                assert!(row.iter().zip(same).all(|(a, b)| (a - b).abs() < 1e-5), "{size}: {row:?}");
+            }
+            assert_eq!(data[2][..4], [1., 0., 2., 0.]);
+            for _ in 0..2 {
+                let data = frame(3.);
+                assert_eq!((data[0][3], &data[1][..12], &data[2][..4]), (3., &crate::world::IDENTITY_3X4[..], &[0.; 4][..]));
+            }
         }
     }
 }

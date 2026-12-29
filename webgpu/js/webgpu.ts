@@ -160,15 +160,16 @@ function sceneWorld(scene: number, updates: RayUpdates) {
     discardBindings: N.worldDiscardBindings ? () => { N.worldDiscardBindings(scene); } : undefined,
     bindSlots: bindings ? (id: number, slots: Int32Array, count: number) =>
       !!N.worldBindSlots(scene, id, slots, count) && (!direct || updates.bindBatch(id, slots, count)) : undefined,
-    retainBatch: direct ? (id: number, slots: Int32Array, count: number, moved: boolean) =>
-      updates.retainBatch(id, slots, count, moved) : undefined,
+    holds: direct ? (id: number, slots: Int32Array) => updates.holds(id, slots) : undefined,
+    retainBatch: direct ? (id: number, slots: Int32Array, moved: boolean) => updates.retainBatch(id, slots, moved) : undefined,
+    leave: direct ? (slot: number) => { updates.leave(slot); } : undefined,
     places: direct && !!N.worldPlaces?.(),
-    regions: N.worldRegions ? (id: number, x: number, y: number, z: number, radius: number, regions: Float64Array, count: number): number =>
-      N.worldRegions(scene, id, x, y, z, radius, regions, count) : undefined,
-    writeMotion: N.worldWriteMotion ? (movement: GPUBuffer, rows: Uint32Array, length: number): void => {
+    moved: (id: number, balls: Float32Array, regions: Float64Array): number => N.worldMoved(scene, id, balls, regions),
+    poses: (id: number, out: Float32Array): boolean => !!N.worldPoses?.(scene, id, out),
+    writeMotion: (movement: GPUBuffer, movers: GPUBuffer | undefined, rows: Uint32Array, length: number): void => {
       if (wbOps) flushWriteBatch();
-      N.worldWriteMotion(scene, movement._id, rows, length);
-    } : undefined,
+      N.worldWriteMotion(scene, movement._id, movers?._id ?? 0, rows, length);
+    },
     upsertMesh: (id: number, pos: GPUBuffer, posRev: number, verts: number, idx: GPUBuffer | null, idxRev: number, idxCount: number, idxWidth: number): number =>
       N.worldUpsertMesh(id, pos._id, posRev, verts, idx?._id ?? 0, idxRev, idxCount, idxWidth, scene),
     removeMesh: (id: number): void => { N.worldRemoveMesh(id, scene); },

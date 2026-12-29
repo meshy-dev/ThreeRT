@@ -208,7 +208,7 @@ export class MeshletVelocity {
   }
 
   add(object: THREE.Mesh, count: number, offset = this.count,
-      seed?: readonly {matrix?: THREE.Matrix4; nativeWorld?: object}[], prevWorlds?: Float32Array) {
+      seed?: readonly {matrix?: THREE.Matrix4; nativeWorld?: object}[], poses?: (last: Float32Array) => void) {
     // Several materials and PassNodes can request the same pose. Advance
     // only once per animation frame, independently for each camera.
     let pose = this.poses.get(object);
@@ -255,16 +255,9 @@ export class MeshletVelocity {
       if (fresh && seed?.some(Boolean)) {
         pose.last = pose.current.slice();
         pose.had = count;
-        for (let i=0; i<count; i++) {
-          const prior = seed[i];
-          if (prior?.nativeWorld) {
-            // Native motion writes row-major affine transforms. A matrix
-            // retained from an earlier non-native draw can be stale.
-            if (!prevWorlds || (i+1)*12 > prevWorlds.length) continue;
-            for (let r=0; r<3; r++) for (let c=0; c<4; c++)
-              pose.last[16*i+4*c+r] = prevWorlds[12*i+4*r+c];
-          } else prior?.matrix?.toArray(pose.last,16*i);
-        }
+        // A matrix retained from an earlier non-native draw can be stale. The host has those of the last frame.
+        for (let i=0; i<count; i++) if (!seed[i]?.nativeWorld) seed[i]?.matrix?.toArray(pose.last,16*i);
+        poses?.(pose.last);
       }
     }
     if (!this.enabled) return;

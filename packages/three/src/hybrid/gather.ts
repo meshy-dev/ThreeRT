@@ -9,7 +9,7 @@ import type { RayChunks } from "./scene/chunks.ts";
 import { cutoutMask } from "./tracing/cutouts.ts";
 import type { MeshletView, MeshletVelocity } from "./raster/meshlet.ts";
 import { mirrorMask } from "./materials/alpha.ts";
-import { attributeBuffer, geometryManagers, rendererTime, type RayScene } from "../three-compat.ts";
+import { attributeBuffer, geometryManagers, rendererTime, type NativeWorld, type RayScene } from "../three-compat.ts";
 import type { TemporalFilter } from "./lighting/temporal.ts";
 import type { HybridOptions, HybridStats } from "./settings/options.ts";
 import type { ReflectionEmitters } from "./lights/emitter-sampling.ts";
@@ -50,6 +50,7 @@ import {
   DIRTY_TRANSFORM,
   DIRTY_VALID,
   InstanceTracker,
+  type NativeSyncResult,
   WORLD_SYNC_STRIDE,
 } from "./scene/instances.ts";
 import { ShadowSet } from "./lights/shadow-set.ts";
@@ -109,6 +110,8 @@ function plainlyDrawn(m: Surface) {
 }
 
 const identity = new THREE.Matrix4();
+/** For a view without a motion table. */
+const nowhere = { balls: new Float32Array(4), regions: new Float64Array(1) };
 
 /** One mesh to trace, or the part of it that moves with one material. */
 interface Drawn {
@@ -167,8 +170,6 @@ interface Copies {
   emitter: ReturnType<ReflectionEmitters["prepare"]>;
   reuse: boolean;
   batched?: BatchedObjects;
-  /** The GPU places them, and writes their motion. */
-  placed: boolean;
 }
 
 // Outside of the loops over the scene, where a function would be made again for every mesh.
@@ -1510,7 +1511,7 @@ export class SceneDraws {
       if (view.velocity && motion && !shadowOnly && !deformed && !placed && this.camera.receivers.has(o)) {
         for (const part of parts) if (part.history)
           view.velocity.add(o, count, part.history.offset, view.seedVelocity ? part.history.instances : undefined,
-            part.history.prevWorlds);
+            view.seedVelocity ? last => this.instances.poses(o, this.frame, last) : undefined);
       }
       // DynamicDrawUsage re-uploads even if the attribute version did not change.
       const latest =
@@ -1574,13 +1575,11 @@ export class SceneDraws {
               sections,
               tracks,
               batched?.reshaped,
-              // Whatever is to be known of a single copy, the script has to find out.
-              parts.length === 1 && !tracks && !batched && !emitter && !reuse && !history?.recolored &&
-                !(view.velocity && this.camera.receivers.has(o))
+              !!emitter
             )
           : undefined;
       if (native) {
-        const { batch, dirty, outU32, outF32 } = native;
+        const { batch, dirty, outU32, outF32, placed: gpu } = native;
         const slots = batch.slots;
         // Rust already has these transforms and slot IDs. Hit surfaces and
         // motion still use the same dirty stream as individual submission.
@@ -1590,8 +1589,8 @@ export class SceneDraws {
             ? hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer)
             : undefined;
         const sameSurface = surface && batch.sameSurface(surface) && !(history?.recolored && reuse);
-        const copies: Copies = { o, parts, batch, surface, sameSurface: !!sameSurface, tint, tracks, emitter, reuse, batched, placed: native.placed !== undefined };
-        if (native.placed !== undefined && history) motion!.addPlaced(history, slots, count, native.world, native.placed, geometry);
+        const copies: Copies = { o, parts, batch, surface, sameSurface: !!sameSurface, tint, tracks, emitter, reuse, batched };
+        if (gpu) this.follow(view, copies, gpu, count, native.world, geometry);
         let cursor = 0;
         for (let k = 0; k < dirty; k++) {
           const off = k * WORLD_SYNC_STRIDE;
@@ -1600,6 +1599,7 @@ export class SceneDraws {
           if (i > cursor) this.retainRun(view, copies, cursor, i);
           cursor = i + 1;
           if ((df & DIRTY_VALID) === 0) {
+            if (gpu && slots[i] >= 0) this.leave(native.world, slots[i]);
             batch.setSlot(i, -1);
             continue;
           }
@@ -1607,7 +1607,8 @@ export class SceneDraws {
           const moved = (df & DIRTY_MOVED) !== 0;
           let slot = slots[i];
           const transformChanged = (df & DIRTY_TRANSFORM) !== 0 || slot < 0;
-          if (transformChanged || colorChanged) {
+          const looks = colorChanged || !!gpu?.relook;
+          if (transformChanged || looks) {
             if (tracks) {
               for (const [material, track] of tracks) {
                 motion!.addPrecomputed(
@@ -1623,7 +1624,7 @@ export class SceneDraws {
           } else if (tracks) {
             for (const track of tracks.values()) motion!.retain(track, i);
           } else if (history) motion!.retain(history, i);
-          if (transformChanged && !direct) {
+          if (transformChanged && !(direct && slot >= 0)) {
             const shape = batched?.shapes[i];
             slot = rays.addRowMajor!(
               base + i,
@@ -1654,7 +1655,7 @@ export class SceneDraws {
                 const data = hits.surface(part.hit!, part.start / 3, part.decal, part.side, part.layer);
                 hits.add(data, slot, tint ?? undefined, i, reuse ? part.history?.instances[i]?.id : undefined, true);
               }
-            } else if (!transformChanged && !colorChanged && sameSurface) hits.retain(slot);
+            } else if (!transformChanged && !looks && sameSurface) hits.retain(slot);
             else hits.add(surfaceOf(hits, copies, i), slot, tint ?? undefined, i, reuse ? history?.instances[i]?.id : undefined);
           }
           stats.instances++;
@@ -1906,16 +1907,32 @@ export class SceneDraws {
     return slot;
   }
 
+  /** What the script has to know of copies that the GPU places. */
+  private follow({ stats }: View, { parts: [{ history }], tracks, batch, batched }: Copies,
+      { id, moved, stopped, gone }: NonNullable<NativeSyncResult["placed"]>, count: number, world: NativeWorld, geometry: THREE.BufferGeometry) {
+    const { motion } = this.input;
+    for (const slot of gone) if (slot >= 0) this.leave(world, slot);
+    if (!moved && !stopped) return;
+    const moving = !moved ? 0 : motion ? motion.bounds.placed(geometry, world, id, batched?.balls()) : world.moved!(id, nowhere.balls, nowhere.regions);
+    stats.reusedInstances -= moving;
+    for (const track of tracks?.values() ?? (history ? [history] : [])) motion!.follow(track, count, world, id, moving, batch.rayHighest!);
+  }
+
+  private leave(world: NativeWorld, slot: number) {
+    world.leave!(slot);
+    this.input.motion?.leave(slot);
+  }
+
   // Copies that stay as they are, in as few calls as their slots allow.
   private retainRun(view: View, copies: Copies, start: number, end: number) {
     const { rays, motion, emitters } = this.input;
     const { hits, stats } = view;
     const { o, parts, batch, surface, sameSurface, tint, tracks, emitter, reuse } = copies;
     const { slots, rayHighest } = batch;
-    const [first] = parts, history = copies.placed ? undefined : first.history;
+    const [first] = parts, { history } = first;
     const direct = rayHighest !== undefined;
     const fast = !tracks && (!first.hit || sameSurface) && !!rays.retainRange;
-    const length = end - start, reused = copies.placed ? 0 : 1;
+    const length = end - start;
     if (length <= 0) return;
     if (emitter) emitters!.retainRange(emitter, o, slots, start, end);
     if (fast && batch.singularCount === 0) {
@@ -1929,7 +1946,7 @@ export class SceneDraws {
         if (history) motion!.retainRange(history, start, end);
         if (first.hit) hits.retain(highest);
       }
-      stats.reusedInstances += length * reused;
+      stats.reusedInstances += length;
       stats.instances += length;
       return;
     }
@@ -1942,7 +1959,7 @@ export class SceneDraws {
         const highest = rayHighest ?? rays.retainRange!(slots, j, e);
         if (history) motion!.retainRange(history, j, e);
         if (first.hit) hits.retain(highest);
-        stats.reusedInstances += (e - j) * reused;
+        stats.reusedInstances += e - j;
         stats.instances += e - j;
         j = e - 1;
         continue;
@@ -1961,7 +1978,7 @@ export class SceneDraws {
         } else if (sameSurface) hits.retain(s);
         else hits.add(surfaceOf(hits, copies, j), s, tint ?? undefined, j, reuse ? history?.instances[j]?.id : undefined);
       }
-      stats.reusedInstances += reused;
+      stats.reusedInstances++;
       stats.instances++;
     }
   }

@@ -1,5 +1,5 @@
-// Copies that move together above a mirror, for which the host may let the GPU work out their places and their motion.
-// Every way into that and out of it, among them copies that come, go and rest.
+// Copies above a mirror, whose places and motion the host may let the GPU work out. They move and rest, all or some of
+// them, come and go, and get other colors, materials and shapes.
 import * as T from "three/webgpu";
 
 const renderer = new T.WebGPURenderer();
@@ -27,6 +27,18 @@ for (const mesh of [floor, first, reeds]) {
   mesh.receiveShadow = true;
 }
 scene.add(floor, first, ground);
+/** Light for the others. */
+const lamps = new T.InstancedMesh(new T.BoxGeometry(.3, .3, .3), new T.MeshStandardMaterial({ color: 0, emissive: 0xffcc88, emissiveIntensity: 12 }), 3);
+/** The sides have a material of their own. */
+const tins = new T.InstancedMesh(new T.CylinderGeometry(.25, .25, .6, 12), [0x3366cc, 0xdddddd, 0xdddddd].map(color => new T.MeshStandardMaterial({ color })), 5);
+/** Two shapes in one batch. */
+const toys = new T.BatchedMesh(6, 1000, 3000, new T.MeshStandardMaterial({ color: 0xcc9966 }));
+const shapes = [new T.BoxGeometry(.5, .5, .5), new T.SphereGeometry(.3, 16, 12)].map(shape => toys.addGeometry(shape));
+for (let i = 0; i < 6; i++) toys.addInstance(shapes[i % 2]);
+for (const mesh of [lamps, tins, toys]) {
+  mesh.castShadow = mesh.receiveShadow = mesh !== lamps;
+  scene.add(mesh);
+}
 
 const pose = new T.Matrix4(), turn = new T.Quaternion(), axis = new T.Vector3(0, 0, 1), one = new T.Vector3(1, 1, 1), at = new T.Vector3();
 function sway(time: number, all = true, absent = ABSENT) {
@@ -37,6 +49,17 @@ function sway(time: number, all = true, absent = ABSENT) {
     reeds.setMatrixAt(i, i === absent ? pose.makeScale(0, 0, 0) : pose.compose(at, turn, one));
   }
   reeds.instanceMatrix.needsUpdate = true;
+}
+
+/** A few of each, one by one and together. */
+function play(f: number) {
+  for (let i = 0; i < 3; i++) lamps.setMatrixAt(i, pose.makeTranslation(3 * i - 3, 1.8 + (f < 20 || i === 1 ? .04 * f : .8), -1));
+  for (let i = 0; i < 5; i++) if (i === f % 7 || f > 30 || !f) tins.setMatrixAt(i, pose.makeTranslation(i - 2, .35 + .02 * (f % 5), 3));
+  for (let i = 0; i < 6; i++) if (i !== 4 || !f) toys.setMatrixAt(i, pose.makeRotationY(.1 * f).setPosition(4.4, .5, 2.5 - i));
+  lamps.instanceMatrix.needsUpdate = tins.instanceMatrix.needsUpdate = true;
+  if (f === 15) toys.setGeometryIdAt(2, shapes[1]);
+  toys.setVisibleAt(3, f < 18 || f > 21);
+  if (f === 27) toys.setColorAt(1, new T.Color(0, 1, 1));
 }
 
 let frame = 0;
@@ -54,5 +77,6 @@ renderer.setAnimationLoop(() => {
   if (f === 24) reeds.material.color.set(0xaa8833);
   reeds.count = f === 28 || f === 29 ? 80 : COUNT;
   reeds.visible = f !== 31;
+  if (f < 36) play(f);
   renderer.render(scene, camera);
 });

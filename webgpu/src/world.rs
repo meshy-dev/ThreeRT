@@ -167,9 +167,13 @@ pub const SYNC_HAS_COLORS: u32 = 1 << 3;
 /// Request a batch submission against the last committed slot mapping.
 /// Only opted-in callers receive flags above the low 21 bits of the count.
 pub const SYNC_RAY_BATCH: u32 = 1 << 4;
-/// The GPU may place the copies, if most of them move (`world/placed.rs`). Only with [`SYNC_RAY_BATCH`].
+/// The same, with copies that the GPU places (`world/placed.rs`). The batch may have got others, or another count.
 pub const SYNC_PLACE: u32 = 1 << 5;
-/// It does, so there are no entries.
+/// Of a batch that the GPU places: there is an entry with the pose for every copy that moves.
+pub const SYNC_POSES: u32 = 1 << 6;
+/// Copies have come to rest that the GPU has moved.
+pub const RAY_BATCH_STOPPED: u32 = 1 << 27;
+/// The GPU places the copies. Entries are for those that come or go, or that look different, and none is `DIRTY_MOVED`.
 pub const RAY_BATCH_PLACED: u32 = 1 << 28;
 pub const RAY_BATCH_READY: u32 = 1 << 29;
 pub const RAY_BATCH_MOVED: u32 = 1 << 30;
@@ -376,7 +380,7 @@ fn gpu_basis_valid(m: &[f32; 12]) -> bool {
     m.iter().all(|v| v.is_finite()) && det != 0.0
 }
 
-/// Keep the composed pose at the parent matrix's precision through reprojection.
+/// Keep the composed pose at the parent matrix's precision through reprojection. Both are affine.
 #[inline]
 fn compose_instance(parent: &[f64; 16], local: &[u32]) -> [f64; 16] {
     let mut out = [0.0; 16];
@@ -384,7 +388,7 @@ fn compose_instance(parent: &[f64; 16], local: &[u32]) -> [f64; 16] {
         let x = f64::from(f32::from_bits(local[col]));
         let y = f64::from(f32::from_bits(local[col + 1]));
         let z = f64::from(f32::from_bits(local[col + 2]));
-        let w = f64::from(f32::from_bits(local[col + 3]));
+        let w = if col == 12 { 1.0 } else { 0.0 };
         for row in 0..4 {
             out[col + row] =
                 parent[row] * x + parent[row + 4] * y + parent[row + 8] * z + parent[row + 12] * w;
@@ -447,7 +451,10 @@ struct InstanceShadow {
     // consume a selection synchronized for this scene's current epoch.
     ray_epoch: u64,
     ray_moves: Vec<u32>,
-    stay: placed::Stay,
+    /// The records are out of date: the GPU has placed the copies.
+    away: bool,
+    /// The epoch and the number of its last entry in [`placed::Placed`].
+    listed: (u64, usize),
 }
 
 impl InstanceShadow {
@@ -992,6 +999,11 @@ impl RetainedWorld {
         self.ray_changes.as_ref()
     }
 
+    /// How many copies a primitive has, and 0 if it is gone.
+    pub fn instance_count(&self, id: PrimitiveId) -> u32 {
+        self.prims.resolve(id).map_or(0, |idx| self.prims.instance_count[idx])
+    }
+
     pub fn ray_slot(&self, id: PrimitiveId, instance: usize) -> Option<u32> {
         let idx = self.prims.resolve(id)?;
         self.prims.ray_slots[idx]
@@ -1046,7 +1058,6 @@ impl RetainedWorld {
         let previous = &mut self.prims.ray_slots[idx];
         changes.replace(id, previous, &slots);
         *previous = slots;
-        self.prims.shadow[idx].stay = Default::default();
         true
     }
 
@@ -1382,24 +1393,24 @@ impl RetainedWorld {
             }
         }
 
-        let mut batch = sync_flags & SYNC_RAY_BATCH != 0
-            && sync_flags & (SYNC_FORCE_ALL | SYNC_RESET_HISTORY) == 0
+        let follows = sync_flags & SYNC_RESET_HISTORY == 0
             && self
                 .ray_changes
                 .as_ref()
-                .is_some_and(|r| r.epoch + 1 == self.epoch)
-            && self.prims.ray_slots[idx].len() == count;
-        if batch
+                .is_some_and(|r| r.epoch + 1 == self.epoch);
+        if follows
             && sync_flags & SYNC_PLACE != 0
-            && local_matrices.is_some_and(|local| self.place(idx, id, world_matrix, local, local_colors))
+            && let (Some(local), Some(out)) = (local_matrices, output.as_deref_mut())
+            && let Some(result) = self.place(idx, sync_flags, world_matrix, local, local_colors, out)
         {
-            return Some((SyncOutcome::default(), RAY_BATCH_READY | RAY_BATCH_MOVED | RAY_BATCH_PLACED));
+            return Some((SyncOutcome::default(), result));
         }
+        let mut batch = follows
+            && sync_flags & (SYNC_RAY_BATCH | SYNC_FORCE_ALL) == SYNC_RAY_BATCH
+            && self.prims.ray_slots[idx].len() == count;
         let shadow = &mut self.prims.shadow[idx];
         let slots = &self.prims.ray_slots[idx];
-        self.placed.withdraw(id);
-        // The records of a batch that the GPU has placed are those from before.
-        let returns = std::mem::take(&mut shadow.stay).away;
+        let returns = std::mem::take(&mut shadow.away);
         shadow.ray_epoch = 0;
         shadow.ray_moves.clear();
         let was_instanced = !shadow.local_bits.is_empty();

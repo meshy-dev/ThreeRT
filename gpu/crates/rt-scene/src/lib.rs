@@ -2,6 +2,7 @@
 //! material layout, traversal shader or queue submission policy lives here.
 //! A host may bind pooled geometry with offsets or individual draw buffers.
 
+use std::cell::Cell;
 use wgpu::{
     AccelerationStructureFlags as Flags, AccelerationStructureInstanceFlags as InstanceFlags,
     AccelerationStructureUpdateMode as Mode, Blas, BlasTriangleGeometrySizeDescriptor as Size,
@@ -217,8 +218,10 @@ pub struct RayScene {
     flags: Flags,
     /// What `top` holds, where shaders can place it.
     instances: Option<Buffer>,
+    /// The instances from before the last growth, until their poses have come along.
+    outgrown: Cell<Option<Buffer>>,
     /// The one before the last growth, empty now, until the next build has gone with it.
-    old: std::cell::Cell<Option<Tlas>>,
+    old: Cell<Option<Tlas>>,
 }
 
 /// The bytes of an instance in [`RayScene::instances`]: three rows of its pose, and 16 bytes that are none of a shader's
@@ -249,22 +252,36 @@ impl RayScene {
             let instances = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ThreeRT instances"),
                 size: u64::from(max_instances) * INSTANCE_BYTES,
-                usage: U::TLAS_INPUT | U::COPY_DST | U::STORAGE,
+                usage: U::TLAS_INPUT | U::COPY_DST | U::COPY_SRC | U::STORAGE,
                 mapped_at_creation: false,
             });
-            return Self { top: device.create_tlas_in(&desc, &instances), flags, instances: Some(instances), old: Default::default() };
+            return Self { top: device.create_tlas_in(&desc, &instances), flags, instances: Some(instances), outgrown: Default::default(), old: Default::default() };
         }
         let _ = placeable;
-        Self { top: device.create_tlas(&desc), flags, instances: None, old: Default::default() }
+        Self { top: device.create_tlas(&desc), flags, instances: None, outgrown: Default::default(), old: Default::default() }
     }
 
-    /// The instances by slot, [`INSTANCE_BYTES`] each. Only of [`Self::new_placeable`].
-    pub fn instances(&self) -> Option<&Buffer> {
+    /// Made by [`Self::new_placeable`].
+    pub fn placeable(&self) -> bool {
+        self.instances.is_some()
+    }
+
+    /// The instances by slot, [`INSTANCE_BYTES`] each, for a pass of `encoder` that places some of them. Only of a
+    /// placeable one.
+    pub fn instances(&self, encoder: &mut wgpu::CommandEncoder) -> Option<&Buffer> {
+        self.carry(encoder);
         self.instances.as_ref()
     }
 
-    /// From now on a shader places the instance in `slot`: before each build after which it is to stand elsewhere, and
-    /// after each growth. Ends with the next pose that the host gives it.
+    /// Poses that shaders have written are nowhere but in the buffer.
+    fn carry(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let (Some(old), Some(new)) = (self.outgrown.take(), &self.instances) {
+            encoder.copy_buffer_to_buffer(&old, 0, new, 0, old.size());
+        }
+    }
+
+    /// From now on the instance in `slot`, which has been built once, stands where the last shader has put it. Ends with
+    /// the next pose that the host gives it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn leave_to_shader(&mut self, slot: usize) {
         self.top.leave_to_shader(slot);
@@ -291,6 +308,7 @@ impl RayScene {
                 next.top[i] = Some(instance.clone());
             }
         }
+        next.outgrown.set(self.outgrown.take().or(self.instances.take()));
         let mut old = std::mem::replace(self, next).top;
         for i in 0..old.get().len() {
             if old.get()[i].is_some() {
@@ -367,6 +385,7 @@ impl RayScene {
         encoder: &mut wgpu::CommandEncoder,
         builds: &'a [wgpu::BlasBuildEntry<'a>],
     ) {
+        self.carry(encoder);
         let old = self.old.take();
         encoder.build_acceleration_structures(builds, old.iter().chain([&self.top]));
     }
@@ -378,6 +397,7 @@ impl RayScene {
         builds: impl IntoIterator<Item = (&'a wgpu::BlasBuildEntry<'a>, BuildMode)>,
         top_mode: BuildMode,
     ) {
+        self.carry(encoder);
         let old = self.old.take();
         let tops = old.iter().map(|t| (t, BuildMode::Build)).chain([(&self.top, top_mode)]);
         encoder.build_acceleration_structures_with_modes(builds.into_iter().map(shorter), tops);

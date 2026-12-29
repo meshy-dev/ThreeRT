@@ -457,7 +457,7 @@ fn place(gpu: &GpuContext, e: &mut wgpu::CommandEncoder, scene: &RayScene, slot:
     let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &p.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene.instances().unwrap().as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene.instances(e).unwrap().as_entire_binding() }],
     });
     let mut pass = e.begin_compute_pass(&Default::default());
     pass.set_pipeline(&p);
@@ -501,8 +501,10 @@ fn rays_find_an_instance_where_a_shader_has_put_it() {
     scene.rebind(0, shape.handle());
     step(&scene, None);
     assert_eq!(hits(&gpu, &scene), [10, 0, 0, 11]);
-    // A larger scene has another buffer.
-    assert!(scene.grow(&gpu.device, 64));
+    // A larger scene has another buffer, and the poses that only the first one had.
+    assert!(scene.grow(&gpu.device, 16) && scene.grow(&gpu.device, 64));
+    step(&scene, None);
+    assert_eq!(hits(&gpu, &scene), [10, 0, 0, 11]);
     step(&scene, Some(1.));
     assert_eq!(hits(&gpu, &scene), [0, 10, 0, 11]);
     // The host takes it back, even to the pose that it knew before.

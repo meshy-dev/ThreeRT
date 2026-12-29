@@ -150,7 +150,7 @@ export class BatchedObjects {
   /** For each object, another number whenever its history ends: a new shape or opacity, or another object in its place. */
   private readonly revisions: number[] = [];
   triangles = 0;
-  /** An object that rays meet has got another shape or opacity, or another object has come in its place. */
+  /** An object that rays have met has got another shape or opacity, or another object has come in its place. */
   reshaped = false;
   /** Another number after every change of the objects but a move or a color. */
   edits = 0;
@@ -207,6 +207,21 @@ export class BatchedObjects {
     this.own.revision = this.revisions[object] + moved;
     this.own.boundingSphere = this.shapes[object]!.sphere;
     return this.own;
+  }
+
+  private around = new Float32Array(0);
+  private aroundEdits = -1;
+  /** The ball around the shape of each object, four numbers each. */
+  balls() {
+    const { shapes, edits } = this;
+    if (this.aroundEdits === edits) return this.around;
+    this.aroundEdits = edits;
+    this.around = new Float32Array(4 * shapes.length);
+    for (const [i, shape] of shapes.entries()) if (shape) {
+      shape.sphere.center.toArray(this.around, 4 * i);
+      this.around[4 * i + 3] = shape.sphere.radius;
+    }
+    return this.around;
   }
 
   /** The parts of the geometry with a shape in them. */
@@ -315,11 +330,11 @@ export class BatchedObjects {
       const alpha = fades && rgba ? rgba[i * 4 + 3] : 1, faded = !!rgba && alpha !== tints!.alphas[i];
       const other = info !== infos[i] || part !== shapes[i] || !!part?.edited || faded;
       if (other) {
+        this.reshaped ||= !!part && !!shapes[i];
         if (faded) tints!.alphas[i] = alpha;
         infos[i] = info;
         shapes[i] = part;
         revisions[i] = (revisions[i] ?? 0) + 1;
-        this.reshaped ||= !!part;
         this.edits++;
       } else if (!all) {
         if (part) this.triangles += part.count / 3;

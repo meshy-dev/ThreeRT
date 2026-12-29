@@ -331,32 +331,39 @@ pub fn install(c: Ctx, native: Value) {
         }));
         o.set(c, "rayRefit", c.num(1.0));
         o.set(c, "rayWorldBatches", c.num(1.0));
-        // Copies that move together, placed by the GPU: `world/placed.rs`.
+        // Copies placed by the GPU: `world/placed.rs`.
         o.set(c, "worldPlaces", c.function(|c, _, _| Ok(args::int_val(c, crate::ray::can_place(&gpu()?.device) as i32))));
-        o.set(c, "worldRegions", c.function(|c, _, a| {
+        // (scene, batch, balls, regions): how many copies have moved. `regions` begins with their number, or `!` of it if there
+        // was no room for all.
+        o.set(c, "worldMoved", c.function(|c, _, a| {
             use crate::world::{PrimitiveId, placed::Ball};
-            let ball = std::array::from_fn(|i| num(c, a, 2 + i));
-            let known = elements::<f64>(c, arg(a, 6), TypedArrayType::Float64).ok_or("worldRegions: expected a Float64Array")?;
+            let balls = elements::<f32>(c, arg(a, 2), TypedArrayType::Float32).ok_or("worldMoved: expected a Float32Array")?;
+            let regions = elements::<f64>(c, arg(a, 3), TypedArrayType::Float64).ok_or("worldMoved: expected a Float64Array")?;
+            let [count, known @ ..] = regions else { return Err("worldMoved: no regions".into()) };
             let known = known.as_chunks_mut::<4>().0;
-            let count = (u(c, a, 7) as usize).min(known.len());
-            let mut regions: Vec<_> = known[..count].iter().map(|&[x, y, z, radius]| Ball { center: [x, y, z], radius }).collect();
-            let fits = with_world(u(c, a, 0), None, |world| {
-                let placed = world.placed();
-                Some(placed.regions(placed.batch(PrimitiveId(u(c, a, 1)))?, ball, &mut regions, known.len()))
-            }).ok_or("worldRegions: not a batch of this frame")?;
-            for (to, Ball { center: [x, y, z], radius }) in known.iter_mut().zip(&regions) {
+            let mut found: Vec<_> = known.iter().take(*count as usize).map(|&[x, y, z, radius]| Ball { center: [x, y, z], radius }).collect();
+            let (moved, fits) = with_world(u(c, a, 0), None, |world| {
+                let (placed, batch) = (world.placed(), world.placed_batch(PrimitiveId(u(c, a, 1)))?);
+                Some((placed.moved(Some(batch)), placed.regions(batch, balls.as_chunks::<4>().0, &mut found, known.len())))
+            }).ok_or("worldMoved: not a batch of this frame")?;
+            for (to, Ball { center: [x, y, z], radius }) in known.iter_mut().zip(&found) {
                 *to = [*x, *y, *z, *radius];
             }
-            let count = regions.len() as i32;
-            Ok(args::int_val(c, if fits { count } else { !count }))
+            let all = found.len() as i32;
+            *count = f64::from(if fits { all } else { !all });
+            Ok(args::int_val(c, moved as i32))
+        }));
+        o.set(c, "worldPoses", c.function(|c, _, a| {
+            let out = elements::<f32>(c, arg(a, 2), TypedArrayType::Float32).ok_or("worldPoses: expected a Float32Array")?;
+            Ok(args::int_val(c, with_world(u(c, a, 0), false, |world| world.poses(crate::world::PrimitiveId(u(c, a, 1)), out)) as i32))
         }));
         o.set(c, "worldWriteMotion", c.function(|c, _, a| {
-            let len = u(c, a, 3) as usize;
-            let rows = ids(c, arg(a, 2), len);
+            let len = u(c, a, 4) as usize;
+            let rows = ids(c, arg(a, 3), len);
             if rows.len() != len {
                 return Err("worldWriteMotion: truncated rows".into());
             }
-            with(|st| crate::ray::follow(gpu()?, st, u(c, a, 0), u(c, a, 1), &rows))?;
+            with(|st| crate::ray::follow(gpu()?, st, u(c, a, 0), u(c, a, 1), u(c, a, 2), &rows))?;
             Ok(args::undef(c))
         }));
         install_reconstruction(c, o);
