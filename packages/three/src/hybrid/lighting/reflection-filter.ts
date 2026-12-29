@@ -242,16 +242,19 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u, @builtin(loca
   var rough = -1.0;
   if (inside) { rough = textureLoad(diffuseIn,p,0).a; }
   let hasPast = params.reflectionAge >= 2.0 && params.accumulates != 0u;
-  if (hasPast && rough >= 0.0${limited ? " && rough < params.reflectionLimit" : ""}) { atomicStore(&looksAround,1u); }
-  if (workgroupUniformLoad(&looksAround) != 0u) {
+  let value = textureLoad(specularIn,p,0);
+  // The picture shows none of this for a rough surface: it has the light of the probes. But the width of a thin edge changes
+  // with every frame, so near a ray its history goes on.
+  if (hasPast && rough >= 0.0${limited ? " && rough < params.reflectionLimit" : ""}${probes ? " && (rough < 0.4 || any(value != vec4f(0)))" : ""}) { atomicStore(&looksAround,1u); }
+  let looks = workgroupUniformLoad(&looksAround) != 0u;
+  if (looks) {
     readAround(p-vec2i(local.xy),i32(index),vec2i(size),0.1*params.exposure);
     workgroupBarrier();
   }
   if (!inside) { return; }
-  let value = textureLoad(specularIn,p,0);
   // Resolve clears all four channels for unlit objects as well as sky.
   // Zero roughness alone also occurs on valid custom mirrors.
-  if (${limited ? "rough >= params.reflectionLimit || " : ""}rough < 0.0 || (rough == 0.0 && (textureLoad(depth,p,0) >= 1.0 || receiver(p).w < 0.0))) {
+  if (${probes ? "(hasPast && !looks) || " : ""}${limited ? "rough >= params.reflectionLimit || " : ""}rough < 0.0 || (rough == 0.0 && (textureLoad(depth,p,0) >= 1.0 || receiver(p).w < 0.0))) {
     textureStore(newState,p,vec4u(0));
     textureStore(specularOut,p,value);
     ${adaptive ? "textureStore(reflectionErrorOut,p,vec4u(0));" : ""}

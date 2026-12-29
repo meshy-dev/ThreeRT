@@ -1,20 +1,27 @@
 /** The signals that have a ray in every cell of a grid. */
 export interface CellSignals { shadows: boolean; indirect: boolean; reflections: boolean }
 
+/** The threads of the resolve in each direction, one for every pixel. */
+export const cellGroup = 8;
+
 /** What a pixel looks at in the ray cells around it: the surface that a cell has its rays on, and what they found. For a
- * grid of so many pixels a cell, `readCell` gets it from the textures. At half the size the workgroup reads each cell
- * once and shares it: eight by eight pixels need four by four cells and `radius` more on every side. With two of them that
- * is one for each thread. */
+ * grid of so many pixels a cell, `readCell` gets it from the textures. The workgroup reads each cell once and shares it: its
+ * pixels lie in four by four cells at half the size and in eight by eight at full size, and need `radius` more on every
+ * side. So a pixel reads one or two cells, and not all of the 25 that it looks at. Packed as the textures are, the cells of
+ * both grids fit into the 16 KB that every device has for a workgroup. */
 export function rayCellsWGSL(step: 1 | 2, { shadows, indirect, reflections }: CellSignals, lightSlots: number, radius: number) {
+  const side = cellGroup / step + 2 * radius;
   return /* wgsl */ `
 struct Cell${step} {
   position: vec3f,
   // Of the lobe, and negative without a surface.
   width: f32,
-  normal: vec3f,${shadows ? `
-  shadows: array<vec4f, LAYERS>,${lightSlots ? " lights: vec4u," : ""}` : ""}${indirect || reflections ? `
-  diffuse: vec4f,` : ""}${reflections ? `
-  specular: vec4f, lobe: vec4f,` : ""}
+  normal: vec3f,${reflections ? `
+  // What its rays for the reflections count for together.
+  sent: f32,
+  lobe: vec4f, specular: vec2u,` : ""}${indirect ? `
+  diffuse: vec2u,` : ""}${shadows ? `
+  shadows: array<u32, LAYERS>,${lightSlots ? " lights: array<u32, LAYERS>," : ""}` : ""}
 }
 fn readCell${step}(logical: vec2i, size: vec2u) -> Cell${step} {
   var cell: Cell${step};
@@ -29,15 +36,19 @@ fn readCell${step}(logical: vec2i, size: vec2u) -> Cell${step} {
   cell.width = surface.w;
   cell.normal = surface.xyz;
 ${shadows ? `
-  for (var i = 0u; i < LAYERS; i++) { cell.shadows[i] = textureLoad(raw, q / stride, i, 0); }${lightSlots ? `
-  cell.lights = lightsNow(q);` : ""}` : ""}${indirect || reflections ? `
-  cell.diffuse = textureLoad(diffuseIn, q / receiverStride, 0);` : ""}${reflections ? `
-  cell.specular = textureLoad(specularIn, q / receiverStride, 0);
+  ${lightSlots ? `let lights = lightsNow(q);
+  ` : ""}for (var i = 0u; i < LAYERS; i++) {
+    cell.shadows[i] = pack4x8unorm(textureLoad(raw, q / stride, i, 0));${lightSlots ? `
+    cell.lights[i] = lights[i];` : ""}
+  }` : ""}${indirect || reflections ? `
+  let diffuse = textureLoad(diffuseIn, q / receiverStride, 0);` : ""}${indirect ? `
+  cell.diffuse = pack(diffuse);` : ""}${reflections ? `
+  cell.sent = diffuse.a;
+  cell.specular = pack(textureLoad(specularIn, q / receiverStride, 0));
   cell.lobe = lobeAt(q, surface);` : ""}
   return cell;
 }
-${step === 2 ? `const SIDE = ${4 + 2 * radius};
-var<workgroup> cells: array<Cell2, ${(4 + 2 * radius) ** 2}>;
-var<workgroup> surfaces: atomic<u32>;` : ""}
+const SIDE${step} = ${side};
+var<workgroup> cells${step}: array<Cell${step}, ${side ** 2}>;
 `;
 }

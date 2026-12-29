@@ -1,7 +1,7 @@
 import { occlusionTaps, sparseTapsWGSL } from "./occlusion.ts";
 import { pixelsWGSL, sameSurfaceWGSL } from "../view/pixels.ts";
 import { probeLookupWGSL } from "./probes.ts";
-import { rayCellsWGSL } from "./ray-cells.ts";
+import { cellGroup, rayCellsWGSL } from "./ray-cells.ts";
 import { lightRangeWGSL } from "./reflection-filter.ts";
 import { slotsWGSL } from "../view/shadow-channels.ts";
 import type { ViewProgram } from "../view/program.ts";
@@ -12,12 +12,15 @@ export function resolveWGSL(view: ViewProgram) {
   const { grid, colored, lightSlots, diffuseRays, filterIrradiance, guide, screenProbes: probes, interleavedAO, interleavedGI } = view;
   const { reflectionDenoising: filterReflections } = view, bounce = !!view.paths;
   // Adds the shadows in a ray cell to those of the pixel. Nearly all cells have the same lights.
-  const addShadows = (near: string) => `for (var i = 0u; i < LAYERS; i++) {
-        let part = select(0.0, w, there[i] == lights[i]);
-        sums[i] += ${near}.shadows[i] * part;
+  const addShadows = (near: string) => `var alike = true;
+      for (var i = 0u; i < LAYERS; i++) {
+        let same = ${lightSlots ? `${near}.lights[i] == lights[i]` : "true"};
+        alike &= same;
+        let part = select(0.0, w, same);
+        sums[i] += unpack4x8unorm(${near}.shadows[i]) * part;
         support[i] += vec4f(part);
       }${colored ? `
-      if (all(there == lights)) {
+      if (alike) {
         for (var slot = 0u; slot < used; slot++) { colors[slot] += textureLoad(chromaIn, q / stride, slot, 0) * w; }
       }` : ""}`;
   // For those that do not: what they have of these lights is in other channels.
@@ -45,7 +48,12 @@ export function resolveWGSL(view: ViewProgram) {
     const here = signals(step);
     return here ? rayCellsWGSL(step, here, lightSlots, radius(step)) : "";
   };
-  const shares = !!signals(2);
+  const steps = ([1, 2] as const).filter(signals);
+  /** Nobody looks at the cells of such a grid where no reflection ray is in reach. */
+  const onlyReflections = (step: 1 | 2) => {
+    const { shadows, indirect } = signals(step)!;
+    return !shadows && !indirect;
+  };
 
   // Share the plane and normal tests across signals on the same grid. In a
   // mixed dispatch the raw textures use full pixel coordinates. The diffuse
@@ -58,19 +66,21 @@ export function resolveWGSL(view: ViewProgram) {
     const besides = (away: string) => step === 2 ? ` + otherSurface(${away})` : "";
     const sums = gi && !filterIrradiance;
     // Without diffuse light there is nothing to look for around a surface that has no rays.
-    const gate = spec && !gi && !!view.reflectionRoughness;
+    const seen = !gi && view.reflectionRoughness ? "reflects && rough < params.reflectionLimit" : "reflects";
+    const gate = spec && !onlyReflections(step);
     // Some drivers mix up the numbers of a structure that is copied as a whole.
-    const near = step === 2 ? "(*near)" : "near";
+    const near = "(*near)";
     return /* wgsl */ `${sums ? `
   var total = 0.0;` : ""}${mask && lightSlots ? `
   var others = 0u;` : ""}
   const radius${step} = ${radius(step)}i;
-  for (var y = -radius${step}; y <= radius${step}; y++) {
+  let place${step} = vec2i(thread.xy) / ${step}i + radius${step};
+  for (var y = -radius${step}; y <= radius${step}${onlyReflections(step) ? ` && ${seen}` : ""}; y++) {
     for (var x = -radius${step}; x <= radius${step}; x++) {
       let logical = p / ${step}i + vec2i(x,y);
       let tile = clamp(logical,vec2i(0),(vec2i(size)-1)/${step}i);
       let q = gridPixel(tile, size, ${step}i);
-      let near = ${step === 2 ? "&cells[(place.y + y) * SIDE + place.x + x]" : "readCell1(logical, size)"};
+      let near = &cells${step}[(place${step}.y + y) * SIDE${step} + place${step}.x + x];
       if (${near}.width < 0.0) { continue; }
       let plane = dot(${near}.position - surface.xyz, n) * slope;
       let similarity = dot(n, ${near}.normal);
@@ -79,25 +89,24 @@ export function resolveWGSL(view: ViewProgram) {
       let area = exp2(-0.25 * r2);
       let w = area * sameSurface(plane, similarity)${besides("deltaPixel")};${sums ? `
       total += w;` : ""}
-      ${mask ? `let there = ${lightSlots ? `${near}.lights` : "lights"};
-      ${addShadows(near)}${lightSlots ? `
-      others |= u32(any(there != lights)) << u32((y + radius${step}) * (2 * radius${step} + 1) + x + radius${step});` : ""}` : ""}
+      ${mask ? `${addShadows(near)}${lightSlots ? `
+      others |= u32(!alike) << u32((y + radius${step}) * (2 * radius${step} + 1) + x + radius${step});` : ""}` : ""}
       ${gi ? filterIrradiance ? `// A clamped border must not count one ray as multiple witnesses.
       if (all(tile == logical)) {
-        let energy = ${near}.diffuse.rgb * w;
+        let energy = halves(${near}.diffuse).rgb * w;
         let level = max(energy.x,max(energy.y,energy.z));
         brightest = select(brightest,vec4f(energy,w),level>peak);
         peak = max(peak,level);
         diffuse += vec4f(energy,w);
-      }` : `diffuse += ${near}.diffuse * w;` : ""}
-      ${spec ? `${gate ? "if (reflects) {\n      " : ""}let sample = ${near}.specular;
+      }` : `diffuse += halves(${near}.diffuse) * w;` : ""}
+      ${spec ? `${gate ? `if (${seen}) {\n      ` : ""}let sample = halves(${near}.specular);
       let gap = rough - ${near}.lobe.w;
       ${guide ? `// Limit cross-edge reuse by either normal, without counting a smooth geometric normal twice.
       let alignment = min(similarity, dot(centerLobe.xyz, ${near}.lobe.xyz));` : ""}
       let share = area * sameSurface(plane, ${guide ? "alignment" : "similarity"}) * exp2(-sharp * r2 - 32.0 * gap * gap)${besides("deltaPixel")};
-      let ws = ${near}.diffuse.a * share;
+      let ws = ${near}.sent * share;
 ${filterReflections ? `      // A ray that was sent to a lamp is bright and counts for little, so it is no outlier. What it adds is compressed.
-      specular += vec4f(compressLight(sample.rgb * ${near}.diffuse.a, compression) * share, sample.w * ws);
+      specular += vec4f(compressLight(sample.rgb * ${near}.sent, compression) * share, sample.w * ws);
       shares += share;` : "      specular += sample * ws;"}
       specWeight += ws;
       hitWeight += select(0.0,ws,sample.w > 0.0);${gate ? "\n      }" : ""}` : ""}
@@ -137,21 +146,30 @@ fn otherSurface(away: vec2f) -> f32 {
   return OTHER_SURFACE * near.x * near.y;
 }
 ${cells(1)}${cells(2)}
-@compute @workgroup_size(8, 8)
-fn resolve(@builtin(global_invocation_id) id: vec3u${shares ? `, @builtin(workgroup_id) group: vec3u,
-    @builtin(local_invocation_id) thread: vec3u, @builtin(local_invocation_index) index: u32` : ""}) {
+var<workgroup> surfaces: atomic<u32>;${bounce ? `
+var<workgroup> mirrored: atomic<u32>;` : ""}
+@compute @workgroup_size(${cellGroup}, ${cellGroup})
+fn resolve(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u,
+    @builtin(local_invocation_id) thread: vec3u, @builtin(local_invocation_index) index: u32) {
   let size = textureDimensions(depth);
-  let p = vec2i(id.xy);${shares ? `
-  // A group in the sky reads none.
-  if (all(id.xy < size)) { if (textureLoad(depth, p, 0) < 1.0) { atomicStore(&surfaces, 1u); } }
-  if (workgroupUniformLoad(&surfaces) != 0u) {
-    if (index < u32(SIDE * SIDE)) { cells[index] = readCell2(vec2i(group.xy * 4u) + vec2i(i32(index) % SIDE, i32(index) / SIDE) - ${radius(2)}, size); }
-    workgroupBarrier();
+  let p = vec2i(id.xy);
+  let z = select(1.0, textureLoad(depth, p, 0), all(id.xy < size));
+  let geometry = receiver(p);
+  let empty = z >= 1.0 || geometry.w < 0.0;${bounce ? `
+  let centerLobe = lobeAt(p, geometry);
+  let rough = centerLobe.w;` : ""}
+  // A group in the sky reads no cells.
+  if (!empty) { atomicStore(&surfaces, 1u); }
+  if (workgroupUniformLoad(&surfaces) != 0u) {${steps.map(step => `
+    for (var i = i32(index); i < SIDE${step} * SIDE${step}; i += ${cellGroup ** 2}) {
+      cells${step}[i] = readCell${step}(vec2i(group.xy * ${cellGroup / step}u) + vec2i(i % SIDE${step}, i / SIDE${step}) - ${radius(step)}, size);${signals(step)!.reflections ? `
+      if (cells${step}[i].sent > 0.0) { atomicStore(&mirrored, 1u); }` : ""}
+    }`).join("")}
   }
-  let place = vec2i(thread.xy / 2u) + ${radius(2)};` : ""}
+  ${bounce ? `// Rough surfaces with the light of the probes send no rays. Where no ray is in reach of the group, there is nothing to add up.
+  let reflects = workgroupUniformLoad(&mirrored) != 0u;` : "workgroupBarrier();"}
   if (any(id.xy >= size)) { return; }
-  let z = textureLoad(depth, p, 0);
-  if (z >= 1.0 || receiver(p).w < 0.0) {
+  if (empty) {
     for (var i = 0u; i < textureNumLayers(visibility); i++) { textureStore(visibility, p, i, vec4f(1.0)); }
     ${colored ? "for (var i = 0u; i < SLOTS; i++) { textureStore(chroma,p,i,vec4f(1)); }" : ""}
     ${bounce ? `
@@ -160,7 +178,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u${shares ? `, @builtin(workgr
     return;
   }
   let surface = unproject(p, size, z);
-  let n = normalize(receiver(p).xyz);
+  let n = normalize(geometry.xyz);
   let slope = f32(size.y) / max(0.001, surface.w);
   let lights = lightsNow(p);
   var sums: array<vec4f, LAYERS>;
@@ -176,10 +194,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u${shares ? `, @builtin(workgr
   var specWeight = 0.0;${filterReflections ? "\n  var shares = 0.0;" : ""}
   var hitWeight = 0.0;
   // A smooth mirror should retain narrow lines and contact detail. Broader
-  // lobes need the larger footprint used for diffuse illumination.
-  let centerLobe = lobeAt(p, receiver(p));
-  let rough = centerLobe.w;${view.reflectionRoughness ? `
-  let reflects = rough < params.reflectionLimit;` : ""}${filterReflections ? `
+  // lobes need the larger footprint used for diffuse illumination.${filterReflections ? `
   // This estimate enters the history, so keep nearly all of its light. A
   // mirror has no noise to hold back.
   let compression = 0.1 * params.exposure * smoothstep(MIRROR_WIDTH,0.16,rough);` : ""}

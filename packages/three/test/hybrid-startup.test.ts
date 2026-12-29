@@ -120,15 +120,19 @@ test("transparent surfaces dim the light, and color it where Three's shadows hav
   assert.match(visibility("color"), /select\(through, .*chroma/s);
 });
 
-test("the workgroup shares the ray cells of a grid at half the size, and only those", () => {
+test("the workgroup reads each ray cell once, and leaves out reflections where no ray is in its reach", () => {
   const resolve = (options: HybridOptions) => shadersOf({
-    motion: true, paths: () => "", grid: planRayGrid({ diffuseSamples: 1, reflectionSamples: 1, ...options }),
-  }).resolve;
+    motion: true, paths: () => "", grid: planRayGrid({ diffuseSamples: 1, reflectionSamples: 1, ...options }), screenProbes: true, diffuseRays: false,
+  }).resolve!;
   const half = resolve({ rayScale: 0.5 }), full = resolve({}), mixed = resolve({ rayScale: 0.5, shadowRayScale: 1 });
-  assert.match(half, /var<workgroup> cells: array<Cell2, 64>/);
+  assert.match(half, /var<workgroup> cells2: array<Cell2, 64>/);
+  assert.match(full, /var<workgroup> cells1: array<Cell1, 144>/);
   assert.doesNotMatch(half, /readCell1/);
-  assert.doesNotMatch(full, /workgroup> cells|workgroupBarrier|readCell2/);
-  for (const name of ["readCell1", "readCell2", "workgroupBarrier"]) assert.ok(mixed.includes(name));
+  assert.doesNotMatch(full, /readCell2/);
+  // Only the grid of the reflections says whether there are any. The loop over the shadows goes on without them.
+  assert.ok(mixed.includes("if (cells2[i].sent > 0.0)") && !mixed.includes("cells1[i].sent"));
+  assert.match(mixed, /y <= radius1; y\+\+/);
+  assert.match(mixed, /y <= radius2 && reflects; y\+\+/);
 });
 
 test("the pass that visits every cell counts the receivers, whichever effect has the finest grid", () => {

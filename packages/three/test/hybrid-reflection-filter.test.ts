@@ -199,6 +199,6 @@ test("the noise of a reflection is measured between pixels with rays of their ow
 test("a bright ray with a small weight is no outlier", () => {
   const shaders = Object.values(shadersOf({ paths: () => "// test", motion: true, reflectionDenoising: true }));
   // The mean of the light that the rays add, and not of what they see.
-  assert.ok(shaders.some(text => /compressLight\(sample\.rgb \* \w+\.diffuse\.a, compression\)/.test(text)));
+  assert.ok(shaders.some(text => /compressLight\(sample\.rgb \* \(\*near\)\.sent, compression\)/.test(text)));
   assert.ok(!shaders.some(text => text.includes("compressLight(sample.rgb,")));
 });
