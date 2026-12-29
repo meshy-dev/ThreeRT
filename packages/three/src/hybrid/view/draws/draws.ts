@@ -19,7 +19,7 @@ import { CopiesInView } from "./copies.ts";
 import { CoveredTriangles } from "./covered.ts";
 import { EarlyDraws, SpareTime } from "./early.ts";
 import type { Shown, TriangleList } from "./list.ts";
-import { GuidePipeline, MeshletTables, MeshletView, meshletPipeline, type Guide, type MeshletVelocity, type Select } from "./meshlet.ts";
+import { GuidePipeline, MeshletTables, MeshletView, meshletPipeline, type Guide, type MeshletVelocity, type Select, type Slot } from "./meshlet.ts";
 import { RetainedPrepass, rigidReceiver } from "./retained-prepass.ts";
 import { VisibleTriangles } from "./visible.ts";
 
@@ -81,7 +81,7 @@ export class MeshDraws {
   }
 
   /** The batch that a draw of this frame stands for. */
-  batch(object: THREE.Object3D) { return this.batches?.batch(object); }
+  batch(object: THREE.Object3D): Slot | undefined { return this.batches?.batch(object); }
   get batched() { return !!this.batches; }
   /** The batches have left out an opaque mesh. */
   get mixed() { return this.batched && this.guides.mixed; }

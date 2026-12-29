@@ -77,7 +77,7 @@ function instanceSlot(material: THREE.NodeMaterial) {
   return index;
 }
 
-type Slot = { batch: Batch; source: THREE.Material; index?: THREE.Node<"uint">; row?: THREE.Node<"float">; surface?: THREE.Node<"float"> };
+export type Slot = { batch: Batch; source: THREE.Material; index?: THREE.Node<"uint">; row?: THREE.Node<"float">; surface?: THREE.Node<"float"> };
 type Pose = { submission: number; offset: number; frame: number;
   /** Both may have room for more than there is: a crowd is another number in every frame. `had`: how many `last` has. */
   current: Float32Array; last?: Float32Array; had: number;
