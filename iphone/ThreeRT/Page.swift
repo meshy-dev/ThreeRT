@@ -370,9 +370,9 @@ final class HUDView: WKWebView {
     override var safeAreaInsets: UIEdgeInsets { .zero }
 }
 
-/// Pictures and fonts of the HUD in an app that carries its game: a web view asks for https addresses itself, and nobody
-/// answers at this one. So the HUD's document is in another scheme, and what the page names from its own place is found
-/// there too.
+/// Style sheets, pictures and fonts of the HUD in an app that carries its game: a web view asks for https addresses
+/// itself, and nobody answers at this one. So the HUD's document is in another scheme, and what the page names from its
+/// own place is found there too.
 final class CarriedFiles: NSObject, WKURLSchemeHandler {
     static let scheme = "threert-game"
     private let resources: Resources
@@ -777,8 +777,9 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             web.navigationDelegate = self
             view.hud = web
             let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            let files = "https: \(CarriedFiles.scheme):"
             let html = "<html><head><meta name='viewport' content='width=960,user-scalable=no'>"
-                + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src https: \(CarriedFiles.scheme): data: blob:; style-src 'unsafe-inline' https:; font-src https: \(CarriedFiles.scheme): data:; script-src 'nonce-\(nonce)'; base-uri 'none'\">"
+                + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src \(files) data: blob:; style-src 'unsafe-inline' \(files); font-src \(files) data:; script-src 'nonce-\(nonce)'; base-uri 'none'\">"
                 + "<style>html,body{margin:0;background:transparent}</style>"
                 + "</head><body><script nonce='\(nonce)'>\(hud)</script></body></html>"
             HUDView.rules(for: launch.scope) { rules in
