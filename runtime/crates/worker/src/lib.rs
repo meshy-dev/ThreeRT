@@ -24,8 +24,9 @@ pub struct Host {
     pub install: Box<dyn Fn(Ctx, Value, Value) + Send + Sync>,
 }
 
-/// As much as the main thread of a program has: what recurses there does so here.
-const STACK: usize = 8 << 20;
+/// As much as JavaScriptCore uses of a stack (`maxPerThreadStackUsage`). With more, scripts recurse no deeper, and on Windows
+/// the engine touches every page of it each time that a script calls the host or the host a script.
+const STACK: usize = 5 << 20;
 
 /// What goes from one engine to another.
 struct Message {
