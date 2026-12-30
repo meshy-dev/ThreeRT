@@ -197,8 +197,6 @@ export async function watchPackage(project: string, m: AppManifest, out: string,
   const report: Plugin = {
     name: "threert-report",
     setup(b) {
-      // (A style that the code no longer imports would stay.)
-      b.onStart(() => rmSync(join(out, "game.css"), { force: true }));
       b.onEnd(result => {
         if (result.errors.length) return changed(formatErrors({ errors: result.errors }));
         try { describe(project, m, out, result); changed(); }

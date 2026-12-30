@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { validateManifest, loadManifest, shellConfig } from "../src/manifest.ts";
 import { manifestToCatalogGame } from "../../android/catalog/manifest.ts";
 import { bundle } from "../src/bundle.ts";
@@ -407,6 +409,37 @@ test("the dev server's package follows the code and the page", async () => {
     await ctx.rebuild().catch(() => {});
     assert.match(said.at(-1)!, /main\.ts:1/);
   } finally { await ctx.dispose(); }
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("the dev loop starts the game again when it can be built, and only then", { timeout: 60000 }, async () => {
+  const root = project({ "src/main.ts": 'console.log("one");\n', "page.html": "<p>a</p>", "assets/a.json": "1" }, { html: "page.html", assets: "assets" });
+  // A device that says when a game is started on it.
+  const code = `
+    const [{ dev }, { loadManifest }] = await Promise.all([import(${JSON.stringify(new URL("../src/dev.ts", import.meta.url).href)}), import(${JSON.stringify(new URL("../src/manifest.ts", import.meta.url).href)})]);
+    const root = process.argv[1], none = () => {};
+    await dev(root, loadManifest(root), { label: "Android", WATTS: 10, paged: () => true, device: () => "one", build: async () => "app", install: none, installed: () => true,
+      forward: () => "", unforward: none, launch: () => console.log("STARTED"), logs: none, stopLogs: none }, { port: 0 });`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", code, root], { stdio: ["ignore", "pipe", "pipe"] });
+  let said = "";
+  for (const from of [child.stdout, child.stderr]) from.on("data", (text: Buffer) => { said += text; });
+  const starts = () => said.split("STARTED").length - 1;
+  const until = async (done: () => boolean) => { while (!done()) { assert.equal(child.exitCode, null, said); await new Promise(go => setTimeout(go, 20)); } };
+  try {
+    await until(() => starts() === 1 && said.includes("Save a file to reload"));
+    writeFileSync(join(root, "assets/a.json"), "2");
+    await until(() => starts() === 2);
+    writeFileSync(join(root, "src/main.ts"), "console.log(;\n");
+    await until(() => said.includes("does not build"));
+    writeFileSync(join(root, "assets/a.json"), "3");
+    await new Promise(go => setTimeout(go, 600));
+    assert.equal(starts(), 2, "there is no script to start with");
+    writeFileSync(join(root, "src/main.ts"), 'console.log("two");\n');
+    await until(() => starts() === 3);
+  } finally {
+    child.kill();
+    await once(child, "exit");
+  }
   rmSync(root, { recursive: true, force: true });
 });
 

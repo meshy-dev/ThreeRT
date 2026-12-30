@@ -111,17 +111,20 @@ export async function dev(project: string, m: AppManifest, target: Target, opts:
   console.log(`Serving ${relative(process.cwd(), project) || "."} at http://127.0.0.1:${opts.port}`);
   const logs = target.logs(id);
 
-  let timer: NodeJS.Timeout | undefined, launches = 0;
+  let timer: NodeJS.Timeout | undefined, launches = 0, builds = false;
   const reload = (why: string) => {
     clearTimeout(timer);
+    // A build that failed leaves no script to start with. The game that runs goes on.
+    if (!builds) return;
     timer = setTimeout(() => {
       console.log(launches++ ? `\n${why}: reloading ${m.name}` : `Starting ${m.name}`);
       try { target.launch(id, m, url); } catch (e) { console.error(`  could not launch: ${(e as Error).message}`); }
     }, 120);
   };
   const ctx = await (paged ? watchPackage : watch)(project, m, out, error => {
+    builds = !error;
     if (error) console.error(`\nThe game does not build:\n${error}\n(waiting for the next save)`);
-    else reload("Code changed");
+    reload("Code changed");
   });
   // (A build that fails has said so above.)
   const page = paged && m.html ? watchFiles(resolve(project, m.html), () => { ctx.rebuild().catch(() => {}); }) : undefined;
