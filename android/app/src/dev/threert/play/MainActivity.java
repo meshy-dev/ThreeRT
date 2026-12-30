@@ -251,7 +251,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         root.removeAllViews();
         notice=null;
     }
-    /** Reads the packaged game's script (from the APK or the dev server) and starts it. */
+    /** Reads the packaged game's script, or its package's plan, from the APK or the dev server, and starts it. */
     private void startApp(){
         JSONObject game=find("app");
         selected="app";
@@ -259,20 +259,15 @@ public final class MainActivity extends Activity implements Menu.Host {
         String dev=development()?getIntent().getStringExtra("dev"):null;
         devServer=dev;
         clean();
-        // A hybrid game brings its package, and starts like a project's (PackageFiles).
-        if(game.optBoolean("packaged")){
-            try{
-                byte[] raw=bytes(getAssets().open("app/files.json"),16<<20);
-                launch(Projects.opened(game,parse(new String(raw,java.nio.charset.StandardCharsets.UTF_8)),raw,java.net.URI.create(PackageFiles.BUNDLED)),false,null);
-            }catch(Exception e){problem("This app has no game: "+e.getMessage());}
-            return;
-        }
+        // A game with a page brings its package, and starts like a project's.
+        boolean packaged=game.optBoolean("packaged");
         new Thread(()->{
             try{
-                byte[] code=BundledFiles.script(getAssets(),dev);
-                runOnUiThread(()->{if(!stopped)launch(find("app"),false,code);});
+                byte[] raw=BundledFiles.first(getAssets(),dev,packaged?"files.json":"game.js");
+                JSONObject opened=!packaged?game:Projects.opened(game,parse(new String(raw,java.nio.charset.StandardCharsets.UTF_8)),raw,java.net.URI.create(PackageFiles.BUNDLED));
+                runOnUiThread(()->{if(!stopped)launch(opened,false,packaged?null:raw);});
             }catch(Exception e){
-                runOnUiThread(()->problem(dev==null?"This app has no game script: "+e.getMessage():"No game from the dev server at "+dev+": "+e.getMessage()));
+                runOnUiThread(()->problem(dev==null?"This app has no game: "+e.getMessage():"No game from the dev server at "+dev+": "+e.getMessage()));
             }
         },"ThreeRT-app").start();
     }
@@ -372,7 +367,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         String preset=direct&&development()?getIntent().getStringExtra("trial"):null;
         GraphicsMode mode=GraphicsMode.baseline(baseline);
         if(!direct||(!bench&&baseline==null&&preset==null))mode=GraphicsMode.restore(quality);
-        boolean adaptive=!pkg&&mode!=null&&backend.equals("native")&&(game.has("entry")||appMode||code!=null)&&tune.equals("handheld");
+        boolean adaptive=mode!=null&&backend.equals("native")&&(game.has("entry")||appMode||code!=null)&&tune.equals("handheld");
         boolean generic="generic".equals(baseline);
         if(adaptive){
             JSONObject graphics=generic?null:game.optJSONObject("graphics");
