@@ -49,8 +49,8 @@ channel settings and exceptions. Notes on single parts:
 - **Rate.** Contexts run at 48 kHz, on macOS at the device's rate. The `sampleRate` and `latencyHint` options are not
   applied. `AudioBuffer`s can have any rate.
 - **`decodeAudioData`** decodes on a worker thread and resamples to the context's rate. WAV, MP3, Ogg Vorbis, FLAC, AAC
-  and ALAC (M4A) are read everywhere. macOS also reads what Core Audio does, and Android what MediaCodec does. Failures
-  reject with `EncodingError`, a detached buffer with `DataCloneError`.
+  and ALAC (M4A) are read everywhere. macOS and iOS also read what Core Audio does, and Android what MediaCodec does.
+  Failures reject with `EncodingError`, a detached buffer with `DataCloneError`.
 - **AudioBuffer data** is copied when a node takes it: a source at `start()`, a convolver when `buffer` is set. It is
   copied again only if it may have changed: `getChannelData` and `copyToChannel` mark it changed. Writes through an
   array from `getChannelData` after a `start()` are not heard unless the page calls `getChannelData` again. Decoded
@@ -100,7 +100,7 @@ A broken rule of the specification is found on the main thread before it reaches
 ## Not there yet
 
 `AudioWorklet`, `ScriptProcessorNode`, `OfflineAudioContext`, media stream nodes, more than two output channels, WebM and
-Opus where neither Core Audio (macOS) nor MediaCodec (Android) reads them, and output on Linux.
+Opus where neither Core Audio (macOS, iOS) nor MediaCodec (Android) reads them, and output on Linux.
 
 ## For a host
 

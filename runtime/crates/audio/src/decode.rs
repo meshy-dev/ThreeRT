@@ -1,9 +1,9 @@
 //! `decodeAudioData`: encoded bytes → an AudioBuffer at the contexts' rate. Runs on a worker thread.
 //!
 //! WAV (PCM 8/16/24/32-bit and 32/64-bit float, plain or WAVE_FORMAT_EXTENSIBLE) is parsed here. Everything else goes
-//! to the system's decoder where there is one that reads from memory (Core Audio on a Mac, MediaCodec on Android) and
-//! to Symphonia (MP3, Ogg Vorbis, FLAC, AAC and ALAC in MP4): on a Mac Core Audio is asked first, on Android only for
-//! what it does better. The result is brought to the contexts' rate with `resample`.
+//! to the system's decoder where there is one that reads from memory (Core Audio on macOS and iOS, MediaCodec on
+//! Android) and to Symphonia (MP3, Ogg Vorbis, FLAC, AAC and ALAC in MP4): Core Audio is asked first, MediaCodec only
+//! for what it does better. The result is brought to the contexts' rate with `resample`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -17,7 +17,7 @@ pub const MAX_CHANNELS: usize = 32;
 /// The most samples one file may decode to (256 MiB).
 const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 /// The platform has a decoder of its own, which reads more than the library does.
-pub const SYSTEM: bool = cfg!(any(target_os = "macos", target_os = "android"));
+pub const SYSTEM: bool = cfg!(any(target_os = "macos", target_os = "ios", target_os = "android"));
 
 /// Sample rate and one plane per channel.
 type Planes = (f64, Vec<Vec<f32>>);
@@ -38,7 +38,7 @@ pub fn decode(bytes: &Arc<[u8]>, rate: f64) -> Result<AudioBuffer, String> {
 
 /// The whole of a file at its own rate, by whichever decoder of this platform reads it.
 pub fn decode_planes(bytes: &Arc<[u8]>) -> Result<Planes, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     return match wav(bytes) {
         Some(Ok(planes)) => Ok(planes),
         Some(Err(e)) => coreaudio::decode(bytes).map_err(|_| e),
@@ -50,7 +50,7 @@ pub fn decode_planes(bytes: &Arc<[u8]>) -> Result<Planes, String> {
         None if prefers_mediacodec(bytes) => mediacodec::decode(bytes),
         None => compressed(bytes.clone()).or_else(|first| mediacodec::decode(bytes).map_err(|_| first)),
     };
-    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     wav(bytes).unwrap_or_else(|| compressed(bytes.clone()))
 }
 
@@ -189,7 +189,7 @@ impl Wav {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod coreaudio {
     //! AudioToolbox decoding from memory.
     use std::ffi::c_void;
@@ -792,7 +792,7 @@ mod tests {
     }
 
     /// AIFF (big-endian PCM) and a WAV forced through AudioToolbox, from memory.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn coreaudio_from_memory() {
         let x = tone(4800, 440.0, 48000.0);
