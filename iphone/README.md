@@ -87,8 +87,8 @@ It is a usual Xcode project (`.threert/iphone/<Name>.xcodeproj`, made anew by ea
   as well, and a library that has a second version without it loads that.
 - **A ray traced game** does not run in the simulator. Play its desktop build on the Mac instead, with
   `THREERT_WASM=<project>/threert-wasm JSC_useWasmSIMD=0` in the environment.
-- **What the compiled game cannot do:** `eval` and `new Function`, page workers, PocketJS interfaces, and running twice in
-  a process. After a failure the app asks to be opened again.
+- **What the compiled game cannot do:** `eval` and `new Function`, `Worker` (so no three.js loader for DRACO or KTX2), PocketJS
+  interfaces, and running twice in a process. After a failure the app asks to be opened again.
 - **Files.** The asset folder is in the app and is read from there. What only a stronger device
   reads stays out: `"needs": { "scene/whole*.bin": { "watts": 20 } }` in `threert.json`.
 - **Ray tracing** needs an iPhone 15 Pro, an iPhone 16 or later, or an iPad with M3 or later. Elsewhere three.js draws the
