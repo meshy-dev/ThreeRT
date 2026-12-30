@@ -15,6 +15,8 @@ declare const __THREERT_WORKER_RUNTIME__: string | undefined;
 export interface Told { message: string; filename: string; lineno: number; colno: number }
 
 const { sys } = __native;
+/** What the host has said of the page. The player of an app takes it away before the game begins (android/runtime/player.ts). */
+const boot = __boot;
 
 /** A request of a worker: as `__native.net.fetch` takes it. */
 export type Asked = [id: number, method: string, url: string, headers: string[], body: unknown];
@@ -73,11 +75,11 @@ export class Worker extends EventTarget {
       sys.log("error", `Worker ${url.href}: ${why}`);
       fire(this, new Event("error"));
     };
-    const boot = JSON.stringify({ ...__boot, visit: undefined, url: url.href, worker: String(name) });
+    const own = JSON.stringify({ ...boot, visit: undefined, url: url.href, worker: String(name) });
     files ??= JSON.stringify(sys.files ?? {});
     try {
       this.id = __native.workers!.start(typeof __THREERT_WORKER_RUNTIME__ === "string" ? __THREERT_WORKER_RUNTIME__ : null,
-        `${boot.slice(0, -1)},"files":${files}}`, (text, buffers) => {
+        `${own.slice(0, -1)},"files":${files}}`, (text, buffers) => {
           if (text === undefined) this.ended(); else this.line.hear(text, buffers!);
         });
     } catch (e) { setTimeout(() => failed(e), 0); return; }

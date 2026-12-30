@@ -76,6 +76,8 @@ async function run(script: string, files: Record<string, string> = {}, shell?: {
     return thread;
   };
   const page = start(bundle, { url: "http://localhost/game/", width: 1, height: 1, dpr: 1 });
+  // The player of an app takes this away before the game begins (android/runtime/player.ts).
+  delete page.g.__boot;
   page.g.wait = () => new Promise(done => { let left = 6; const turn = () => left-- ? page.g.setTimeout(turn, 0) : done(undefined); turn(); });
   runInContext(`const made = source => new Worker(URL.createObjectURL(new Blob([source]))), next = w => new Promise(r => w.onmessage = e => r(e.data));
     (async () => { ${script} })().catch(e => say("broken " + e.stack))`, page.g);
