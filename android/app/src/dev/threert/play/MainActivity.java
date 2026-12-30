@@ -105,18 +105,17 @@ public final class MainActivity extends Activity implements Menu.Host {
         };
         window.setBackgroundColor(0xff101218);
         window.addView(root,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+        baseCatalog=parse(text(this,"catalog.json"));
+        appMode=baseCatalog.optBoolean("app");
         reports=new Reports(this);
-        menu=new Menu(this,this,reports);
+        menu=new Menu(this,this,reports,appMode);
         menu.intent(getIntent());
         cursor=menu.cursorLayer();
         window.addView(cursor,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
         window.addView(menu.overlayLayer(),new FrameLayout.LayoutParams(-1,-1));
         setContentView(window);
         projects=new Projects(this);
-        baseCatalog=parse(text(this,"catalog.json"));
-        appMode=baseCatalog.optBoolean("app");
         catalog=appMode?baseCatalog:projects.merge(baseCatalog);
-        menu.app=appMode;
         // A packaged game's window is its splash colour from launch (build.ts --app).
         if(appMode)window.setBackgroundColor(Splash.background(find("app")));
         menu.catalog(catalog);
