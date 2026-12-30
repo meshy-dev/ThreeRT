@@ -157,6 +157,8 @@ export function installActions(doc: any, classes: Map<string, { prototype: any }
       }
     },
     keyed(e) {
+      // As in browsers: only a person's key does something. One from a script is an event and nothing more.
+      if (!e.isTrusted) return;
       // (A listener may have moved the focus. What the key does is done where it is now.)
       const at = focused(), el = at && gone(at) ? null : at, done = e.defaultPrevented || e.isComposing || e.keyCode === 229;
       if (e.type === "keyup") {

@@ -75,8 +75,10 @@ test("only what a script sends itself is not trusted", () => {
   assert.deepEqual(told(), ["b click false", "b click false", "c click false", "c input true", "c change true", "s click false", "f submit true"]);
   run("$('b').focus()"); key("Enter"); run("$('i').focus()"); key("Enter"); run("$('u').focus()"); key("Enter");
   assert.deepEqual(told(), ["b focus true", "b keydown true", "b click true", "i focus true", "i keydown true", "s click true", "f submit true", "u focus true", "u keydown true", "u click true", "e toggle true"]);
+  run("$('b').focus()"); key("Enter", false); key(" ", false);
+  assert.deepEqual(told(), ["b focus true", "b keydown false", "b keydown false"], "a key that a script sent does nothing");
   run("$('f').requestSubmit(); $('f').reset(); $('d').show(); $('d').close(); history.pushState(1, ''); history.back(); new AbortController().abort()");
-  assert.deepEqual(told(), ["f submit true", "f reset true", "d focus true", "u focus true", "d close true", "d toggle true", "window popstate true"]);
+  assert.deepEqual(told(), ["f submit true", "f reset true", "d focus true", "b focus true", "d close true", "d toggle true", "window popstate true"]);
 });
 
 test("an event that a script sends again is its own, and one on its way cannot be sent", () => {
