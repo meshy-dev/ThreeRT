@@ -161,7 +161,7 @@ Listen for `pointerlockchange` to show or hide a menu. `document.exitPointerLock
 
 ### Workers
 
-`Worker` is that of a browser: a script on a thread of its own. Nothing is declared, and the game's code stays as it is. It is the same on the desktop, on Android and on iOS, but for a ray traced game that is [compiled for an iPhone](../iphone/README.md#one-game-as-its-own-app): that has none.
+`Worker` is that of a browser: a script on a thread of its own. Nothing is declared, and the game's code stays as it is. It is the same on the desktop, on Android and on iOS, but for a game that is [compiled for an iPhone](../iphone/README.md#one-game-as-its-own-app), as one with a page or ray tracing is: that has none.
 
 ```ts
 const solver = new Worker(new URL("./solver.ts", import.meta.url), { type: "module" });
