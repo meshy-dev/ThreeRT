@@ -55,6 +55,7 @@ struct Page {
 
 impl Page {
     /// `visit`: what the page before it in this window returned as it went.
+    #[cfg_attr(not(feature = "hybrid"), allow(unused_variables))]
     fn open(o: &Opts, code: &Code, size: (f64, f64), dpr: f64, visit: Option<&str>) -> Self {
         WAKE_AT.with(|w| w.set(f64::INFINITY));
         WANT_FRAME.with(|w| w.set(false));
@@ -85,6 +86,7 @@ impl Page {
         threert_audio::install(c, native);
         #[cfg(feature = "net")]
         net::install(c, native);
+        #[cfg(feature = "hybrid")]
         worker::install(c, native, Arc::new(worker_host(o, code)));
         webgpu::install(c, native);
         #[cfg(feature = "hybrid")]
@@ -123,16 +125,15 @@ impl Page {
 }
 
 /// What a page's workers have of this host: all but what is drawn, heard or pressed, and what the page alone keeps.
-#[cfg_attr(not(feature = "hybrid"), allow(unused_variables))]
+#[cfg(feature = "hybrid")]
+#[cfg_attr(not(feature = "net"), allow(unused_variables))]
 fn worker_host(o: &Opts, code: &Code) -> worker::Host {
-    #[cfg(feature = "hybrid")]
     let script = o.script.clone();
     worker::Host {
         runtime: code.runtime.clone(),
         install: Box::new(move |c, native, sys| {
             install_log(c, sys);
             system::install(c, sys);
-            #[cfg(feature = "hybrid")]
             window::install_assets(c, sys, &script);
             #[cfg(feature = "net")]
             net::install(c, native);

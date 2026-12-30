@@ -19,7 +19,7 @@ net = ["dep:net"]
 fsr = ["hybrid", "threert-webgpu/fsr"]
 dlss = ["hybrid", "threert-webgpu/dlss"]
 oidn = ["hybrid", "threert-webgpu/oidn"]
-hybrid = ["dep:saves", "threert-webgpu/ray-query", "threert-webgpu/native-raster", "dep:winit", "dep:gilrs", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
+hybrid = ["dep:saves", "dep:worker", "threert-webgpu/ray-query", "threert-webgpu/native-raster", "dep:winit", "dep:gilrs", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
 v8 = ["threert-webgpu/v8"]
 tsn = ["threert-webgpu/tsn"]
 
@@ -31,7 +31,7 @@ canvas2d.workspace = true
 threert-audio = { path = "../../runtime/crates/audio", optional = true }
 net = { package = "threert-net", path = "../../runtime/crates/net", features = ["transport"], optional = true }
 system = { package = "threert-system", path = "../../runtime/crates/system" }
-worker = { package = "threert-worker", path = "../../runtime/crates/worker" }
+worker = { package = "threert-worker", path = "../../runtime/crates/worker", optional = true }
 saves = { package = "threert-saves", path = "../../runtime/crates/saves", optional = true }
 threert-webgpu = { path = "..", default-features = false }
 wgpu.workspace = true
