@@ -1,9 +1,9 @@
 // Read the shortlist back from the device. Repeated fixtures put many of the
 // brightest regions on one compute lane, where a partial reduction drops them.
 import * as T from "three/webgpu";
-import { EmitterFeedback, type EmitterShape } from "../../packages/three/src/hybrid/lights/emitter-feedback.ts";
+import { EmitterFeedback, type EmitterShape } from "../../packages/three/src/hybrid/passes/reflections/emitter-feedback.ts";
 import { RenderGraph } from "../../packages/three/src/hybrid/graph/graph.ts";
-import { ViewParams, emitterCapacity } from "../../packages/three/src/hybrid/view/view.ts";
+import { ViewParams, emitterCapacity } from "../../packages/three/src/hybrid/shared/view.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __native: { sys: { exit(code: number): void } };
@@ -46,10 +46,10 @@ async function main() {
       const { buffer } = feedback;
       if (!buffer) throw Error("missing feedback");
       if (scores) device.queue.writeBuffer(buffer, buffer.size - scores.byteLength, scores);
-      const encoder = device.createCommandEncoder();
       graph.beginRecording(recording++);
       feedback.record(graph, false);
-      graph.endRecordingAndExecute(encoder);
+      graph.endRecordingAndExecute();
+      const encoder = device.createCommandEncoder();
       const pass = encoder.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, device.createBindGroup({

@@ -1,14 +1,14 @@
 import { planRayGrid } from "../src/hybrid/settings/options.ts";
-import type { ViewProgram } from "../src/hybrid/view/program.ts";
-import { planSignals } from "../src/hybrid/view/signals.ts";
-import { viewShaders } from "../src/hybrid/view-shaders.ts";
+import type { ViewProgram } from "../src/hybrid/shared/program.ts";
+import { planSignals } from "../src/hybrid/shared/signals.ts";
+import { viewShaders } from "../src/hybrid/passes/shaders.ts";
 
 /** A view with shadows and nothing else. */
 export const shadowView: ViewProgram = {
   denoiser: "spatial", sampling: "sobol", radianceCache: false, screenProbes: false, diffuseRays: true, filterIrradiance: false, reflectionDenoising: false, emitterFeedback: false,
   materialBinning: false, guide: false, thinReflections: false, lightVolume: false, volumetricFog: false,
   colored: false, shadowTint: "none", lightSlots: 0, origins: false, deformed: false, occlusion: false, stillOcclusion: false, interleavedAO: false,
-  interleavedGI: false, cutoutPass: false, solidReflections: false, library: "", oneSided: true, radianceLibrary: "", grid: planRayGrid({}), probeSpacing: 16,
+  interleavedGI: false, cutoutPass: false, solidReflections: false, library: "", radianceLibrary: "", grid: planRayGrid({}), probeSpacing: 16,
   signals: { shadows: { source: "0 slots", denoiser: "spatial" } }, bounces: 1, motion: false, coverage: "",
 };
 

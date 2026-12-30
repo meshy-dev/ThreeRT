@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as d from "typegpu/data";
-import { array, f32, mat3x3f, mat4x4f, struct, Struct, u32, vec2f, vec2u, vec3f, vec4f, vec4u, type Type } from "../src/hybrid/graph/struct.ts";
-import * as table from "../src/hybrid/lights/light-table.ts";
-import * as light from "../src/hybrid/view/light.ts";
-import * as view from "../src/hybrid/view/view.ts";
+import { array, f32, mat3x3f, mat4x4f, struct, Struct, u32, vec2f, vec2u, vec3f, vec4f, vec4u, Vectors, type Type } from "../src/hybrid/graph/struct.ts";
+import * as table from "../src/hybrid/tables/lights/light-table.ts";
+import * as light from "../src/hybrid/shared/light.ts";
+import * as view from "../src/hybrid/shared/view.ts";
+import * as layout from "../src/hybrid/tables/materials/layout.ts";
 
 // Another implementation of the layout rules, made from the same fields.
 function twin(type: Type): d.AnyWgslData {
@@ -28,7 +29,31 @@ test("fields are where the shading language puts them", () => {
     flag: u32, corner: vec2u, axis: vec3f, near: f32, far: f32, turn: mat3x3f, after: f32, project: mat4x4f, one: f32,
     ids: vec4u, rows: array(vec4f, 3), last: u32, inner: array(Inner, 2), end: vec3f,
   }));
-  for (const type of Object.values({ ...view, ...light, ...table })) if (type instanceof Struct) agrees(type as unknown as Struct);
+  for (const type of Object.values({ ...view, ...light, ...table, ...layout })) if (type instanceof Struct) agrees(type as unknown as Struct);
+});
+
+test("a row of vectors gives each field its own numbers", () => {
+  const Row = struct("Row", { rows: array(vec4f, 2), axis: vec3f, near: f32, corner: vec2f, kind: f32, far: f32, turn: mat4x4f });
+  const vectors = new Vectors("Vectors", Row, ["rows", "a", "b", "c", "d", "e", "f"]);
+  assert.equal(vectors.wgsl, "struct Vectors { rows: array<vec4f,2>, a: vec4f, b: vec4f, c: vec4f, d: vec4f, e: vec4f, f: vec4f }");
+  assert.deepEqual(vectors.fields("hit.row"), {
+    rows: "hit.row.rows", axis: "hit.row.a.xyz", near: "hit.row.a.w", corner: "hit.row.b.xy", kind: "hit.row.b.z", far: "hit.row.b.w",
+    turn: ["hit.row.c", "hit.row.d", "hit.row.e", "hit.row.f"],
+  });
+  // Another struct in the same memory.
+  assert.deepEqual(vectors.fields("row", struct("Other", { size: vec2f, count: f32, flags: f32, color: vec3f, place: vec4f, end: vec3f, last: f32 })), {
+    size: "row.rows[0].xy", count: "row.rows[0].z", flags: "row.rows[0].w", color: "row.rows[1].xyz", place: "row.a", end: "row.b.xyz", last: "row.b.w",
+  });
+  const some = vectors.part("corner", "far"), all = vectors.part("axis", "near");
+  assert.deepEqual([some.of("row"), some.fields("v"), all.of("row")], ["row.b.xyw", { corner: "v.xy", far: "v.w" }, "row.a"]);
+  assert.throws(() => vectors.part("near", "far"), /not in one vector/);
+  assert.throws(() => new Vectors("Vectors", Row, ["rows", "a"]), /has 8 vectors/);
+  assert.throws(() => new Vectors("Vectors", Row, ["a", "rows", "b", "c", "d", "e", "f"]), /elsewhere/);
+});
+
+test("all rows of the table of materials fit into one", () => {
+  for (const type of [layout.VolumeProperties, layout.EnvironmentProperties, layout.MoreParameters, layout.MoreResources])
+    assert.ok(type.size <= layout.MaterialProperties.size, type.name);
 });
 
 test("a loader reads a block of a uniform buffer field by field, never as a whole", () => {

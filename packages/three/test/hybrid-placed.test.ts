@@ -2,10 +2,10 @@ import { strict as assert } from "node:assert";
 import { test, type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { float } from "three/tsl";
-import { DeformationInputs } from "../src/hybrid/scene/deform-inputs.ts";
+import { DeformationInputs } from "../src/hybrid/passes/prepare/deform-inputs.ts";
 import { BatchedObjects } from "../src/hybrid/scene/batched.ts";
 import { InstanceVertices, ObjectVertices, trianglesPerCopy } from "../src/hybrid/scene/instance-vertices.ts";
-import { MotionTable } from "../src/hybrid/view/motion.ts";
+import { MotionTable } from "../src/hybrid/tables/motion.ts";
 
 function buffers(t: TestContext) {
   if (!("GPUBufferUsage" in globalThis)) {
@@ -191,7 +191,7 @@ test("shared placement keeps one world transform and distinct motion IDs through
     mesh.matrixWorld.makeTranslation(x, 0, 0);
     const batch = motion.register(mesh, mesh.count, undefined, true);
     assert.equal(batch.instances.length, 1);
-    motion.add(mesh, batch, 0, mesh.matrixWorld, mesh.geometry, undefined, revision);
+    motion.add(mesh, batch, 0, mesh.matrixWorld, undefined, undefined, undefined, revision);
     assert.equal(motion.rows.bytes, (batch.offset + mesh.count) * 64);
     const uploaded = motion.rows.upload(device);
     const field = (n: number) => Array.from({ length: mesh.count }, (_, i) => words[16 * (batch.offset + i) + n]);

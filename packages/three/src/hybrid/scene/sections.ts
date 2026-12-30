@@ -198,7 +198,7 @@ export function materialIssue(material: THREE.Material, bounce: boolean, decal?:
   }
 }
 
-export function needsSections(g: THREE.BufferGeometry, start: number, count: number, material: THREE.Material) {
+function needsSections(g: THREE.BufferGeometry, start: number, count: number, material: THREE.Material) {
   return start !== 0 || count !== (g.index?.count ?? g.getAttribute("position").count) || rayCutout(material);
 }
 
@@ -226,4 +226,19 @@ export function sectionPacket(g: THREE.BufferGeometry, parts: DrawSection[], mix
     packet[i*3+2] = flags;
   }
   return packet;
+}
+
+/** The bits after an instance's mask: rays that cull meet the front of its triangles only, or their back, for which the
+ * instance is turned round. Without them they meet both. */
+export const FRONT_FACES = 0x100, BACK_FACES = 0x300;
+/** The side that all of these parts show. What light passes through needs both, and sheets compare theirs at each hit. */
+export function facesOf(parts: readonly (DrawSection & { side: THREE.Side; traced: THREE.Material })[], grouped: boolean) {
+  const { side } = parts[0];
+  for (const p of parts) {
+    if (p.side !== side || p.decal || p.layer || transmits(p.traced)) return 0;
+    // The hits' own material may have been left at the default.
+    if (side === THREE.FrontSide && p.material.side !== side) return 0;
+  }
+  // A hit on several rows cannot tell that its instance was turned (passes/hits/paths.ts).
+  return side === THREE.FrontSide ? FRONT_FACES : side === THREE.BackSide && !grouped ? BACK_FACES : 0;
 }

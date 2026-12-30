@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
 import { RenderGraph } from "../src/hybrid/graph/graph.ts";
-import { EmitterFeedback } from "../src/hybrid/lights/emitter-feedback.ts";
-import { emitterCapacity, ReflectionEmitters } from "../src/hybrid/lights/emitter-sampling.ts";
-import { ViewParams } from "../src/hybrid/view/view.ts";
+import { EmitterFeedback } from "../src/hybrid/passes/reflections/emitter-feedback.ts";
+import { emitterCapacity, ReflectionEmitters } from "../src/hybrid/passes/reflections/emitter-sampling.ts";
+import { ViewParams } from "../src/hybrid/shared/view.ts";
 
 function proposals() {
   const data = ViewParams.create();
@@ -155,7 +155,9 @@ test("slot order, moving emitters, removals, resets and slot reuse preserve only
         bytes += 4 * count;
         if (first === 0) table = src.slice(0, count);
       },
+      submit() {},
     },
+    createCommandEncoder: () => encoder,
     createShaderModule() { return {}; },
     createComputePipeline() { return {}; },
     createBindGroupLayout() { return {}; },
@@ -163,6 +165,7 @@ test("slot order, moving emitters, removals, resets and slot reuse preserve only
     createBindGroup() { return {}; },
   } as unknown as GPUDevice;
   const encoder = {
+    finish() {},
     clearBuffer(buffer: GPUBuffer, offset: number, length: number) {
       assert.ok(offset >= 0 && offset + length <= buffer.size);
       clears.push(length);
@@ -189,7 +192,7 @@ test("slot order, moving emitters, removals, resets and slot reuse preserve only
     assert.equal(feedback.prepare(device, data), bytes);
     graph.beginRecording(1);
     feedback.record(graph, reset);
-    graph.endRecordingAndExecute(encoder);
+    graph.endRecordingAndExecute();
     return bytes;
   }
   assert.ok(render(list) > 0);

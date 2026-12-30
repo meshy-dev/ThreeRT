@@ -6,7 +6,8 @@ import { compileNodeMaterial } from "../src/tsl.ts";
 import { writes } from "../src/three-compat.ts";
 import { Shader } from "../src/hybrid/graph/shader.ts";
 import { inputShape, resolver, storedVertices } from "../src/hybrid/scene/attributes.ts";
-import { DeformationPass, storedStreams } from "../src/hybrid/scene/deform.ts";
+import { DeformationPass, storedStreams } from "../src/hybrid/passes/prepare/deform.ts";
+import { runPasses } from "./run-passes.ts";
 import { geometryIssue } from "../src/hybrid/scene/sections.ts";
 import type { NodeMaterialFrame } from "../src/types.ts";
 
@@ -233,7 +234,7 @@ test("vertices of data on the GPU are computed again once it is written, replace
   const draw = () => {
     pass.begin(new T.Scene(), new T.Camera(), ++time);
     const deformed = pass.add(mesh, g, m, vertex);
-    pass.dispatch();
+    runPasses(device, graph => pass.record(graph));
     pass.end();
     return deformed && pass.dispatched;
   };

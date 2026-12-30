@@ -1,20 +1,23 @@
-import { surfaceLayout } from "../src/hybrid/view/gbuffer.ts";
+import { surfaceLayout } from "../src/hybrid/passes/surfaces/gbuffer.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { batchColor, batchIndirectIndex, float, positionLocal, uniform } from "three/tsl";
 import { RayUpdates } from "../../../webgpu/js/ray-updates.ts";
-import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
-import { DeformationPass } from "../src/hybrid/scene/deform.ts";
-import { EmitterFeedback } from "../src/hybrid/lights/emitter-feedback.ts";
-import { emitterCapacity, ReflectionEmitters } from "../src/hybrid/lights/emitter-sampling.ts";
+import { BounceMaterials } from "../src/hybrid/tables/bounce.ts";
+import { DeformationPass } from "../src/hybrid/passes/prepare/deform.ts";
+import { runPasses } from "./run-passes.ts";
+import { EmitterFeedback } from "../src/hybrid/passes/reflections/emitter-feedback.ts";
+import { emitterCapacity, ReflectionEmitters } from "../src/hybrid/passes/reflections/emitter-sampling.ts";
 import { RayEffects } from "../src/hybrid/scene/effects.ts";
 import { SceneDraws } from "../src/hybrid/gather.ts";
 import { emptyStats } from "../src/hybrid/settings/options.ts";
-import { ParticlePass } from "../src/hybrid/scene/particles.ts";
-import { mutePrepassCallbacks, NormalMaterials } from "../src/hybrid/raster/prepass.ts";
-import { updatesMaterial } from "../src/hybrid/view/receiver.ts";
-import { MotionTable } from "../src/hybrid/view/motion.ts";
+import { ParticlePass } from "../src/hybrid/passes/prepare/particles.ts";
+import { NormalMaterials } from "../src/hybrid/passes/surfaces/prepass.ts";
+import { mutePrepassCallbacks } from "../src/hybrid/scene/callbacks.ts";
+import { updatesMaterial } from "../src/hybrid/shared/receiver.ts";
+import { MotionTable } from "../src/hybrid/tables/motion.ts";
+import type { InstanceReader, Placed } from "../src/hybrid/tables/rays/reader.ts";
 import type { NativeWorld, RayScene } from "../src/three-compat.ts";
 import {
   DIRTY_COLOR,
@@ -35,13 +38,17 @@ import {
   SYNC_WORLD_UNCHANGED,
   WORLD_SYNC_STRIDE,
 } from "../src/hybrid/scene/instances.ts";
-import { ViewParams } from "../src/hybrid/view/view.ts";
+import { ViewParams } from "../src/hybrid/shared/view.ts";
 import { StreamedGeometry } from "../src/streaming/geometry.ts";
 import { RayGroup, type RayShape } from "../src/streaming/group.ts";
 
 // Exercise collection, slot allocation, material rows and motion history.
-// Only GPU buffers and the native build are stand-ins.
-function fixture(gpu?: GPUDevice) {
+// Only GPU buffers and the native build are stand-ins. `fixture` adds the
+// native world.
+/** What the host answers. */
+const built = [0, 0, 0, 0, 0] as const;
+
+function gatherer(gpu?: GPUDevice) {
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera();
   const device = gpu ?? { limits: { maxSampledTexturesPerShaderStage: 16 } } as GPUDevice;
@@ -76,9 +83,7 @@ function fixture(gpu?: GPUDevice) {
   const retained: number[] = [];
   const ranges: number[][] = [];
   const rays = {
-    supportsSections: true,
-    supportsSides: true,
-    build() { return updates.build(() => 0); },
+    build() { return updates.build(() => built); },
     abort() { updates.abort(); },
     begin() {
       updates.begin();
@@ -100,7 +105,7 @@ function fixture(gpu?: GPUDevice) {
       retained.push(...run);
       return updates.retainRange(ids, start, end);
     },
-  } as RayScene;
+  } as Partial<RayScene> as RayScene;
   const input = {
     renderer,
     device,
@@ -168,7 +173,7 @@ test("the parameters of a view have the sun with or without a shadow, and lose i
   sun.position.set(0, 3, 4);
   scene.add(lamp, sun);
   frame();
-  assert.equal(draws.sun, sun);
+  assert.equal(draws.lights.sun, sun);
   assert.deepEqual([...params.sun.position].map(x => +x.toFixed(6)), [0, 0.6, 0.8]);
   assert.deepEqual([...params.sun.color], [2, 2, 2]);
   assert.equal(params.sun.shadow, 0);
@@ -178,7 +183,7 @@ test("the parameters of a view have the sun with or without a shadow, and lose i
   assert.notEqual(params.sun.kind >> 8, 0);
   sun.visible = false;
   frame();
-  assert.equal(draws.sun, undefined);
+  assert.equal(draws.lights.sun, undefined);
   assert.deepEqual([...params.sun.color], [0, 0, 0]);
 });
 
@@ -277,7 +282,7 @@ test("a partial draw keeps its section packet until its range or coverage change
 });
 
 test("retained runs split at edits and singular transforms, then recover across reordering", () => {
-  const { scene, frame, submitted, ranges, motion, rays } = fixture();
+  const { scene, frame, submitted, ranges, motion } = fixture();
   const parent = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial());
   const mesh = new T.InstancedMesh(new T.PlaneGeometry(), new T.MeshStandardMaterial(), 64);
   mesh.setColorAt(0, new T.Color(0xffffff));
@@ -290,13 +295,15 @@ test("retained runs split at edits and singular transforms, then recover across 
   mesh.setMatrixAt(32, new T.Matrix4().makeScale(0, 0, 0));
   const result = frame();
   assert.equal(result.instances, 64);
-  assert.equal(result.reusedInstances, 62);
-  assert.equal(submitted.length, 2);
+  // A copy with another color stays where it is.
+  assert.equal(result.reusedInstances, 63);
+  assert.equal(submitted.length, 1);
   assert.equal(motion.moving, 1);
   assert.deepEqual(ranges, [[0, 8], [9, 16], [17, 32], [33, 64]]);
   assert.equal(frame().reusedInstances, 64);
   assert.equal(motion.moving, 0);
-  assert.deepEqual(ranges, [[0, 32], [33, 64]]);
+  // The one that has come to rest is said by the host.
+  assert.deepEqual(ranges, [[0, 8], [9, 32], [33, 64]]);
   scene.children.reverse();
   mesh.setMatrixAt(32, new T.Matrix4());
   assert.equal(frame().reusedInstances, 64);
@@ -305,12 +312,10 @@ test("retained runs split at edits and singular transforms, then recover across 
   assert.deepEqual(ranges, [[0, 64]]);
   mesh.material.color.g = 0.25;
   assert.equal(frame().reusedInstances, 65);
-  assert.deepEqual(ranges, []);
+  // Another surface has other rows, and the ray scene still has the same copies.
+  assert.deepEqual(ranges, [[0, 64]]);
   assert.equal(frame(false).reusedInstances, 65);
   assert.equal(frame().reusedInstances, 0);
-  rays.retainRange = undefined;
-  assert.equal(frame().reusedInstances, 65);
-  assert.deepEqual(ranges, []);
 });
 
 test("group changes invalidate the slot and each material retains its own history", () => {
@@ -397,11 +402,11 @@ function vertexFixture(t: TestContext) {
     }
   );
   t.after(() => pass.dispose());
-  return { pass, ...rest };
+  return { pass, compute: () => runPasses(device, graph => pass.record(graph)), ...rest };
 }
 
 test("vertex bindings refresh per view, retain object callbacks and rebind named inputs", t => {
-  const { pass, shaders, uniforms, uploads, state } = vertexFixture(t);
+  const { pass, compute, shaders, uniforms, uploads, state } = vertexFixture(t);
   const scene = new T.Scene(),
     camera = new T.PerspectiveCamera();
   const material = new T.MeshStandardNodeMaterial();
@@ -435,7 +440,7 @@ test("vertex bindings refresh per view, retain object callbacks and rebind named
     const first = pass.add(a, a.geometry, material, v)!;
     const second = pass.add(b, b.geometry, material, v)!;
     pass.end();
-    pass.dispatch();
+    compute();
     assert.deepEqual([first.stride, second.stride], [stride, stride]);
     return [first.revision, second.revision];
   };
@@ -475,7 +480,7 @@ test("vertex bindings refresh per view, retain object callbacks and rebind named
 });
 
 test("growing placement buffers retains the material view and distinguishes explicit transforms", t => {
-  const { pass } = vertexFixture(t);
+  const { pass, compute } = vertexFixture(t);
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera();
   const material = new T.MeshStandardNodeMaterial();
@@ -497,7 +502,7 @@ test("growing placement buffers retains the material view and distinguishes expl
     const a = pass.add(bare, geometry, material, vertex)!;
     const b = pass.add(placed, geometry, material, vertex)!;
     pass.end();
-    pass.dispatch();
+    compute();
     assert.equal(a.instances!.buffer, undefined);
     assert.ok(b.instances!.buffer);
     assert.notEqual(a.program, b.program);
@@ -894,7 +899,7 @@ test("what only rays meet, and nodes of a hit material, are classified once unti
   const { scene, frame, draws, hits } = fixture();
   const light = Object.assign(new T.DirectionalLight(), { castShadow: true });
   scene.add(light);
-  const plan = (o: T.Mesh) => (draws as unknown as { opaqueCache: WeakMap<T.Mesh, object> }).opaqueCache.get(o);
+  const plan = (o: T.Mesh) => (draws as unknown as { meshes: { plans: { plans: WeakMap<T.Mesh, object> } } }).meshes.plans.plans.get(o);
   const lit = new T.MeshStandardNodeMaterial({ roughness: 0.8 });
   lit.emissiveNode = T.TSL.vec3(1, 0, 0);
   const shell = new T.Mesh(new T.BoxGeometry(), lit);
@@ -953,6 +958,28 @@ test("what only rays meet, and nodes of a hit material, are classified once unti
   for (const o of [shell, wall]) o.geometry.dispose();
   lit.dispose();
   shown.dispose();
+});
+
+test("a mesh and the shadow it casts from elsewhere are two instances, whether the camera draws it or not", t => {
+  const { scene, camera, frame, submitted, retained } = fixture(vertexDevice(t).device);
+  const lamp = Object.assign(new T.DirectionalLight(), { castShadow: true }), material = new T.MeshStandardNodeMaterial();
+  lamp.shadow.camera.layers.enable(5);
+  material.castShadowPositionNode = positionLocal.add(2);
+  const mesh = Object.assign(new T.Mesh(new T.BoxGeometry(), material), { castShadow: true });
+  scene.add(lamp, mesh);
+  frame();
+  assert.deepEqual(submitted.map(row => row[0]).sort((a, b) => a - b), [mesh.id * 0x100000, mesh.id * 0x100000 + 0xfffff]);
+  mesh.layers.set(5);
+  mesh.userData.threeRTTraced = "only";
+  frame();
+  assert.equal(submitted.length + retained.length, 2);
+  // Without the mark rays meet only its shadow.
+  delete mesh.userData.threeRTTraced;
+  frame();
+  assert.equal(submitted.length + retained.length, 1);
+  camera.layers.enable(5);
+  frame();
+  assert.equal(submitted.length + retained.length, 2);
 });
 
 test("what rays will meet soon is in their scene, out of their way, until it takes its place", () => {
@@ -1053,7 +1080,7 @@ test("the shapes of a group are to rays what meshes are, and only changes are se
   lit.color.setRGB(0.2, 0.4, 0.6);
   same(0, "an edit of the material is in the rows alone");
   // All of its records, and none of what left.
-  const offsets = group.shapes.map(s => (b.draws as unknown as { shapes: WeakMap<RayGroup, { hit: { normal: { offset: number; length: number; geometry: object } } }[]> }).shapes.get(group)![s.id].hit.normal);
+  const offsets = group.shapes.map(s => (b.draws as unknown as { shapes: { shapes: WeakMap<RayGroup, { hit: { normal: { offset: number; length: number; geometry: object } } }[]> } }).shapes.shapes.get(group)![s.id].hit.normal);
   group.shapes.forEach((s, i) => { assert.equal(offsets[i].geometry, s.geometry); assert.equal(offsets[i].length, s.geometry.index!.count / 3); });
   for (const s of [...group.shapes]) remove(s);
   same(0, "all leave");
@@ -1074,6 +1101,23 @@ test("the shapes of a group are to rays what meshes are, and only changes are se
   b.draws.dispose();
   for (const g of kinds) g.dispose();
   lit.dispose();
+});
+
+test("a group with a material that it cannot have leaves nothing behind", t => {
+  const box = new T.BoxGeometry(), moved = new T.MeshStandardNodeMaterial(), warn = t.mock.method(console, "warn", () => {});
+  moved.castShadowPositionNode = positionLocal.add(2);
+  const lamp = Object.assign(new T.DirectionalLight(), { castShadow: true });
+  for (const material of [new T.MeshStandardMaterial({ side: T.BackSide, wireframe: true }), new T.MeshStandardMaterial({ side: T.BackSide, alphaTest: 0.5 }), moved]) {
+    const { scene, frame, submitted, retained } = fixture(vertexDevice(t).device), group = Object.assign(new RayGroup(material), { castShadow: true });
+    group.place(box, new T.Matrix4());
+    const mesh = new T.Mesh(box, new T.MeshStandardMaterial());
+    scene.add(lamp, group, mesh);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(frame().instances, 1);
+      assert.deepEqual([...submitted.map(row => row[0]), ...retained.map(() => mesh.id * 0x100000)], [mesh.id * 0x100000]);
+    }
+  }
+  assert.equal(warn.mock.callCount(), 3);
 });
 
 test("streamed shapes need their buffers for one build, also when frames are given up", () => {
@@ -1141,8 +1185,8 @@ test("a cached mesh with zero draws leaves the ray scene and can rejoin", () => 
   }
 });
 
-function nativeFixture(gpu?: GPUDevice) {
-  const base = fixture(gpu);
+function fixture(gpu?: GPUDevice) {
+  const base = gatherer(gpu);
   const { motion, rays, submitted } = base;
   const rowMajorCalls: { key: number; tx: number; ty: number; tz: number }[] = [];
   let failSync = false;
@@ -1183,8 +1227,18 @@ function nativeFixture(gpu?: GPUDevice) {
   let removedPrims = 0;
   let nativeLayers = 0;
   const world: NativeWorld = {
-    parentMatrixBytes: 128,
     beginFrame: () => ++beginFrames,
+    commitFrame() {},
+    discardBindings() {},
+    bindSlots: () => true,
+    // The slots are never those of the batch alone, so every copy is visited. Tests that want it otherwise say so.
+    holds: () => false,
+    retainBatch: () => undefined,
+    leave: () => assert.fail("not a retained batch"),
+    places: false,
+    moved: () => assert.fail("not a placed batch"),
+    poses: () => false,
+    writeMotion: () => assert.fail("no batch is placed"),
     upsertMesh: id => id || nextId++,
     removeMesh: () => {},
     upsertMaterial: id => id || nextId++,
@@ -1351,7 +1405,7 @@ function nativeFixture(gpu?: GPUDevice) {
 }
 
 test("retained light batches can exceed the uniform shortlist and preserve sparse ray slots", () => {
-  for (const make of [fixture, nativeFixture, placingFixture]) {
+  for (const make of [fixture, placingFixture]) {
     const { scene, frame, input } = make();
     const data = ViewParams.create();
     const feedback = new EmitterFeedback();
@@ -1399,7 +1453,7 @@ test("a custom instance pose is evaluated once for the ray and its direction pro
 });
 
 test("native RetainedWorld instanced sync streams dirty deltas, retains runs, handles colors/singulars, and falls back on error", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const { scene, frame, draws, motion, rays, submitted, retained, ranges, rowMajorCalls, prims, world } = f;
   const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 4);
   const m = new T.Matrix4();
@@ -1446,7 +1500,7 @@ test("native RetainedWorld instanced sync streams dirty deltas, retains runs, ha
   assert.equal(s.reusedInstances, 3);
   assert.equal(motion.moving, 0);
 
-  // Frame 5: native sync error sentinel falls back cleanly to pure TS path.
+  // Frame 5: without an answer from the native side every copy is sent again.
   f.failSync = true;
   rowMajorCalls.length = 0;
   s = frame();
@@ -1478,15 +1532,11 @@ test("native RetainedWorld instanced sync streams dirty deltas, retains runs, ha
   f.failSync = true;
   assert.equal(frame().instances, 8);
 
-  // An older host expects a float32 parent. Do not pass it a different layout.
+  // The parent keeps its precision.
   f.failSync = false;
   rowMajorCalls.length = 0;
   inst.position.x = 1_000_000.025;
   inst.setMatrixAt(0, m.makeTranslation(-1_000_000, 0, 0));
-  Object.assign(rays, { world: { ...world, parentMatrixBytes: undefined } });
-  assert.equal(frame().instances, 8);
-  assert.equal(rowMajorCalls.length, 0);
-  Object.assign(rays, { world });
   assert.equal(frame().instances, 8);
   assert.equal(rowMajorCalls.length, 8);
   assert.equal(rowMajorCalls[0].tx, Math.fround(0.025));
@@ -1516,61 +1566,58 @@ test("native RetainedWorld instanced sync streams dirty deltas, retains runs, ha
   (inst.material as T.Material).dispose();
 });
 
-test("instanced material rebinds preserve motion for each surviving group in both paths", () => {
-  const native = nativeFixture();
-  for (const f of [fixture(), native]) {
-    const { motion, scene, frame } = f;
-    const geometry = new T.PlaneGeometry();
-    geometry.addGroup(0, 3, 0);
-    geometry.addGroup(3, 3, 1);
-    const a = new T.MeshStandardMaterial(), b = a.clone();
-    const mesh = new T.InstancedMesh(geometry, [a, b], 1);
-    scene.add(mesh);
-    const rows: Float32Array[] = [];
-    const write = motion.rows.set.bind(motion.rows);
-    motion.rows.set = (slot, row) => {
-      rows[slot] = row.slice();
-      write(slot, row);
-    };
-    const step = (x: number) => {
-      mesh.setMatrixAt(0, new T.Matrix4().makeTranslation(x, 0, 0));
-      frame();
-      return mesh.material.map(m => rows[motion.prepassOffset(mesh, m)]);
-    };
-    const [firstA, firstB] = step(0);
-    mesh.material = [a, b];
-    const [sameA, sameB] = step(1);
-    assert.deepEqual([sameA[3], sameB[3], motion.moving], [-1, -1, 2]);
-    assert.deepEqual([sameA[12], sameB[12]], [firstA[12], firstB[12]]);
+test("instanced material rebinds preserve motion for each surviving group", () => {
+  const f = fixture(), { motion, scene, frame } = f;
+  const geometry = new T.PlaneGeometry();
+  geometry.addGroup(0, 3, 0);
+  geometry.addGroup(3, 3, 1);
+  const a = new T.MeshStandardMaterial(), b = a.clone();
+  const mesh = new T.InstancedMesh(geometry, [a, b], 1);
+  scene.add(mesh);
+  const rows: Float32Array[] = [];
+  const write = motion.rows.set.bind(motion.rows);
+  motion.rows.set = (slot, row) => {
+    rows[slot] = row.slice();
+    write(slot, row);
+  };
+  const step = (x: number) => {
+    mesh.setMatrixAt(0, new T.Matrix4().makeTranslation(x, 0, 0));
+    frame();
+    return mesh.material.map(m => rows[motion.prepassOffset(mesh, m)]);
+  };
+  const [firstA, firstB] = step(0);
+  mesh.material = [a, b];
+  const [sameA, sameB] = step(1);
+  assert.deepEqual([sameA[3], sameB[3], motion.moving], [-1, -1, 2]);
+  assert.deepEqual([sameA[12], sameB[12]], [firstA[12], firstB[12]]);
 
-    b.needsUpdate = true;
-    const [keptA, newB] = step(2);
-    assert.deepEqual([keptA[3], newB[3], motion.moving], [-1, 0, 1]);
-    assert.equal(keptA[12], firstA[12]);
-    assert.notEqual(newB[12], firstB[12]);
+  b.needsUpdate = true;
+  const [keptA, newB] = step(2);
+  assert.deepEqual([keptA[3], newB[3], motion.moving], [-1, 0, 1]);
+  assert.equal(keptA[12], firstA[12]);
+  assert.notEqual(newB[12], firstB[12]);
 
-    mesh.material[0] = a.clone();
-    const [newA, keptB] = step(3);
-    assert.deepEqual([newA[3], keptB[3], motion.moving], [0, -1, 1]);
-    assert.notEqual(newA[12], firstA[12]);
-    assert.equal(keptB[12], newB[12]);
+  mesh.material[0] = a.clone();
+  const [newA, keptB] = step(3);
+  assert.deepEqual([newA[3], keptB[3], motion.moving], [0, -1, 1]);
+  assert.notEqual(newA[12], firstA[12]);
+  assert.equal(keptB[12], newB[12]);
 
-    // Reallocating a buffer preserves geometry. Editing its vertices does not.
-    const positions = geometry.getAttribute("position");
-    f.buffers.delete(positions);
-    const [sameGeometryA, sameGeometryB] = step(4);
-    assert.deepEqual([sameGeometryA[3], sameGeometryB[3], motion.moving], [-1, -1, 2]);
-    positions.needsUpdate = true;
-    const [changedA, changedB] = step(5);
-    assert.deepEqual([changedA[3], changedB[3], motion.moving], [0, 0, 0]);
-    assert.notEqual(changedA[12], sameGeometryA[12]);
-    assert.notEqual(changedB[12], sameGeometryB[12]);
-  }
-  assert.equal(native.rowMajorCalls.length, 6);
+  // Reallocating a buffer preserves geometry. Editing its vertices does not.
+  const positions = geometry.getAttribute("position");
+  f.buffers.delete(positions);
+  const [sameGeometryA, sameGeometryB] = step(4);
+  assert.deepEqual([sameGeometryA[3], sameGeometryB[3], motion.moving], [-1, -1, 2]);
+  positions.needsUpdate = true;
+  const [changedA, changedB] = step(5);
+  assert.deepEqual([changedA[3], changedB[3], motion.moving], [0, 0, 0]);
+  assert.notEqual(changedA[12], sameGeometryA[12]);
+  assert.notEqual(changedB[12], sameGeometryB[12]);
+  assert.equal(f.rowMajorCalls.length, 6);
 });
 
 test("only the most recent successful gather owns native handles, even for live JS objects", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 3);
   f.scene.add(inst);
   assert.equal(f.frame().instances, 3);
@@ -1604,7 +1651,7 @@ test("only the most recent successful gather owns native handles, even for live 
 });
 
 test("a failed gather or a different camera cannot seed motion from an unseen pose", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 2);
   const other = new T.PerspectiveCamera();
   f.scene.add(inst);
@@ -1635,7 +1682,7 @@ test("a failed gather or a different camera cannot seed motion from an unseen po
 });
 
 test("only successful builds publish stable TLAS slots, with no transfer on transform-only edits", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 4);
   const other = new T.Mesh(inst.geometry, inst.material);
   const published: number[][] = [];
@@ -1646,9 +1693,10 @@ test("only successful builds publish stable TLAS slots, with no transfer on tran
     published.push([...slots.subarray(0, count)]);
     return true;
   };
+  f.world.holds = () => true;
   f.rays.build = () => f.updates.build(() => {
     if (rejects) throw Error("rejected build");
-    return 0;
+    return built;
   });
   f.scene.add(inst);
   f.frame();
@@ -1698,7 +1746,7 @@ test("only successful builds publish stable TLAS slots, with no transfer on tran
 });
 
 test("aborted additions and rejected native handles leave no orphaned registrations", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 2);
   f.scene.add(inst);
   let meshes = 0, materials = 0;
@@ -1735,7 +1783,7 @@ test("aborted additions and rejected native handles leave no orphaned registrati
 });
 
 test("a failed rebind cannot publish removals for live slots or a partial delta", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const a = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 3);
   const b = new T.InstancedMesh(a.geometry, a.material, 2);
   f.scene.add(a, b);
@@ -1782,7 +1830,7 @@ test("a failed rebind cannot publish removals for live slots or a partial delta"
 });
 
 test("stable native batches skip per-copy ray packets while preserving hit and motion history", () => {
-  const f = nativeFixture();
+  const f = fixture();
   const { world, updates, direct, frame, rays } = f;
   const mesh = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 4);
   mesh.setColorAt(1, new T.Color(1, 1, 1));
@@ -1808,13 +1856,13 @@ test("stable native batches skip per-copy ray packets while preserving hit and m
     return highest;
   };
   rays.build = () => updates.build((_, words, sections, ids) => {
-    if (!ids) return 0;
+    if (!ids) return built;
     assert.equal(ids.length, 1);
     assert.ok(f.prims.has(ids[0]));
     assert.equal(words, 0);
     assert.equal(sections, undefined);
     packets++;
-    return [0, 0, mesh.count, true, 0, 0, moved];
+    return [0, 0, mesh.count, 0, moved];
   });
 
   assert.equal(frame().instances, 4);
@@ -1849,7 +1897,7 @@ test("stable native batches skip per-copy ray packets while preserving hit and m
 const still = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
 
 /** The motion and the movers as the GPU has them after an upload. */
-function onGpu(f: ReturnType<typeof nativeFixture>) {
+function onGpu(f: ReturnType<typeof fixture>) {
   const memory = new Map<GPUBuffer, Float32Array>();
   const device = {
     limits: { maxStorageBufferBindingSize: 1 << 27 },
@@ -1879,7 +1927,7 @@ function onGpu(f: ReturnType<typeof nativeFixture>) {
 }
 
 /** Lets the host place every batch whose slots are bound, as webgpu/src/world/placed.rs does. */
-function placing(f: ReturnType<typeof nativeFixture>, memory: Map<GPUBuffer, Float32Array>) {
+function placing(f: ReturnType<typeof fixture>, memory: Map<GPUBuffer, Float32Array>) {
   const { world, updates, direct } = f, seen = { placed: 0, lost: false };
   const bound = new Map<number, Int32Array>(), batches = new Map<number, { moved: number; steps: Map<number, Float32Array | undefined> }>();
   const { syncInstanced: sync, beginFrame: begin } = world;
@@ -1936,7 +1984,8 @@ function placing(f: ReturnType<typeof nativeFixture>, memory: Map<GPUBuffer, Flo
         const [flag, step] = told.get(i) ?? [0, still], lived = slots[i] >= 0, moves = lived && valid[i] && !!(flag & DIRTY_MOVED);
         if (moves) { steps.set(i, step); moved++; }
         else if (lived && valid[i] && flag & DIRTY_STOPPED) steps.set(i, undefined);
-        const comes = valid[i] && !lived, goes = lived && !valid[i];
+        // A copy that comes without a size is said as well.
+        const comes = valid[i] && !lived, goes = !valid[i] && (lived || i >= slots.length);
         if (!comes && !goes && !(valid[i] && (flag & DIRTY_COLOR || flags & SYNC_FORCE_ALL || moves && flags & SYNC_POSES))) continue;
         const at = WORLD_SYNC_STRIDE * entries++, e = prevWorld[i].elements;
         out[at] = i;
@@ -1954,7 +2003,7 @@ function placing(f: ReturnType<typeof nativeFixture>, memory: Map<GPUBuffer, Flo
 
 /** The host places the copies, and nobody looks at what the GPU writes. */
 function placingFixture() {
-  const f = nativeFixture();
+  const f = fixture();
   return Object.assign(f, { placing: placing(f, new Map()) });
 }
 
@@ -1962,7 +2011,7 @@ test("copies that the GPU places have the motion that the script would give them
   Object.assign(globalThis, { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2 } });
   context.after(() => { Reflect.deleteProperty(globalThis, "GPUBufferUsage"); });
   const COUNT = 9, make = (places: boolean) => {
-    const f = nativeFixture(), gpu = onGpu(f), seen = places ? placing(f, gpu.memory) : undefined;
+    const f = fixture(), gpu = onGpu(f), seen = places ? placing(f, gpu.memory) : undefined;
     const wood = new T.InstancedMesh<T.BufferGeometry, T.MeshStandardMaterial>(new T.BoxGeometry(), new T.MeshStandardMaterial(), COUNT);
     const first = new T.Mesh(wood.geometry, new T.MeshStandardMaterial()), last = new T.Mesh(wood.geometry, first.material);
     f.scene.add(first, wood, last);
@@ -2079,7 +2128,7 @@ test("each material of a batch that the GPU places has the motion of its copies"
   Object.assign(globalThis, { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2 } });
   context.after(() => { Reflect.deleteProperty(globalThis, "GPUBufferUsage"); });
   const [a, b] = [false, true].map(places => {
-    const f = nativeFixture(), gpu = onGpu(f), seen = places ? placing(f, gpu.memory) : undefined, at = new T.Matrix4();
+    const f = fixture(), gpu = onGpu(f), seen = places ? placing(f, gpu.memory) : undefined, at = new T.Matrix4();
     const mesh = new T.InstancedMesh(new T.BoxGeometry(), [0, 1, 2, 3, 4, 5].map(() => new T.MeshStandardMaterial()), 4), tables = [];
     f.scene.add(mesh);
     for (let k = 0; k < 6; k++) {
@@ -2168,7 +2217,7 @@ function batchOf(f: ReturnType<typeof fixture>) {
   return { batch, shapes, parts, put, sent, upload, box, ball };
 }
 
-for (const [way, make] of [["native", nativeFixture], ["script", fixture], ["GPU", placingFixture]] as const)
+for (const [way, make] of [["script", fixture], ["GPU", placingFixture]] as const)
   test(`every object of a batch is in the rays' scene with the shape it has (${way})`, () => {
     const f = make(), { batch, parts, sent, box, ball, put } = batchOf(f);
     const starts: number[] = [], { surface } = f.hits;
@@ -2200,7 +2249,7 @@ for (const [way, make] of [["native", nativeFixture], ["script", fixture], ["GPU
     assert.equal(f.frame().instances, 0);
   });
 
-for (const [way, make] of [["native", nativeFixture], ["script", fixture], ["GPU", placingFixture]] as const)
+for (const [way, make] of [["script", fixture], ["GPU", placingFixture]] as const)
   test(`an object that becomes another one where it stands has no past (${way})`, () => {
     const f = make(), { batch, shapes, parts, sent, put } = batchOf(f);
     const histories: number[] = [], { motion } = f;
@@ -2271,7 +2320,7 @@ test("only the shapes of a batch that are written get other versions", () => {
 });
 
 test("a batch sends moves without their geometry, unless an object has another shape", () => {
-  const f = nativeFixture(), { batch, shapes, put } = batchOf(f), flags: number[] = [];
+  const f = fixture(), { batch, shapes, put } = batchOf(f), flags: number[] = [];
   const sync = f.world.syncInstanced;
   f.world.syncInstanced = (...args) => { flags.push(args[1]); return sync(...args); };
   f.world.bindSlots = (id, slots, count) => f.updates.bindBatch(id, slots, count);
@@ -2331,7 +2380,7 @@ function programOf(t: TestContext, make: (gpu: GPUDevice) => ReturnType<typeof f
   const frame = () => {
     rows.length = 0;
     const stats = f.frame(), { deformations } = f.input;
-    deformations.dispatch();
+    runPasses(gpu.device, graph => deformations.record(graph));
     return { ...stats, deformedVertices: deformations.dispatched };
   };
   /** Where the triangles of each object begin, and how many corners they have. */
@@ -2401,7 +2450,7 @@ test("a batch with a program computes its vertices only after a change, and none
 });
 
 test("a displacement map comes before the matrices of a batch, so its objects share their shapes", t => {
-  const f = programOf(t, nativeFixture), { batch, parts, sent, put, frame } = f;
+  const f = programOf(t, fixture), { batch, parts, sent, put, frame } = f;
   const material = new T.MeshStandardNodeMaterial({ displacementScale: 0.1 });
   material.displacementMap = new T.DataTexture(new Uint8Array(4), 1, 1);
   batch.material = material;
@@ -2429,4 +2478,96 @@ test("a batch keeps its own callback in the prepass, and not one of the applicat
   assert.equal(batch.onBeforeRender, own);
   restore();
   assert.equal(batch.onBeforeRender, calls);
+});
+
+const tintOf = (o: T.Object3D, i: number) =>
+  o instanceof T.InstancedMesh && o.instanceColor ? o.instanceColor.array.slice(3 * i, 3 * i + 3).join() : "";
+
+/** Knows the instances by nothing but what it hears of them. */
+class Listener implements InstanceReader {
+  /** The slot, the place and the tint of every copy that the last frame had, and of those that this one has had so far. */
+  was = new Map<string, { slot: number; place: number[]; tint: string }>();
+  now: typeof this.was = new Map();
+  readonly heard: string[] = [];
+  readonly deaf?: T.Object3D;
+
+  constructor(deaf?: T.Object3D) { this.deaf = deaf; }
+
+  begin() {
+    [this.was, this.now] = [this.now, new Map()];
+    this.heard.length = 0;
+  }
+
+  open(mesh: Placed) {
+    mesh.poses = true;
+    return mesh.traced && mesh.draw.o !== this.deaf;
+  }
+
+  keep({ draw: { o }, slots }: Placed, start: number, end: number) {
+    assert.ok(end > start);
+    this.heard.push(`${o.id} stays ${start}-${end}`);
+    for (let i = start; i < end; i++) {
+      const last = this.was.get(o.id + "/" + i);
+      assert.ok(last, `copy ${i} stays and was not there`);
+      assert.equal(slots[i], last.slot, "and at another slot");
+      this.now.set(o.id + "/" + i, last);
+    }
+  }
+
+  change({ draw: { o }, slot, rows, at, world: { elements: e }, turned, tinted, renewed }: Placed, i: number) {
+    this.heard.push(`${o.id} changes ${i}`);
+    this.now.set(o.id + "/" + i, {
+      slot, place: rows ? [...rows.subarray(at, at + 12)] : Array.from({ length: 12 }, (_, k) => e[4 * (k % 4) + (k >> 2)]),
+      tint: turned || tinted || renewed ? tintOf(o, i) : this.was.get(o.id + "/" + i)!.tint,
+    });
+  }
+
+  whole() { assert.fail("no program places these"); }
+}
+
+test("a reader knows every instance by what it hears, however the copies are compared", () => {
+  // By the script, by the host, and by the host while the GPU places them.
+  for (const make of [() => Object.assign(fixture(), { failSync: true }), fixture, placingFixture]) {
+    const f = make(), { scene, frame } = f, box = new T.BoxGeometry(), lit = () => new T.MeshStandardMaterial();
+    box.addGroup(0, 18, 0);
+    box.addGroup(18, 18, 1);
+    const crowd = new T.InstancedMesh(box, lit(), 9), two = new T.InstancedMesh(box, [lit(), lit()], 5), one = new T.Mesh(box, lit()), unheard = one.clone();
+    const meshes = [crowd, two, one, unheard];
+    scene.add(...meshes);
+    const readers = [new Listener(unheard), new Listener(unheard)], draws = f.draws as unknown as { readers(view: unknown): InstanceReader[] };
+    const { readers: usual } = draws;
+    draws.readers = view => [...usual.call(draws, view), ...readers];
+
+    let seed = 7;
+    const random = () => (seed = seed * 48271 % 0x7fffffff) / 0x7fffffff, int = (n: number) => Math.floor(random() * n), at = new T.Matrix4();
+    const edits = [
+      () => { for (let i = 0; i < 9; i++) crowd.setMatrixAt(i, at.makeTranslation(random(), i, 0)); },
+      () => { crowd.setMatrixAt(int(9), at.makeTranslation(random(), 0, 5)); },
+      () => { crowd.setMatrixAt(int(9), at.makeScale(0, 0, 0)); },
+      () => { two.setMatrixAt(int(5), random() < 0.3 ? at.makeScale(0, 0, 0) : at.makeRotationX(random())); },
+      () => { crowd.setColorAt(int(9), new T.Color(random(), 0, 0)); },
+      () => { if (crowd.instanceColor) crowd.instanceColor = new T.InstancedBufferAttribute(new Float32Array(27).fill(random()), 3); },
+      () => { meshes[int(4)].position.x = random(); },
+      () => { meshes[int(3)].visible = random() < 0.7; },
+      () => { crowd.count = 5 + int(5); },
+      () => { (one.material as T.MeshStandardMaterial).color.r = random(); },
+      () => { one.scale.setScalar(random() < 0.5 ? 0 : 1); },
+      () => { scene.children.reverse(); },
+    ];
+    for (let k = 0; k < 120; k++) {
+      for (let n = int(3); n-- > 0;) edits[int(edits.length)]();
+      // One of them has not been built, and the next has nothing to go on from.
+      frame(k % 29 !== 28);
+      const there = new Map<string, unknown[]>();
+      for (const o of [crowd, two, one]) for (let i = 0; o.visible && i < o.count; i++) {
+        if (o instanceof T.InstancedMesh) o.getMatrixAt(i, at); else at.identity();
+        const { elements: e } = at.premultiply(o.matrixWorld);
+        if (at.determinant()) there.set(o.id + "/" + i, [tintOf(o, i), ...Array.from({ length: 12 }, (_, j) => Math.fround(e[4 * (j % 4) + (j >> 2)]))]);
+      }
+      const [a, b] = readers, known = [...a.now].map(([copy, { place, tint }]) => [copy, [tint, ...place.map(Math.fround)]] as const);
+      assert.deepEqual(new Map(known), there, `frame ${k}`);
+      assert.equal(new Set([...a.now.values()].map(({ slot }) => slot)).size, there.size, "each at a slot of its own");
+      assert.deepEqual(b.heard, a.heard);
+    }
+  }
 });
