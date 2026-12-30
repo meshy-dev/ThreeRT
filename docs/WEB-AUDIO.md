@@ -1,9 +1,10 @@
-# Web Audio in the native runtime
+# Web Audio and `<audio>` in the native runtime
 
 > Native: `runtime/crates/audio` (`threert-audio`, mounted as `__native.audio`) over the `web-audio-api` crate
 > (`runtime/third_party/web-audio-api`, changes in its `PATCH.md`). JavaScript: `runtime/js/audio.ts`, installed by
-> `installRuntime()` when the host has `__native.audio`. Contract: `NativeAudio` in `runtime/js/native.d.ts`.
-> Tests: `tools/runtime/test/webaudio.test.ts` and `cargo test -p threert-audio`. A page run end to end:
+> `installRuntime()` when the host has `__native.audio`, and `runtime/dom/media.ts`, part of the page's document.
+> Contract: `NativeAudio` in `runtime/js/native.d.ts`. Tests: `tools/runtime/test/webaudio.test.ts`,
+> `tools/three/test/dom-media.test.ts` and `cargo test -p threert-audio`. A page run end to end:
 > `cargo run --release -p threert-audio --example webaudio -- page.js [out.wav] [file]`.
 
 A three.js game keeps its sound: `THREE.Audio`, `THREE.PositionalAudio`, `THREE.AudioAnalyser` and pages that use Web
@@ -36,6 +37,7 @@ It is empty on a host without Web Audio, and `AudioContext` is then not defined.
 | `convolution` | `ConvolverNode` |
 | `analyser` | `AnalyserNode` |
 | `decode` | `decodeAudioData` |
+| `media` | `<audio>`, `new Audio()` and `MediaElementAudioSourceNode` |
 
 Without `output` (Linux), contexts run in real time and sounds end when they should, in silence.
 
@@ -58,6 +60,31 @@ channel settings and exceptions. Notes on single parts:
   moves. three.js selects it for every `PositionalAudio`. A game with a hundred sounds at once can set
   `sound.panner.panningModel = "equalpower"` on the less important ones.
 
+## `<audio>`
+
+```ts
+const music = new Audio();
+ctx.createMediaElementSource(music).connect(gain).connect(ctx.destination); // once: every song goes this way
+music.onended = () => { music.src = next(); music.play(); };
+music.src = "theme.mp3";
+await music.play();
+```
+
+An element is for music: its file is decoded while it plays (`runtime/crates/audio/src/media.rs`), a couple of seconds
+ahead, where `decodeAudioData` has the whole song in memory as samples, about 23 MB a minute. It plays in the graph it is a
+source of, or on its own. States, events and errors are the HTML standard's, in Chromium's order where the standard
+leaves it open.
+
+- **Files.** What `decodeAudioData` reads. `canPlayType` answers for the platform the game runs on, so a game with several
+  files of a song takes one that plays. The file is fetched whole before it plays.
+- **Time** is what was played: `currentTime` stands while the output does. `loop` has no gap.
+- **`playbackRate`** makes a sound higher or lower too: `preservesPitch` is always false.
+- **No click is needed** for `play()` and `autoplay`.
+- **What cannot be played** says so as in a browser: `play()` rejects with `NotSupportedError`, and there is an `error` event.
+  `<video>`, live streams (HLS) and formats the platform does not read end there, and so does every file on a host without
+  sound.
+- **Not here:** the bar that `controls` shows, `played`, text tracks, `MediaSource`, encrypted media.
+
 ## Threads and the device
 
 The graph belongs to the runtime and not to the device (`runtime/crates/audio/src/output.rs`). A device only pulls
@@ -72,8 +99,8 @@ A broken rule of the specification is found on the main thread before it reaches
 
 ## Not there yet
 
-`AudioWorklet`, `ScriptProcessorNode`, `OfflineAudioContext`, media element and media stream nodes, more than two output
-channels, WebM and Opus where neither Core Audio (macOS) nor MediaCodec (Android) reads them, and output on Linux.
+`AudioWorklet`, `ScriptProcessorNode`, `OfflineAudioContext`, media stream nodes, more than two output channels, WebM and
+Opus where neither Core Audio (macOS) nor MediaCodec (Android) reads them, and output on Linux.
 
 ## For a host
 
