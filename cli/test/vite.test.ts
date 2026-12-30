@@ -12,7 +12,7 @@ import * as android from "../src/android.ts";
 import * as ios from "../src/ios.ts";
 import { resolveDevPath } from "../src/dev.ts";
 import { loadManifest } from "../src/manifest.ts";
-import { packageProject, watchPackage, type Mount } from "../src/package.ts";
+import { packageProject, watchPackage, type Built } from "../src/package.ts";
 
 const installed = process.env.THREERT_TEST_VITE;
 const real = { skip: !installed && "Set THREERT_TEST_VITE to an installed Vite project", timeout: 60000 };
@@ -126,28 +126,30 @@ test("names that a package needs and pages it has no place for are told", real, 
 
 test("the dev server follows what the project's Vite sees", real, async t => {
   const { root, save, m } = project(t, { "index.html": '<link rel="stylesheet" href="/look.css"><p>one</p><script type="module" src="/src/main.ts"></script>', "look.css": "p { color: red }",
+    "vite.config.ts": 'export default { build: { rollupOptions: { external: ["elsewhere"] } } };',
     "src/main.ts": 'import word from "./word.ts";\nglobalThis.said = [word];', "src/word.ts": 'export default "one";' });
   // Where it builds, apart from other tests.
   const temp = join(root, "temp"), kept = { ...process.env };
   mkdirSync(temp);
   Object.assign(process.env, { TMPDIR: temp, TEMP: temp, TMP: temp });
   t.after(() => { process.env = kept; });
-  const out = join(root, ".threert/dev"), told: [string | undefined, Mount[] | undefined][] = [];
-  let heard = () => {};
+  const told: [string | undefined, Built | undefined][] = [];
+  let heard = () => {}, out = "";
   // One change may be built more than once, as its file is seen to change more than once.
   const next = async (error?: RegExp, is = () => true) => {
     for (;;) {
-      while (!told.length) await new Promise<void>(done => { heard = done; });
-      const [said, folders] = told.shift()!;
-      if (error ? said : is()) { if (error) assert.match(said!, error); else assert.equal(said, undefined); return folders; }
+      while (!told.length) await new Promise<void>((done, fail) => { heard = done; t.signal.onabort = () => fail(t.signal.reason); });
+      const [said, built] = told.shift()!;
+      if (built) out = built.out;
+      if (error ? said && error.test(said) : is()) { if (!error) assert.equal(said, undefined); return built; }
     }
   };
   const said = (word: string) => () => readFileSync(join(out, "game.js"), "utf8").includes(word);
-  const ctx = await watchPackage(root, m, out, (...what) => { told.push(what as typeof told[0]); heard(); });
+  const ctx = await watchPackage(root, m, join(root, ".threert/dev"), (...what) => { told.push(what as typeof told[0]); heard(); });
   try {
-    const folders = await next();
+    const built = await next();
     assert.equal(readdirSync(temp).filter(name => name.startsWith(".threert-vite-")).length, 1);
-    const site = { project: root, out, folders: folders!, without: [] };
+    const site = { project: root, ...built!, without: [] };
     assert.equal(resolveDevPath(site, "/models/a.bin"), join(root, "public/models/a.bin"), "read where it lies");
     assert.equal(resolveDevPath(site, "/index.html"), join(out, "index.html"));
     assert.deepEqual((await play(out)).said, ["one"]);
@@ -157,6 +159,14 @@ test("the dev server follows what the project's Vite sees", real, async t => {
     assert.deepEqual((await play(out)).said, ["two"]);
     save("src/word.ts", "export default ;");
     assert.equal(await next(/src\/word\.ts:1:\d+/), undefined);
+    // One that Vite builds, and that makes no package: the game that runs has its files.
+    const before = readdirSync(out, { recursive: true });
+    save("src/word.ts", 'export default "two";');
+    save("src/main.ts", 'import word from "./word.ts";\nimport "elsewhere";\nglobalThis.said = [word];');
+    assert.equal(await next(/Could not resolve "elsewhere"/), undefined);
+    assert.deepEqual(readdirSync(out, { recursive: true }), before);
+    assert.deepEqual((await play(out)).said, ["two"]);
+    save("src/main.ts", 'import word from "./word.ts";\nglobalThis.said = [word];');
     save("src/word.ts", 'export default "three";');
     await next(undefined, said("three"));
     save("index.html", '<p>two</p><script type="module" src="/src/main.ts"></script>');

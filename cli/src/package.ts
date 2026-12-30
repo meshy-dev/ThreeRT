@@ -270,32 +270,35 @@ export interface Watching {
   dispose(): Promise<void>;
 }
 
-/**
- * Rebuilds on every change to the code (and calls back), for the dev server, which reads the project's other files where
- * they lie: `folders` says where.
- */
-export async function watchPackage(project: string, m: AppManifest, out: string, changed: (error?: string, folders?: Mount[]) => void): Promise<Watching> {
+/** Where the dev server finds a game: what is built in `out`, and the project's other files where they lie. */
+export interface Built { out: string; folders: Mount[] }
+
+/** Rebuilds in `dir` on every change to the code, and calls back with what went wrong or with the build. */
+export async function watchPackage(project: string, m: AppManifest, dir: string, changed: (error?: string, built?: Built) => void): Promise<Watching> {
   const vite = viteOf(project, m);
-  fresh(out);
+  fresh(dir);
   if (vite) {
-    let folders: Mount[] = [];
-    return watchViteEntry(vite, resolve(project, m.entry), {}, async built => {
+    // The game that runs still reads files of its build while the next is made, and after one that fails: they take turns
+    // in two folders.
+    let last: Built | undefined;
+    return watchViteEntry(vite, resolve(project, m.entry), {}, async app => {
+      const out = join(dir, last?.out === join(dir, "a") ? "b" : "a");
       fresh(out);
-      folders = mounts(project, m, built.publicDir);
-      await make(project, m, out, false, built);
-    }, error => changed(error, error ? undefined : folders));
+      await make(project, m, out, false, app);
+      last = { out, folders: mounts(project, m, app.publicDir) };
+    }, error => changed(error, error ? undefined : last));
   }
   const report: Plugin = {
     name: "threert-report",
     setup(b) {
       b.onEnd(result => {
         if (result.errors.length) return changed(formatErrors({ errors: result.errors }));
-        try { describe(project, m, out, result); changed(undefined, mounts(project, m)); }
+        try { describe(project, m, dir, result); changed(undefined, { out: dir, folders: mounts(project, m) }); }
         catch (e) { changed((e as Error).message); }
       });
     },
   };
-  const ctx = await context(await options(project, m, out, false, [report]));
+  const ctx = await context(await options(project, m, dir, false, [report]));
   await ctx.watch();
   return ctx;
 }

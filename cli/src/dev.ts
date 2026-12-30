@@ -14,7 +14,7 @@ import { existsSync, readFileSync, statSync, watch as watchFiles, writeFileSync,
 import { join, resolve, relative } from "node:path";
 import { REPO, watch } from "./bundle.ts";
 import { shellConfig, type AppManifest } from "./manifest.ts";
-import { beyond, excluded, watchPackage, type Mount } from "./package.ts";
+import { beyond, excluded, watchPackage, type Built } from "./package.ts";
 
 export interface Target {
   label: string;
@@ -42,8 +42,8 @@ const MIME: Record<string, string> = {
 
 export const mimeOf = (file: string) => MIME[file.slice(file.lastIndexOf(".") + 1).toLowerCase()] ?? "application/octet-stream";
 
-/** What the dev server has: the build in `out`, the project's folders where they lie, and not the files that the device never reads. */
-export interface Site { project: string; out: string; folders: Mount[]; without: RegExp[] }
+/** What the dev server has: the last good build, and not the files that the device never reads. */
+export interface Site extends Built { project: string; without: RegExp[] }
 
 /** The file a dev-server path names: the build's first, then those of the folders, the last one's first. */
 export function resolveDevPath({ project, out, folders, without }: Site, url: string): string | undefined {
@@ -129,10 +129,10 @@ export async function dev(project: string, m: AppManifest, target: Target, opts:
     }));
   };
   follow();
-  const built = (error?: string, folders?: Mount[]) => {
+  const built = (error?: string, build?: Built) => {
     builds = !error;
     if (error) console.error(`\nThe game does not build:\n${error}\n(waiting for the next save)`);
-    if (folders) { site.folders = folders; follow(); }
+    if (build) { Object.assign(site, build); follow(); }
     reload("Code changed");
   };
   const ctx = await (paged ? watchPackage(project, m, out, built) : watch(project, m, out, built));
