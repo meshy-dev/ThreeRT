@@ -489,7 +489,7 @@ export function installMedia(doc: Document) {
     return native!.mediaNode(its.id, context);
   } });
 
-  // However an attribute is written, `src` begins another file and `loop` counts at once.
+  // However an attribute is written, `src` begins another file and `loop` counts at once. Without `src` the file goes on.
   for (const name of ["setAttribute", "removeAttribute", "toggleAttribute"]) {
     const own = proto[name];
     Object.defineProperty(proto, name, { configurable: true, writable: true, value(this: any, ...said: any[]) {

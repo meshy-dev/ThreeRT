@@ -428,17 +428,17 @@ pub fn install(c: Ctx, native: Value) {
     // mediaOpen(element, ArrayBuffer | null): a file in the place of the one it has, on a thread of its own.
     def("mediaOpen", |a| {
         let id = a.id(0);
-        let turn = engine(|e| e.empty_media(id));
+        let number = engine(|e| e.empty_media(id));
         if let Some(bytes) = a.value(1).bytes(a.0).map(|b| Arc::<[u8]>::from(&*b)) {
             decoding(
                 move || stream::Reader::open(bytes),
                 move |_, file| {
                     if let Ok(file) = file {
                         let seconds = file.duration;
-                        if engine(|e| e.open_media(id, turn, file)) {
+                        if engine(|e| e.open_media(id, number, file)) {
                             deliver_media(id, "opened", Some(seconds));
                         }
-                    } else if engine(|e| e.media_turn(id)) == turn {
+                    } else if engine(|e| e.wants_media(id, number)) {
                         deliver_media(id, "failed", None);
                     }
                 },

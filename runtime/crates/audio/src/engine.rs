@@ -101,6 +101,8 @@ struct Media {
     element: Arc<Element>,
     /// What plays it, once it was to play or the page put it into a graph (0: nothing).
     node: u32,
+    /// How many files it was to have: which of them one that was opened is.
+    file: u32,
     /// Of its file.
     channels: usize,
     speed: f64,
@@ -768,7 +770,7 @@ impl Engine {
     /// `tell` makes what brings an element's events to the page, from its number.
     pub fn create_media(&mut self, tell: impl FnOnce(u32) -> Tell) -> u32 {
         let id = self.id();
-        let media = Media { element: Element::new(tell(id)), node: 0, channels: 1, speed: 1.0, from: 0.0, playing: false, sound: None };
+        let media = Media { element: Element::new(tell(id)), node: 0, file: 0, channels: 1, speed: 1.0, from: 0.0, playing: false, sound: None };
         self.media.insert(id, media);
         id
     }
@@ -783,21 +785,29 @@ impl Engine {
         }
     }
 
-    /// The element has no file from now on. The turn the next one is for.
+    /// The element has no file from now on. The number of the next one.
     pub fn empty_media(&mut self, id: u32) -> u32 {
         self.play_media(id, false);
         let Some(media) = self.media.get_mut(&id) else { return 0 };
         media::close(&media.element);
         (media.from, media.playing) = (0.0, false);
-        media.element.next_turn()
+        media.element.next_turn();
+        media.file += 1;
+        media.file
     }
 
-    /// Give it the file that was opened for a turn. False: it is at another by now.
-    pub fn open_media(&mut self, id: u32, turn: u32, file: Reader) -> bool {
-        let Some(media) = self.media.get_mut(&id).filter(|m| m.element.turn() == turn) else { return false };
+    /// Whether the file of this number is still the one it is to have.
+    pub fn wants_media(&self, id: u32, number: u32) -> bool {
+        self.media.get(&id).is_some_and(|m| m.file == number)
+    }
+
+    /// Give it the file of this number. False: it is to have another by now.
+    pub fn open_media(&mut self, id: u32, number: u32, file: Reader) -> bool {
+        let Some(media) = self.media.get_mut(&id).filter(|m| m.file == number) else { return false };
         let (id, channels) = (media.node, std::mem::replace(&mut media.channels, file.channels));
         let element = media.element.clone();
-        media::open(&element, file, turn, media.speed);
+        // (Another speed since the page asked for it began another turn.)
+        media::open(&element, file, element.turn(), media.speed);
         // A node has the channels it was made with. The one that takes its place has its connections.
         if channels != media.channels
             && let Some(entry) = self.nodes.get(&id)

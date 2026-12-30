@@ -299,10 +299,13 @@ fn element(e: &mut Engine, planes: &[Vec<f32>]) -> (u32, Said) {
     (id, said)
 }
 
+fn file(planes: &[Vec<f32>]) -> Reader {
+    Reader::open(encode_wav(sample_rate(), planes, true).into()).unwrap()
+}
+
 fn load(e: &mut Engine, id: u32, planes: &[Vec<f32>]) {
-    let turn = e.empty_media(id);
-    let file = Reader::open(encode_wav(sample_rate(), planes, true).into()).unwrap();
-    assert!(e.open_media(id, turn, file));
+    let number = e.empty_media(id);
+    assert!(e.open_media(id, number, file(planes)));
 }
 
 fn play(e: &mut Engine, id: u32) {
@@ -434,6 +437,19 @@ fn another_song_goes_the_same_way() {
     e.release(node);
     wait("it plays on", || { std::thread::sleep(Duration::from_millis(60)); heard(0.0) });
     assert_eq!(e.node_count(), 2);
+}
+
+#[test]
+fn a_speed_that_is_set_while_the_file_is_opened() {
+    let mut e = own();
+    let (id, said) = element(&mut e, &[line(1.0)]);
+    let (first, second) = (e.empty_media(id), e.empty_media(id));
+    e.set_media_speed(id, 2.0);
+    assert!(!e.wants_media(id, first) && !e.open_media(id, first, file(&[line(1.0)])));
+    assert!(e.wants_media(id, second) && e.open_media(id, second, file(&[line(0.5)])));
+    play(&mut e, id);
+    wait("the song did not end", || events(&e, id, &said).contains(&Event::Ended));
+    assert!((e.media_time(id) - 0.5).abs() < 1e-3, "{}", e.media_time(id));
 }
 
 #[test]
