@@ -344,8 +344,8 @@ jobs:
           path: ~/.shaders
           key: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-${{ github.run_id }}
           restore-keys: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-
-      # (Each in a directory of its own: several shares have compiled the same shader, and the action's own merge writes
-      # such a file from all of them at once.)
+      # (Not with the action's own merge: several shares have compiled the same shader, and it writes such a file from all
+      # of them at once. Each share's is in a directory of its own instead, or in `path` itself when there is but one.)
       - uses: actions/download-artifact@v8
         with:
           pattern: gpu-shaders-*
@@ -355,7 +355,7 @@ jobs:
           mkdir -p ~/.shaders "$RUNNER_TEMP/shaders"
           find ~/.shaders -type f -mtime +7 -delete
           echo "files=$(find "$RUNNER_TEMP/shaders" -type f | wc -l)" | tee -a "$GITHUB_OUTPUT"
-          find "$RUNNER_TEMP/shaders" -mindepth 1 -maxdepth 1 -type d -exec cp -r {}/. ~/.shaders \;
+          find "$RUNNER_TEMP/shaders" -name mesa_shader_cache -printf '%h\0' | xargs -0 -r -n 1 cp -r -t ~/.shaders
           du -h -d 1 ~/.shaders
       - if: steps.new.outputs.files != '0'
         uses: actions/cache/save@v6
