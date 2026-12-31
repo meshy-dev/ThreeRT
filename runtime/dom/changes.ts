@@ -147,8 +147,8 @@ export class OverlayChanges {
     this.restyle();
     for(const el of [this.root,body,...this.nodes.values()])for(const {name,value} of el.attributes)
       if(value.includes(url))this.mark(el,name);
-    for(const scope of [body,...this.shadows])for(const el of scope.querySelectorAll('style'))
-      if(el.textContent!.includes(url))this.renew(el);
+    // (Their rules can name it where their text does not.)
+    for(const scope of [body,...this.shadows])for(const el of scope.querySelectorAll(SHEETS))this.renew(el);
   }
   /** The view is a new one. */
   invalidate(){this.whole=true;this.generation++;}

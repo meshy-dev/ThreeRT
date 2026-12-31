@@ -182,17 +182,21 @@ test("a linked sheet that has to be fetched is there once it has come", async ()
 });
 
 test("an image that a script has made is in every style that names it, in a new view and in one that has the page", async () => {
-  const { g, doc, sent } = page(shell(""));
+  const { g, doc, sent } = page(shell("", "<p>x</p><style></style>"));
   g.__native.sys.randomBytes = (bytes: unknown) => bytes;
   const url = g.URL.createObjectURL(new g.Blob(["hi"], { type: "image/png" })), image = "--icon:url(data:image/png;base64,aGk=)";
   const elements = [doc.documentElement, doc.body, doc.querySelector("p")];
   for (const el of elements) el.setAttribute("style", `--icon:url(${url})`);
+  doc.querySelector("style").sheet.insertRule(`p { --icon: url(${url}) }`);
   // (The view cannot read the address. It is told of the image as soon as that has been read.)
   await sent();
   await new Promise((done) => setTimeout(done));
-  assert.deepEqual(plain((await sent()).patches), [-2, -1, 1].map((id) => ({ id, attrs: { style: image } })));
+  const sheet = "<style>p { --icon: url(data:image/png;base64,aGk=) }</style>";
+  assert.deepEqual(plain((await sent()).patches), [
+    { id: -2, attrs: { style: image } }, { id: -1, attrs: { style: image }, children: [1, sheet] }, { id: 1, attrs: { style: image } },
+  ]);
   const { htmlStyle, style, body } = g.__native.sys.hudFlush(1e4, true);
-  assert.deepEqual([htmlStyle, style, body], [image, image, `<p data-trt-u="1" style="${image}">x</p>`]);
+  assert.deepEqual([htmlStyle, style, body], [image, image, `<p data-trt-u="1" style="${image}">x</p>${sheet}`]);
 });
 
 test("a link tells of what it names now, each time that is something else", async () => {
