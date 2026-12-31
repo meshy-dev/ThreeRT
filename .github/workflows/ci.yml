@@ -133,9 +133,11 @@ jobs:
   # `lavapipe` builds the device or finds it built, `gpu-build` builds the renderer and `gpu-build-tests` its unit
   # tests, once, and the test jobs take them. The render tests are an hour of one such machine and the unit tests two,
   # nearly all of the two the edits in place: so the render tests are dealt to 32 machines and the unit tests to
-  # four, and a PR waits for the slowest share; the edits in place run where a PR has landed (`gpu-inplace`). (The
-  # runners' machines differ: one without AVX-512 takes three to five times as long over the same share as one with
-  # it, and a job gets either. The shares are sized for the slow one: up to ten minutes of it.)
+  # four, and a PR waits for the slowest share; the edits in place run where a PR has landed (`gpu-inplace`).
+  # Most of a render test's time is the device's compiler, which works on one core: they run two at a time (four are
+  # little faster and fill the machine's memory), and what their shaders compile to is kept (`gpu-shaders`). (The
+  # runners' machines differ: the compiler takes three to five times as long on one without AVX-512 as on one with it,
+  # and a job gets either. The shares are sized for the slow one with nothing kept: up to eight minutes of it.)
   lavapipe:
     name: "gpu: the software Vulkan device"
     needs: changes
@@ -290,9 +292,29 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           chmod +x "$RUNNER_TEMP/gpu/threert-render"
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.shaders
+          key: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-${{ github.run_id }}
+          restore-keys: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-
       - env:
           THREERT_BIN: ${{ runner.temp }}/gpu/threert-render
-        run: node tools/test-render.ts --shard ${{ matrix.shard }}/${{ strategy.job-total }} --known tests/render/known/lavapipe.txt
+        run: |
+          mkdir -p ~/.shaders && touch "$RUNNER_TEMP/restored"
+          export MESA_SHADER_CACHE_DIR="$HOME/.shaders"
+          node tools/test-render.ts --jobs 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }} --known tests/render/known/lavapipe.txt
+      # (What was compiled here, for `gpu-shaders`: the files named by a hash, not the device's index of them.)
+      - if: github.ref == 'refs/heads/main' && !cancelled()
+        run: |
+          mkdir "$RUNNER_TEMP/shaders" && cd ~/.shaders
+          find . -path './mesa_shader_cache/??/*' -type f -newer "$RUNNER_TEMP/restored" -exec cp --parents -t "$RUNNER_TEMP/shaders" {} +
+      - if: github.ref == 'refs/heads/main' && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-shaders-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shaders
+          if-no-files-found: ignore
+          retention-days: 1
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
@@ -301,6 +323,41 @@ jobs:
             out/tests/render/*.png
             out/tests/render/results.json
           retention-days: 7
+
+  # What the device compiled the render tests' shaders to, for the runs after this one: a change that leaves the shaders
+  # as they were, and most do, finds them compiled. One cache for all of the runners' machines (the device names a
+  # shader by its code, the machine's processor and its own build, and takes no other), which main's runs add to and
+  # every run reads. A shader is compiled anew after a week, so that those no longer in use go.
+  gpu-shaders:
+    name: "gpu: the compiled shaders, kept"
+    needs: gpu-render
+    if: github.ref == 'refs/heads/main' && !cancelled() && needs.gpu-render.result != 'skipped'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.shaders
+          key: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-${{ github.run_id }}
+          restore-keys: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gpu-shaders-*
+          path: ${{ runner.temp }}/shaders
+          merge-multiple: true
+      - id: new
+        run: |
+          mkdir -p ~/.shaders "$RUNNER_TEMP/shaders"
+          find ~/.shaders -type f -mtime +7 -delete
+          echo "files=$(find "$RUNNER_TEMP/shaders" -type f | wc -l)" | tee -a "$GITHUB_OUTPUT"
+          cp -r "$RUNNER_TEMP/shaders/." ~/.shaders
+          du -sh ~/.shaders
+      - if: steps.new.outputs.files != '0'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.shaders
+          key: shaders-${{ hashFiles('.github/actions/lavapipe/**') }}-${{ github.run_id }}
 
   voxel:
     name: "voxel: wasm32, tests, determinism"
