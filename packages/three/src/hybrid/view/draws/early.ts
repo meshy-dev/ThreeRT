@@ -2,12 +2,14 @@
 // a frame has. Here every object goes through the passes of the camera as soon as it is in the scene, wherever it is.
 import * as THREE from "three/webgpu";
 import { LeadingDraw, programKey, type Draw } from "../../../three-compat.ts";
+import { ShaderSteps } from "../../../shader-steps.ts";
 import { mutePrepassCallbacks } from "../../scene/callbacks.ts";
 
 /** What a frame spends on objects that have come later, in milliseconds. */
 const BUDGET = 2;
 
-/** One shader can take ten times the budget. The next frames then wait until that is paid off. */
+/** The buffers and the textures of an object, and one statement of a shader, can take longer than that. The next frames
+ * then wait until it is paid off. */
 export class SpareTime {
   private debt = 0;
   /** Of this frame. */
@@ -19,7 +21,7 @@ export class SpareTime {
     this.spent = this.objects = 0;
   }
 
-  get left() { return this.debt < BUDGET; }
+  get left() { return BUDGET - this.debt; }
 
   spend(milliseconds: number, owed: boolean) {
     this.spent += milliseconds;
@@ -33,8 +35,8 @@ const nothing = Object.freeze({ start: 0, count: 0, materialIndex: 0 });
 
 type Item = Parameters<THREE.StandardDrawingPipeline["pushRenderItem"]>;
 type Drawn = THREE.Object3D & { material?: THREE.Material | THREE.Material[]; geometry?: THREE.BufferGeometry; occlusionTest?: boolean };
-/** What an object had when it went through. */
-type Ready = { material: Drawn["material"]; geometry: Drawn["geometry"]; version: number; frame: number };
+/** What an object had when it went through, or `waits`: its shaders are not done. */
+type Ready = { material: Drawn["material"]; geometry: Drawn["geometry"]; version: number; frame: number; waits?: boolean };
 
 const versionOf = ({ material }: Drawn) =>
   Array.isArray(material) ? material.reduce((sum, m) => sum + (m?.version ?? 0), 0) : material?.version ?? 0;
@@ -43,6 +45,7 @@ const versionOf = ({ material }: Drawn) =>
  * far as the time allows. */
 export class EarlyDraws extends LeadingDraw {
   private readonly time: SpareTime;
+  private readonly steps = new ShaderSteps();
   private readonly scenes = new WeakMap<THREE.Scene, { key: string; ready: WeakMap<THREE.Object3D, Ready> }>();
   private ready = new WeakMap<THREE.Object3D, Ready>();
   private camera?: THREE.Camera;
@@ -76,15 +79,25 @@ export class EarlyDraws extends LeadingDraw {
         if (state.key !== key && state.key) this.ready = state.ready = new WeakMap();
         state.key = key;
       }
+      const all = () => draw(object, s, c, geometry, material, group, lights, clipping, id);
       if (group !== nothing) {
-        if (this.first) this.keep(object);
-        return draw(object, s, c, geometry, material, group, lights, clipping, id);
+        const begun = this.ready.get(object)?.waits;
+        if (this.first || begun) this.keep(object);
+        // What comes into the picture needs the rest of its shaders now.
+        if (begun) this.steps.draw(renderer, Infinity, all);
+        else all();
+        return;
       }
-      if (!this.takes(object)) return;
+      const ready = this.takes(object);
+      if (!ready || ready.waits) return;
       const restore = mutePrepassCallbacks(object), start = performance.now();
       this.drawing = true;
       try {
-        draw(object, s, c, geometry, material, group, lights, clipping, id);
+        if (this.first) all();
+        else if (!this.steps.draw(renderer, this.time.left, all)) {
+          ready.waits = true;
+          this.time.objects--;
+        }
       } finally {
         this.drawing = false;
         restore?.();
@@ -104,20 +117,22 @@ export class EarlyDraws extends LeadingDraw {
 
   /** An object can have several draws. The first one decides for all of them. */
   private takes(object: Drawn) {
-    if (this.ready.get(object)?.frame === this.frame) return true;
-    if (!this.first && !this.time.left) return false;
-    this.keep(object);
+    const known = this.ready.get(object);
+    if (known?.frame === this.frame) return known;
+    if (!this.first && this.time.left <= 0) return;
     this.time.objects++;
-    return true;
+    return this.keep(object);
   }
 
   private keep(object: Drawn) {
-    this.ready.set(object, { material: object.material, geometry: object.geometry, version: versionOf(object), frame: this.frame });
+    const ready: Ready = { material: object.material, geometry: object.geometry, version: versionOf(object), frame: this.frame };
+    this.ready.set(object, ready);
+    return ready;
   }
 
   private isReady(object: Drawn) {
     const known = this.ready.get(object);
-    return !!known && known.material === object.material && known.geometry === object.geometry && known.version === versionOf(object);
+    return !!known && !known.waits && known.material === object.material && known.geometry === object.geometry && known.version === versionOf(object);
   }
 
   override isCulled(object: Drawn, camera: THREE.Camera) {
