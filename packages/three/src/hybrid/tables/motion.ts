@@ -447,10 +447,12 @@ export class MotionTable {
       !(mesh instanceof THREE.InstancedMesh && (mesh.instanceColor || colorMorphs(mesh, m)))));
     const copies = shared ? count : 1;
     let span = this.packCopies && copies >= COPIES_PER_ROW ? COPIES_PER_ROW : 1;
-    let elsewhere = this.hold(batch, Math.ceil(count / span));
+    // Who has grown once does so again.
+    const grows = batch.room > 0;
+    let elsewhere = this.hold(batch, Math.ceil(count / span), grows);
     if (span > 1 && batch.offset * span + count > MAX_ROWS) {
       span = 1;
-      elsewhere = this.hold(batch, count) || elsewhere;
+      elsewhere = this.hold(batch, count, grows) || elsewhere;
     }
     batch.rewrite = elsewhere || batch.span !== span || batch.receiver !== receiver ||
       batch.skipReflection !== skipReflection || batch.color !== color || batch.metalness !== metalness;
@@ -492,11 +494,11 @@ export class MotionTable {
   }
 
   /** Gives a batch `count` rows one after the other. It keeps those that it has as long as they are enough, whatever comes,
-   * goes or grows before it: another place means that all of its rows are written. Returns whether they are others. */
-  private hold(batch: MotionBatch, count: number) {
+   * goes or grows before it: another place means that all of its rows are written. `grows`: there may soon be more. Returns
+   * whether they are others. */
+  private hold(batch: MotionBatch, count: number, grows: boolean) {
     if (batch.room >= count) return false;
-    // Who has grown once does so again.
-    const room = batch.room ? THREE.MathUtils.ceilPowerOfTwo(count) : count;
+    const room = grows ? THREE.MathUtils.ceilPowerOfTwo(count) : count;
     if (batch.room) this.free.give(batch.offset, batch.room);
     else this.holding.push(batch);
     batch.offset = this.free.take(batch.room = room);
