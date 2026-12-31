@@ -300,6 +300,8 @@ impl super::Device {
                 .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
                 let source = cull_triangles(source);
 
+                let source = super::inline::calls(source);
+
                 log::debug!(
                     "Naga generated shader for entry point '{ep}' and stage {naga_stage:?}\n{source}",
                     ep = stage.entry_point,
