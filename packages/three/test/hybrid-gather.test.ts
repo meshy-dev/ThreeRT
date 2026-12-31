@@ -2011,6 +2011,32 @@ function placingFixture() {
   return Object.assign(f, { placing: placing(f, new Map()) });
 }
 
+test("a cloud of points that has rested is followed when it moves again", () => {
+  const f = fixture();
+  placing(f, onGpu(f).memory);
+  const cloud = new T.Points(new T.BufferGeometry(), new T.PointsMaterial({ vertexColors: true }));
+  for (const name of ["position", "color"]) cloud.geometry.setAttribute(name, new T.Float32BufferAttribute(new Float32Array(3 * 1025), 3));
+  cloud.userData.threeRTEffect = { diameter: 1, batch: false };
+  f.scene.add(cloud);
+  let unwritten: boolean | undefined;
+  const { syncInstanced: sync } = f.world;
+  f.world.syncInstanced = (...args) => {
+    if (args[5] === 1025) unwritten = (args[1] & SYNC_UNWRITTEN) !== 0;
+    return sync(...args);
+  };
+  const next = () => { unwritten = undefined; f.frame(); return unwritten; };
+  for (let i = 0; i < 4; i++) next();
+  cloud.position.x = 3;
+  cloud.updateMatrixWorld();
+  assert.equal(next(), false);
+  for (let i = 0; i < 4; i++) next();
+  cloud.geometry.attributes.color.setX(7, 1);
+  assert.equal(next(), false);
+  f.draws.dispose();
+  cloud.geometry.dispose();
+  cloud.material.dispose();
+});
+
 test("copies are compared when the camera can have other ones than in the last frame", () => {
   for (const places of [true, false]) {
     const f = fixture(), { memory } = onGpu(f), place = new T.Matrix4();
