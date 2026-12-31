@@ -300,14 +300,16 @@ jobs:
       - env:
           THREERT_BIN: ${{ runner.temp }}/gpu/threert-render
         run: |
-          mkdir -p ~/.shaders && touch "$RUNNER_TEMP/restored"
-          export MESA_SHADER_CACHE_DIR="$HOME/.shaders"
+          # (A directory for each processor, by all that tells one from another: `gpu-shaders` says why.)
+          processor=$(awk '/^$/ { exit } /^(vendor_id|cpu family|model|stepping|flags)/' /proc/cpuinfo | sha256sum | cut -c1-16)
+          export MESA_SHADER_CACHE_DIR="$HOME/.shaders/$processor"
+          mkdir -p "$MESA_SHADER_CACHE_DIR" && touch "$RUNNER_TEMP/restored"
           node tools/test-render.ts --jobs 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }} --known tests/render/known/lavapipe.txt
       # (What was compiled here, for `gpu-shaders`: the files named by a hash, not the device's index of them.)
       - if: github.ref == 'refs/heads/main' && !cancelled()
         run: |
           mkdir "$RUNNER_TEMP/shaders" && cd ~/.shaders
-          find . -path './mesa_shader_cache/??/*' -type f -newer "$RUNNER_TEMP/restored" -exec cp --parents -t "$RUNNER_TEMP/shaders" {} +
+          find . -path './*/mesa_shader_cache/??/*' -type f -newer "$RUNNER_TEMP/restored" -exec cp --parents -t "$RUNNER_TEMP/shaders" {} +
       - if: github.ref == 'refs/heads/main' && !cancelled()
         uses: actions/upload-artifact@v7
         with:
@@ -325,9 +327,10 @@ jobs:
           retention-days: 7
 
   # What the device compiled the render tests' shaders to, for the runs after this one: a change that leaves the shaders
-  # as they were, and most do, finds them compiled. One cache for all of the runners' machines (the device names a
-  # shader by its code, the machine's processor and its own build, and takes no other), which main's runs add to and
-  # every run reads. A shader is compiled anew after a week, so that those no longer in use go.
+  # as they were, and most do, finds them compiled. Main's runs add to it and every run reads it. The device finds a
+  # shader by its code and its own build, but tells processors apart less finely than its compiler does: it takes what
+  # was compiled for a newer one and dies of an illegal instruction. So each processor has its own directory. A shader
+  # is compiled anew after a week, so that those no longer in use go.
   gpu-shaders:
     name: "gpu: the compiled shaders, kept"
     needs: gpu-render
@@ -352,7 +355,7 @@ jobs:
           find ~/.shaders -type f -mtime +7 -delete
           echo "files=$(find "$RUNNER_TEMP/shaders" -type f | wc -l)" | tee -a "$GITHUB_OUTPUT"
           cp -r "$RUNNER_TEMP/shaders/." ~/.shaders
-          du -sh ~/.shaders
+          du -h -d 1 ~/.shaders
       - if: steps.new.outputs.files != '0'
         uses: actions/cache/save@v6
         with:
@@ -539,7 +542,7 @@ jobs:
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:
-    needs: [changes, ts, renderer, lavapipe, gpu-build, gpu-build-tests, gpu-unit, gpu-inplace, gpu-render, voxel, physics, wasm, web, webgpu, webgpu-linux]
+    needs: [changes, ts, renderer, lavapipe, gpu-build, gpu-build-tests, gpu-unit, gpu-inplace, gpu-render, gpu-shaders, voxel, physics, wasm, web, webgpu, webgpu-linux]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
