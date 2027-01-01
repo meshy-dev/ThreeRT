@@ -5,13 +5,11 @@
 namespace {
 struct FrameStats {
     uint64_t real, presented, prepares, callbacks, generated, errors, resets, frame, enabled;
-    uint64_t rectWidth, rectHeight;
 };
 
 struct FrameGeneration : FsrRuntime {
     void* swapHandle{};
     FfxApiDimensions2D extent{};
-    FfxApiDimensions2D area{};
     ffxContext chain{}, generation{};
     // The SDK may dispatch interpolation from a worker thread. Never hold
     // this mutex while presenting or draining the presentation queues.
@@ -40,10 +38,8 @@ struct FrameGeneration : FsrRuntime {
         cfg.allowAsyncWorkloads = false;
         cfg.frameGenerationCallback = on ? interpolate : nullptr;
         cfg.frameGenerationCallbackUserContext = on ? this : nullptr;
-        // Match the canvas blit. The HTML overlay has its own surface.
-        // The motion and depth origin maps to the top left of this rectangle.
-        const auto rect = on ? area : extent;
-        cfg.generationRect = {0, 0, int(rect.width), int(rect.height)};
+        // The canvas fills the window. The HTML overlay has its own surface.
+        cfg.generationRect = {0, 0, int(extent.width), int(extent.height)};
         const auto rc = api.Configure(&generation, &cfg.header);
         if (!rc) enabled = on;
         return rc;
@@ -76,27 +72,19 @@ struct FrameGeneration : FsrRuntime {
 
     void stats(FrameStats* out, uint64_t count) const {
         *out = {real, count, prepares, callbacks.load(), generated.load(), errors.load(),
-                resets.load(), frame, uint64_t(enabled), area.width, area.height};
+                resets.load(), frame, uint64_t(enabled)};
     }
 };
 
 static uint32_t prepare(FrameGeneration* s, void* cmd, FfxApiResource depth, FfxApiResource motion,
                         uint32_t width, uint32_t height, float dx, float dy, float fov,
-                        float nearPlane, float farPlane, const float* world, float ms, bool reset,
-                        uint32_t rectWidth, uint32_t rectHeight) {
+                        float nearPlane, float farPlane, const float* world, float ms, bool reset) {
     std::lock_guard lock(s->effect);
     // A window resize can temporarily put the canvas ahead of the
     // swapchain. Skip interpolation, never import an out-of-range guide.
-    if (!rectWidth && !rectHeight) {
-        rectWidth = s->extent.width;
-        rectHeight = s->extent.height;
-    }
-    if (s->drained || width > rectWidth || height > rectHeight ||
-        rectWidth > s->extent.width || rectHeight > s->extent.height)
-        return FFX_API_RETURN_OK;
-    if (s->prepared) return FFX_API_RETURN_ERROR_PARAMETER;
-    reset |= !s->enabled || rectWidth != s->area.width || rectHeight != s->area.height;
-    s->area = {rectWidth, rectHeight};
+    if (s->drained || width > s->extent.width || height > s->extent.height) return FFX_API_RETURN_OK;
+    // A picture that was never presented (a lost surface, two draws in one turn) is no neighbor of this one.
+    reset |= !s->enabled || s->prepared;
     auto rc = s->configure(true);
     if (rc) return rc;
     ffxDispatchDescFrameGenerationPrepareV2 pass{};

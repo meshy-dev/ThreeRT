@@ -65,8 +65,6 @@ unsafe extern "C" {
         world: *const f32,
         ms: f32,
         reset: bool,
-        rect_width: u32,
-        rect_height: u32,
     ) -> u32;
 }
 
@@ -172,8 +170,6 @@ pub(super) fn record(
                     world.as_ptr(),
                     ms,
                     reset,
-                    frame.generation_size[0],
-                    frame.generation_size[1],
                 );
                 ensure!(code == 0, "FG DirectX 12 prepare failed (code {code})");
             }

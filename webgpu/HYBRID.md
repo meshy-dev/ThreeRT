@@ -777,7 +777,7 @@ The options below make a traced city fit into 33 ms on an Adreno 740. All are of
 
 Read `stats.visibleTriangles` and `stats.rayChunks` to check that the first two are in use.
 
-### AMD FSR on Vulkan
+### AMD FSR
 
 The hybrid `fsr` option uses the official temporal upscaler from FSR SDK 2.4. On Windows x64, set `FSR_SDK` to the directory containing `Kits/FidelityFX` and `VULKAN_SDK` to the Vulkan SDK root. A native build with `--upscaler fsr` includes the SDK automatically. Use `--with-fsr` to include it without changing the default mode.
 
@@ -787,7 +787,9 @@ npm run build:hybrid -- --with-fsr
 npm run check:hybrid -- --require-rt --require-fsr --window
 ```
 
-The build stages both signed Vulkan runtime DLLs and the SDK license alongside the executable. The SDK chooses its provider on the renderer's Vulkan device. Check `stats.upscaler` and `stats.upscalerVersion` together. With SDK 2.4, eligible hardware can select 4.1.2 and other devices can select 3.1.6. Use `--require-fsr4` to require a 4.x runtime during validation. The application passes linear HDR, reverse infinite depth and unjittered pixel motion. The optional translucency and reactive masks are not supplied. Changing the primary dimensions reuses the provider allocation and resets history.
+The build stages the signed runtime DLLs for Vulkan and D3D12 and the SDK license alongside the executable. The SDK chooses its provider on the renderer's device. `THREERT_FSR_VERSION=3.1` takes the 3.1 upscaler instead. Check `stats.upscaler` and `stats.upscalerVersion` together. With SDK 2.4, eligible hardware can select 4.1.2 and other devices can select 3.1.6. Use `--require-fsr4` to require a 4.x runtime during validation. The application passes linear HDR, reverse infinite depth and unjittered pixel motion. The optional translucency and reactive masks are not supplied. Changing the primary dimensions reuses the provider allocation and resets history.
+
+Views without rays can have the same upscaler, and generated frames. See [raster upscaling and frame generation](../docs/FSR-RASTER.md).
 
 The selected native provider can negotiate its input dimensions. If a native provider cannot run, the hybrid view uses the built-in temporal resolve and exposes the reason in `reconstructionFallback`. Motion and guide textures use the primary render resolution. Temporal modes jitter a full perspective view and restore the camera before post-processing. Partial or XR views and preserved backgrounds that need an existing target bypass reconstruction. OIDN is an explicit, blocking offline operation on the final HDR image. Its hybrid path currently uses color alone.
 

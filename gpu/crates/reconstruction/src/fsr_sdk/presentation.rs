@@ -16,8 +16,6 @@ pub struct FrameStats {
     pub resets: u64,
     pub frame: u64,
     pub enabled: u64,
-    pub rect_width: u64,
-    pub rect_height: u64,
 }
 
 unsafe extern "C" {
@@ -63,8 +61,6 @@ unsafe extern "C" {
         world: *const f32,
         ms: f32,
         reset: bool,
-        rect_width: u32,
-        rect_height: u32,
     ) -> u32;
 }
 
@@ -308,8 +304,6 @@ impl Presentation {
                 world.as_ptr(),
                 ms,
                 reset,
-                frame.generation_size[0],
-                frame.generation_size[1],
             )
         };
         ensure!(rc == 0, "frame generation prepare failed (code {rc})");

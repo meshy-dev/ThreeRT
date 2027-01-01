@@ -7,11 +7,12 @@ use ash::{google, khr, vk};
 use wgpu_sync::{Mutex, MutexGuard};
 
 use crate::vulkan::{
-    DeviceShared, InstanceShared, PnextChain, conv, map_host_device_oom_and_lost_err,
+    conv, map_host_device_oom_and_lost_err,
     semaphore_list::SemaphoreType,
     swapchain::{
         Surface, SurfaceTextureMetadata, Swapchain, SwapchainSubmissionSemaphoreGuard, WindowHandle,
     },
+    DeviceShared, InstanceShared, PnextChain,
 };
 
 pub(crate) struct NativeSurface {
@@ -547,10 +548,7 @@ impl Swapchain for NativeSwapchain {
         // Spend a single budget across semaphore reuse, acquisition and image
         // readiness. Keep the driver's original timeouts for other callers.
         let budget = self.acquire_budget.map(|limit| {
-            (
-                std::time::Instant::now(),
-                limit.min(Duration::from_nanos(timeout_ns)),
-            )
+            (std::time::Instant::now(), limit.min(Duration::from_nanos(timeout_ns)))
         });
         let remaining = || match budget {
             Some((start, limit)) => limit.saturating_sub(start.elapsed()).as_nanos() as u64,
@@ -593,7 +591,7 @@ impl Swapchain for NativeSwapchain {
                     Some(owner) => owner.acquire(
                         remaining(),
                         acquire_semaphore_guard.acquire,
-                        self.fence.unwrap_or_default(),
+                        self.fence.unwrap_or_else(vk::Fence::null),
                     ),
                     None => self.functor.acquire_next_image(
                         self.raw,
@@ -613,10 +611,10 @@ impl Swapchain for NativeSwapchain {
             Ok(pair) => pair,
             Err(error) => {
                 return match error {
-                    vk::Result::TIMEOUT | vk::Result::NOT_READY => {
-                        Err(crate::SurfaceError::Timeout)
+                    vk::Result::TIMEOUT | vk::Result::NOT_READY => Err(crate::SurfaceError::Timeout),
+                    vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                        Err(crate::SurfaceError::Outdated)
                     }
-                    vk::Result::ERROR_OUT_OF_DATE_KHR => Err(crate::SurfaceError::Outdated),
                     vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
                     // We don't use VK_EXT_full_screen_exclusive
                     // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT

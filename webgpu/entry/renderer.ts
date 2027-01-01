@@ -2,13 +2,13 @@
 // bundle. The normal Three.js build, the app's files and the renderer
 // prototype are untouched. Only presentation sources and explicit opt-ins enter the RT pass.
 import { installDrawingPipeline } from "../js/admission.ts";
-import { StandardDrawingPipeline, QuadMesh, Scene, NodeMaterial, type Object3D, type Camera, type Vector2 } from "three/webgpu";
+import { StandardDrawingPipeline, QuadMesh, Scene, type Object3D, type Camera, type Vector2 } from "three/webgpu";
 import { type ReflectionDebugView, createExposureMeter, createMotionResolve, createWhiteBalance, HybridRenderer, type HybridRendererParameters, createHybridPass, drawLamps, renderRasterView } from "@threert/three/hybrid";
 import { drawsAgain } from "./frames.ts";
 import { lightingOptions } from "./lighting.ts";
 import { bindWindow, unbindWindow, sys } from "./platform.ts";
-import { RasterReconstruction } from "./raster.ts";
-import type { RasterOptions } from "./raster-options.ts";
+import { RasterReconstruction, rasterCapabilities } from "./raster.ts";
+import { RasterOptionsState, type RasterOptions } from "./raster-options.ts";
 import { CoverageTimeline } from "./timeline.ts";
 export * from "three/webgpu";
 
@@ -23,22 +23,22 @@ export class WebGPURenderer extends HybridRenderer {
   get rayTracingEnabled() {
     return !this.released && sys.mode !== "raster" && sys.mode !== "maps";
   }
-  private rasterReconstruction?: RasterReconstruction;
 
-  private rasterControls() {
-    if (this.released || sys.mode !== "raster") throw new Error("An active raster renderer is required");
-    return this.rasterReconstruction ??= new RasterReconstruction(this, this.views, sys);
-  }
+  private readonly rasterOptions = new RasterOptionsState(sys, () =>
+    sys.mode === "raster" && !this.released ? rasterCapabilities() : 0);
+  private reconstruction?: RasterReconstruction;
 
-  getRasterOptions() { return this.rasterControls().options.get(); }
+  /** Upscaling and frame generation of a view without rays: what was asked for, and what this host has. */
+  getRasterOptions() { return this.rasterOptions.get(); }
+
+  /** Counts from the next picture on. */
+  setRasterOptions(update: Partial<RasterOptions>) { return this.rasterOptions.set(update); }
 
   override getDrawingBufferSize(target: Vector2) {
     const size = super.getDrawingBufferSize(target);
-    return this.rasterReconstruction?.inputSize(size) ?? size;
+    return this.reconstruction?.inputSize(size) ?? size;
   }
 
-  /** Updates apply together at the next top-level presentation. */
-  setRasterOptions(update: Partial<RasterOptions>) { return this.rasterControls().options.set(update); }
   private auxScenes?: WeakSet<Scene>;
   private readonly explicit: boolean;
   private rayScale?: number;
@@ -114,20 +114,13 @@ export class WebGPURenderer extends HybridRenderer {
     return this.rayTracingEnabled ? this.ensurePass() : undefined;
   }
 
-  override renderObject(...args: Parameters<HybridRenderer["renderObject"]>) {
-    const material = args[4];
-    if (material instanceof NodeMaterial && material.fragmentNode && this.rasterReconstruction?.ownsMotionPass()) {
-      return this.rasterReconstruction.drawFragment(material, () => super.renderObject(...args));
-    }
-    super.renderObject(...args);
-  }
-
   override render(scene: Object3D, camera: Camera) {
     if (this.drawing || this.released || !this.initialized) return super.render(scene,camera);
     if (sys.mode === "raster") {
       this.skipped = true;
-      if (scene instanceof QuadMesh && this.getRenderTarget() === null) {
-        return this.rasterControls().draw(scene, () => this.renderBase(scene, camera));
+      if (scene instanceof QuadMesh && !this.getRenderTarget() && rasterCapabilities()) {
+        this.reconstruction ??= new RasterReconstruction(this, this.views, this.rasterOptions);
+        return this.reconstruction.draw(scene, () => this.renderBase(scene, camera));
       }
       if (!(scene instanceof Scene)) return this.renderBase(scene, camera);
       const target = this.getRenderTarget();
@@ -193,7 +186,7 @@ export class WebGPURenderer extends HybridRenderer {
   }
 
   override dispose() {
-    this.rasterReconstruction?.dispose();
+    this.reconstruction?.dispose();
     this.auxScenes = undefined;
     unbindWindow(this.domElement);
     return super.dispose();

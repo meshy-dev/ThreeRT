@@ -1,74 +1,77 @@
 # Raster upscaling and frame generation on Windows
 
-The optional `--with-fsr` build of the hybrid host can run AMD's upscaler and frame generation independently in `--mode raster`. The renderer keeps the application's scene, camera, tone mapping and final composition. Ray queries are optional. This integration is experimental.
+A `--with-fsr` build of the hybrid host can enlarge a view that is drawn without rays (`--mode raster`) with AMD's temporal upscaler, and show a generated frame between every two that the game draws. Each of the two works without the other. The game keeps its scene, its TSL graph, its tone mapping and its HUD, and its repository holds nothing for this. It runs on Windows x64 with Vulkan or D3D12 and is experimental.
 
 ## Build and launch
 
-Use Windows x64, the public [AMD FSR SDK 2.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0) and Vulkan headers. Set `FSR_SDK` to the directory containing `Kits/FidelityFX` and `VULKAN_SDK` to the directory containing `include/vulkan`. The build tool stages the six signed AMD runtime libraries and the SDK license alongside the executable. The native bindings are compiled into the host. A build without `--with-fsr` has no AMD runtime dependency.
+Get the public [AMD FSR SDK 2.4](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0) and Vulkan headers. `FSR_SDK` is the directory that contains `Kits/FidelityFX`, `VULKAN_SDK` the one that contains `include/vulkan`. The build puts AMD's six signed libraries and their license beside the executable. A build without `--with-fsr` has none of it.
 
 ```powershell
 node tools/build.ts --renderer hybrid --entry path/to/index.html --bundler vite --with-fsr
-$env:WGPU_BACKEND = 'dx12'
-$env:THREERT_FSR_VERSION = '3.1'
+$env:WGPU_BACKEND = 'vulkan'
+$env:WGPU_VULKAN_SWAPCHAIN_KIND = 'native'
+.\out\hybrid-vendor\threert-hybrid.exe --window --mode raster --upscaler fsr --render-scale 0.6666667 --frame-generation fsr
 ```
 
-For Vulkan, set `WGPU_BACKEND=vulkan` and `WGPU_VULKAN_SWAPCHAIN_KIND=native`. Select the backend before launching the host. The optional `THREERT_FSR_VERSION=3.1` selects an advertised 3.1 upscaler. By default the SDK selects its preferred provider.
-
-On D3D12, wgpu can fall back to FXC if it cannot load DXC. If the application's compute shaders fail with FXC error X3511, make a matching, trusted x64 `dxcompiler.dll` and `dxil.dll` from the Windows SDK available to the process. The FSR build does not distribute these files.
-
-Add these flags to the windowed invocation of the host.
-
-| Initial state | Arguments |
+| Flag | Meaning |
 | --- | --- |
-| Neither effect | `--window --mode raster --fsr-live` |
-| Upscaling | `--window --mode raster --fsr-live --upscaler fsr --render-scale 0.75` |
-| Frame generation at native resolution | `--window --mode raster --fsr-live --frame-generation fsr` |
-| Both | `--window --mode raster --fsr-live --upscaler fsr --render-scale 0.75 --frame-generation fsr` |
+| `--upscaler fsr` | Starts with the upscaler. |
+| `--render-scale N` | The input of the upscaler over the display, a side, from 1/3 to 1. 2/3 is the default, which AMD calls Quality. |
+| `--frame-generation fsr` | Starts with generated frames. |
+| `--frame-generation ready` | Starts without them in a window that can show them, for a game with a switch in its menu. |
 
-`--fsr-live` arms the presenter even when interpolation starts disabled. A fixed configuration can omit this flag. In that case the host only requests the interpolation swapchain if `--frame-generation fsr` is specified. The native swapchain remains available when the optional provider cannot be created.
+Without `--frame-generation` the window has its usual swapchain and cannot show generated frames later.
 
-## Canvases with a separate HTML sidebar
+For D3D12 set `WGPU_BACKEND=dx12`. wgpu falls back to FXC where it finds no DXC, and some compute shaders then fail with error X3511. Put `dxcompiler.dll` and `dxil.dll` from the Windows SDK beside the executable. The build does not bring them.
 
-The default window blit stretches the canvas to the client area. A page that puts a full-density 3D canvas at the top left and reserves the remaining pixels for HTML can opt into `THREERT_CANVAS_FIT=native`. The host then draws that canvas at its physical dimensions. Both the real blit and the AMD [generation rectangle](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-api/) use the same origin and output size. The swapchain stays at full window size. The area resets temporal history when its dimensions change. If the canvas exceeds the current window during resize the host falls back to fitting it and skips interpolation for that frame.
+The SDK chooses the version of its upscaler for the device. `THREERT_FSR_VERSION=3.1` takes the 3.1 one instead, for traced views too.
 
-This setting assumes a top-left canvas with a one-to-one CSS-to-physical pixel mapping after applying the device pixel ratio. Use the default mode for intentionally low-resolution canvases stretched across the window. Arbitrary CSS placement, transforms and independent output rectangles are outside this option. `rasterFrameStats().generationSize` in the parsed diagnostic JSON reports the last configured interpolation dimensions in pixels.
-
-## Changing settings
-
-A settings menu can call these methods on the active native renderer after initialization.
+## Settings in a game
 
 ```js
 const options = renderer.getRasterOptions()
 upscaling.disabled = !options.upscalingAvailable
 interpolation.disabled = !options.frameGenerationAvailable
-upscaling.checked = options.upscaler === "fsr"
-interpolation.checked = options.frameGeneration
 
-upscaling.onchange = () => renderer.setRasterOptions({
-  upscaler: upscaling.checked ? "fsr" : "off",
-  renderScale: 0.75
-})
-interpolation.onchange = () => renderer.setRasterOptions({
-  frameGeneration: interpolation.checked
-})
+upscaling.onchange = () => renderer.setRasterOptions({ upscaler: upscaling.checked ? "auto" : "off", renderScale: 2/3 })
+interpolation.onchange = () => renderer.setRasterOptions({ frameGeneration: interpolation.checked })
 ```
 
-Changes apply together on the next top-level presentation. Each renderer owns its own settings. The setter validates a partial update before changing any setting and accepts render scales from 0.5 to 1. Availability describes the loaded native providers. An unsupported render graph still uses the normal draw. Applications targeting additional hosts can feature-detect these methods.
+Each setting is a request, and a game makes the same ones on every device. Where the host has no upscaler or no such swapchain, the view is drawn as it would be without, and the two `Available` fields say so. `auto` is whichever upscaler the host has. All values of one call count from the next picture on. A value that is wrong throws, and then none of them changes. If a provider refuses at run time, that picture is lost, the console says why and the game goes on without it.
 
-## Scope and implementation
+`frameGenerationAvailable` is known once the window is open, so read it when the menu opens and not in the first lines of the page.
 
-- `webgpu/entry/raster-options.ts` owns options. `webgpu/entry/raster.ts` identifies a single perspective world pass in a RenderPipeline ending in a QuadMesh. It preserves the MSAA layout and uses a separate quad material for the upscaled result. Multiple eligible views, an existing custom MRT and an already downscaled world are skipped.
-- The renderer supplies conventional depth, motion, camera data and optionally HDR color. Three.js custom position nodes without deformation history use an approximation of the previous vertex. The renderer keeps separate HTML overlays outside interpolation. UI already baked into the canvas may be interpolated.
-- `gpu/crates/reconstruction/src/raster.rs` packs guides on the GPU. `fsr_sdk/common.h` and `fsr_sdk/frame_generation.h` share the public AMD descriptor setup. Toggling a mode or changing size invalidates temporal history. Menus without fresh motion data disable interpolation.
-- `fsr_sdk/dx12.rs` and `fsr_sdk/dx12.cpp` borrow the D3D12 direct queue, textures and command list. The HWND provider creates the [AMD DXGI proxy](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-swap-chain/) before acquisition of back buffers.
-- `fsr_sdk/presentation.rs` and `fsr_sdk.cpp` use a native Vulkan swapchain with four queues in one graphics and compute family. The platform-specific `presentation.rs` files in the vendored `wgpu-hal` keep swapchain ownership local to a surface. The rest of the renderer continues to submit through wgpu.
+## What is enlarged
 
-Custom color-only `fragmentNode` materials bypass Three.js's default MRT setup. Inside the reconstruction pass, the renderer retains their final color and adds the motion output. Materials without depth writes preserve the velocity behind them. This is an approximation for translucent particles and volumes, which lack their own motion history. The integration leaves application-owned output structs untouched.
+The view is the one perspective `pass()` of a RenderPipeline that is drawn to the canvas. The upscaler takes its HDR picture right before the tone mapping. Everything that feeds this picture, such as bloom, is drawn at the size of the input, and a `setResolutionScale` of its own counts from there. What comes after the tone mapping, the canvas and the HTML overlay have the size of the display. (A [traced view](../webgpu/HYBRID.md#quality-and-reconstruction) is enlarged before its post effects.)
 
-The worker can still own the previous interpolation slot when the renderer finishes the world pass. Before preparing the next frame, the bridge waits for the worker's presentation reply with the same 24 ms budget as the Windows Vulkan window. A timeout skips interpolation for this frame, keeps upscaling if requested and lets the next prepared frame reset its history. Normal rendering without frame generation does not take this wait.
+The view is drawn as usual, with a line in the console that says why, if it
 
-During reconstruction, the world and auto-sized effects feeding the HDR image share one internal drawing-buffer size. A half-resolution pass uses half of the internal size on each axis. Its own resolution setting is preserved. The final output transform, canvas, foreground layers and HTML overlay retain their display dimensions. Effects with explicit texture dimensions continue to own their sizes.
+- has outputs of its own (`setMRT`), or there are several worlds or several tone mappings,
+- already has a resolution scale,
+- uses reversed or logarithmic depth, a view offset or XR.
 
-## Verification
+A scene that is rendered straight to the canvas is not enlarged either.
 
-Run the raster option and hybrid view tests, the Windows FSR host tests, and an interactive run on each backend. Verify both transitions to and from each mode and a resize. For diagnostics, `__native.gpu.rasterFrameStats()` returns JSON counters for this purpose. Compare differences over an interval without a resize. Swapchain counters restart on recreation. Use the actual frame-generation dispatch count (`generated`) separately from application draws and the provider's presentation count. Presentation counts can include queued frames and do not measure physical monitor refreshes.
+Motion comes from three.js's velocity. A `positionNode` has no history of its deformation, so its vertices count as moved with their object and the camera. Smoke and glass that write no depth have the motion of what is behind them. Text that is drawn into the canvas takes part in generated frames. HTML does not.
+
+## Implementation
+
+| Where | What |
+| --- | --- |
+| `webgpu/entry/raster-options.ts` | The requests, and what the host has |
+| `webgpu/entry/raster.ts` | Finds the view, gives it a motion output and swaps the picture under the tone mapping |
+| `packages/three/src/hybrid/passes/upscale/view-input.ts` | Jitter, texture detail and outputs of the input, shared with traced views |
+| `gpu/crates/reconstruction/src/raster.rs` | Packs depth and motion on the GPU and runs the upscaler |
+| `gpu/crates/reconstruction/src/fsr_sdk` | AMD's SDK on Vulkan and D3D12, and its swapchains |
+| `presentation.rs` in the vendored `wgpu-hal` | Lets a surface bring its own swapchain. It knows nothing of the SDK. |
+
+Generated frames are shown by a worker of the SDK. Before the next frame is prepared, the host waits up to 24 ms for its answer. After that this frame goes without a generated one and the history starts again.
+
+## Checks
+
+```powershell
+npm run check:hybrid -- --window --require-fsr --only raster-fsr,raster-fsr-window
+```
+
+This needs a device with ray queries, as `--require-fsr` does for the rest. Run it for both backends. `JSON.parse(__native.gpu.rasterFrameStats())` has the counters of the running window: `upscale` pictures enlarged, `generated` frames made, `presented` by the SDK and `provider`, its version. Compare them over a stretch without a resize, since a new swapchain starts from zero. They count what was handed over, not what the monitor showed.

@@ -1,20 +1,17 @@
 //! JS renderer -> renderer-owned GPU textures. Only camera parameters and
 //! texture IDs cross the boundary, never pixel data.
 use crate::{Gpu, State};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use threert_reconstruction::raster::RasterInputs;
 
 pub(crate) fn stats(g: &Gpu, st: &State) -> String {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let tick = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.;
     let view = &st.raster_fsr;
     let s = g.context.frame_generation_stats().unwrap_or_default();
     serde_json::json!({
         "record": view.frames, "upscale": view.upscaled, "provider": view.provider(),
         "real": s.real, "presented": s.presented, "prepares": s.prepares,
         "callbacks": s.callbacks, "generated": s.generated, "errors": s.errors,
-        "resets": s.resets, "frame": s.frame, "enabled": s.enabled != 0, "tick": tick,
-        "generationSize": [s.rect_width, s.rect_height],
+        "resets": s.resets, "frame": s.frame, "enabled": s.enabled != 0,
     })
     .to_string()
 }
@@ -56,7 +53,6 @@ pub(crate) fn record(
         fov: p[2],
         jitter: [p[3], p[4]],
         reset: p[5] != 0.,
-        native_canvas: crate::canvas::native_fit(),
         world: (generate && ready).then(|| std::array::from_fn(|i| p[i + 6])),
     };
     crate::ray::before_build(g, st);

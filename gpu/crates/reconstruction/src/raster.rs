@@ -15,8 +15,6 @@ pub struct RasterInputs<'a> {
     pub fov: f32,
     pub jitter: [f32; 2],
     pub reset: bool,
-    /// The window blit preserves the output dimensions at the top left.
-    pub native_canvas: bool,
     pub world: Option<[f32; 16]>,
 }
 
@@ -30,13 +28,17 @@ pub struct RasterView {
 }
 
 impl Context {
+    /// Whether the SDK's libraries for this backend are beside the executable. Asked every frame, looked up once.
     pub fn raster_fsr_available(&self) -> bool {
-        match self.adapter_info.backend {
+        static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FOUND.get_or_init(|| match self.adapter_info.backend {
             wgpu::Backend::Vulkan => fsr_sdk::loader_path("amd_fidelityfx_upscaler_vk.dll").is_ok(),
             wgpu::Backend::Dx12 => fsr_sdk::loader_path("amd_fidelityfx_upscaler_dx12.dll").is_ok(),
             _ => false,
-        }
+        })
     }
+
+    /// Whether the window's swapchain can show generated frames.
     pub fn frame_generation_active(&self) -> bool {
         self.presentation.as_ref().is_some_and(|p| p.active())
     }
@@ -61,7 +63,6 @@ impl RasterView {
             jitter,
             fov,
             reset,
-            native_canvas,
             world,
         } = input;
         ensure!(
@@ -149,11 +150,6 @@ impl RasterView {
         guides.encode(gpu, encoder, depth, velocity);
         let frame = Inputs {
             size,
-            generation_size: if native_canvas {
-                color.map_or(size, |(_, dst)| [dst.width(), dst.height()])
-            } else {
-                [0, 0]
-            },
             depth: &guides.targets[0],
             motion: &guides.targets[1],
             color: views.as_ref().map(|(src, dst)| (src, dst)),

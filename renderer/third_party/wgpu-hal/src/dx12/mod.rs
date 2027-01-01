@@ -83,9 +83,8 @@ mod conv;
 mod descriptor;
 mod device;
 mod instance;
-mod presentation;
-pub use presentation::{ComInterface, SwapchainProvider, SwapchainProxy};
 mod pipeline_desc;
+mod presentation;
 mod sampler;
 mod shader_compilation;
 mod suballocation;
@@ -100,6 +99,7 @@ use suballocation::Allocator;
 use wgpu_sync::atomic::AtomicU64;
 use wgpu_sync::{Mutex, RwLock};
 use windows::{
+    core::{Free as _, Interface},
     Win32::{
         Foundation,
         Graphics::{
@@ -109,7 +109,6 @@ use windows::{
         },
         System::Threading,
     },
-    core::{Free as _, Interface},
 };
 
 use crate::auxil::{
@@ -130,6 +129,7 @@ use crate::auxil::{
 // part of the DX12 public API via `D3D12ExposeAdapterResult`, so re-export it to keep
 // `wgpu_hal::dx12::CreateDeviceError` stable.
 pub use crate::auxil::dxgi::d3d12_lib::CreateDeviceError;
+pub use presentation::{ComInterface, SwapchainProvider, SwapchainProxy};
 
 struct D3DBlob(Direct3D::ID3DBlob);
 
@@ -1183,6 +1183,7 @@ impl crate::Surface for Surface {
             .take()
             .and_then(|sc| unsafe { sc.release_resources() });
         let swap_chain = match old {
+            //Note: this path doesn't properly re-initialize all of the things
             Some(raw) => {
                 let result = unsafe {
                     raw.ResizeBuffers(

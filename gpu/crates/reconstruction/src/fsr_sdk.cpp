@@ -170,10 +170,9 @@ extern "C" void threert_fsr_stats(FsrSwapchain* s, FrameStats* stats) {
 
 extern "C" uint32_t threert_fsr_prepare(FsrSwapchain* s, VkCommandBuffer cmd, VkImage depth, VkImage motion,
                                        uint32_t width, uint32_t height, float dx, float dy, float fov,
-                                       float nearPlane, float farPlane, const float* world, float ms, bool reset,
-                                       uint32_t rectWidth, uint32_t rectHeight) {
+                                       float nearPlane, float farPlane, const float* world, float ms, bool reset) {
     const FfxApiDimensions2D size{width, height};
     return prepare(s, cmd, image(depth, VK_FORMAT_R32_SFLOAT, size),
                    image(motion, VK_FORMAT_R16G16_SFLOAT, size), width, height, dx, dy,
-                   fov, nearPlane, farPlane, world, ms, reset, rectWidth, rectHeight);
+                   fov, nearPlane, farPlane, world, ms, reset);
 }

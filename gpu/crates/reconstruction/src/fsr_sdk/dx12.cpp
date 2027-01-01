@@ -124,7 +124,7 @@ extern "C" uint32_t threert_dx12_prepare(DxgiChain* s, ID3D12GraphicsCommandList
                                          ID3D12Resource* depth, ID3D12Resource* motion,
                                          uint32_t width, uint32_t height, float dx, float dy,
                                          float fov, float nearPlane, float farPlane, const float* world,
-                                         float ms, bool reset, uint32_t rectWidth, uint32_t rectHeight) {
+                                         float ms, bool reset) {
     return prepare(s, cmd, image(depth, DXGI_FORMAT_R32_FLOAT), image(motion, DXGI_FORMAT_R16G16_FLOAT),
-                   width, height, dx, dy, fov, nearPlane, farPlane, world, ms, reset, rectWidth, rectHeight);
+                   width, height, dx, dy, fov, nearPlane, farPlane, world, ms, reset);
 }

@@ -131,7 +131,7 @@ impl UpscaleProvider for Fsr {
     }
 
     fn prepare(&mut self, gpu: &Context, size: ReconstructionSize) -> Result<Prepared> {
-        let prefer_31 = self.raster && std::env::var("THREERT_FSR_VERSION").as_deref() == Ok("3.1");
+        let prefer_31 = std::env::var("THREERT_FSR_VERSION").as_deref() == Ok("3.1");
         if gpu.adapter_info.backend == wgpu::Backend::Dx12 {
             let (native, version) = dx12::create(gpu, size.output, self.raster, prefer_31)?;
             self.native = Some(Arc::new(native));
@@ -186,7 +186,6 @@ impl UpscaleProvider for Fsr {
         let [dx, dy] = frame.jitter;
         let inputs = Inputs {
             size: frame.size.input,
-            generation_size: [0, 0],
             depth: frame.depth,
             motion: frame.motion,
             color: Some((frame.color, frame.output)),
@@ -204,8 +203,6 @@ impl UpscaleProvider for Fsr {
 
 pub(crate) struct Inputs<'a> {
     pub size: [u32; 2],
-    /// [0, 0] preserves full-backbuffer interpolation.
-    pub generation_size: [u32; 2],
     pub depth: &'a wgpu::TextureView,
     pub motion: &'a wgpu::TextureView,
     pub color: Option<(&'a wgpu::TextureView, &'a wgpu::TextureView)>,

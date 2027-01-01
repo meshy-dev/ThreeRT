@@ -1,7 +1,7 @@
 // Hidden native windows. They run one after the other, only with `--window` or `--dx12`.
 import { strict as assert } from "node:assert";
 import { join } from "node:path";
-import { check, entry, flag, readings, root, run } from "./harness.ts";
+import { check, entry, flag, rasterStats, readings, requireFSR, root, run } from "./harness.ts";
 import { project } from "./project.ts";
 import { passOutput } from "./views.ts";
 
@@ -87,3 +87,28 @@ if (flag("--window")) check("window-project", async () => {
   assert.deepEqual(draws.slice(0, 2).map(r => [r.reflectionRayWidth, r.historyFrames]), [[241, 1], [241, 1]]);
   assert.match(changed, /presented 18 application frames/);
 }, { alone: true });
+// The counters of the host's upscaler and of AMD's swapchain while a game changes its settings.
+if (requireFSR) check("raster-fsr-window", async () => {
+  const size = ["--size", "1281x721"], live = ["--mode", "raster", "--frame-generation"];
+  const fsr = { upscaler: "fsr", renderScale: 2/3 }, off = { upscaler: "off" };
+  const stages: { upscaler?: string; renderScale?: number; frameGeneration?: boolean }[] = [off, fsr, { ...fsr, frameGeneration: true }, { renderScale: .5 }, off, { frameGeneration: false }, fsr];
+  const script = await entry("raster-fsr", {}, { as: "raster-fsr-stages", before: `globalThis.stages = ${JSON.stringify(stages)};\n` });
+  const log = await run([...size, ...live, "ready", "--window-bench", "--frames", String(12 * stages.length), "--script", script], true);
+  const counts = rasterStats(log);
+  assert.equal(counts.length, 2 * stages.length);
+  let upscaler = "off", generates = false;
+  for (const [i, stage] of stages.entries()) {
+    upscaler = stage.upscaler ?? upscaler;
+    generates = stage.frameGeneration ?? generates;
+    const [from, to] = [counts[2 * i], counts[2 * i + 1]], what = `stage ${i}: ${JSON.stringify([from, to])}`;
+    // Eight frames lie between the two, and one of them is drawn twice.
+    assert.equal(to.upscale - from.upscale, upscaler === "off" ? 0 : 9, what);
+    assert.ok(generates ? to.generated - from.generated >= 6 : to.generated === from.generated, what);
+    assert.equal(to.errors, 0, what);
+  }
+  // Keys, the pointer, a new size and a new mode, in a window that generates frames from the start.
+  const resized = await run([...live, "fsr", "--upscaler", "fsr", "--window-test", "--script", await entry("raster-fsr")], true);
+  assert.match(resized, /presented 18 application frames/);
+  assert.ok(rasterStats(resized).some(s => s.generated > 0), "no generated frame");
+  assert.ok(rasterStats(resized).every(s => !s.errors));
+}, { rays: false, alone: true });
