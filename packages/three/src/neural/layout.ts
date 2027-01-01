@@ -29,6 +29,8 @@ export interface Layout {
   inputs: Input[];
   /** `position` is counted from here. */
   origin: [number, number, number];
+  /** Taught on HybridRenderer's traced light. Without it the network gets what three.js draws by itself, with any renderer. */
+  traced?: boolean;
 }
 export const CELL = 4;
 /** The output: light that the albedo takes its share of, for every 2 x 2 pixels, and then light to add, for every pixel. */

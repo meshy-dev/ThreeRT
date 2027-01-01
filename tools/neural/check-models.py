@@ -27,7 +27,7 @@ class Passing(torch.nn.Module):
 with tempfile.TemporaryDirectory() as d:
     a = to_coreml(Affine(), 4, 100, 54, d + "/a.mlpackage") + "/Data/com.apple.CoreML/"
     b = to_coreml(Passing(), 48, 64, 36, d + "/b.mlpackage")
-    pack(b, d + "/b.neural", "passing", {"origin": [0, 0, 0], "inputs": [{"from": "color", "scale": 1}]}, 256, 144)
+    pack(b, d + "/b.neural", "passing", {"origin": [0, 0, 0], "traced": True, "inputs": [{"from": "color", "scale": 1}]}, 256, 144)
     text = lambda p: json.dumps(base64.b64encode(open(p, "rb").read()).decode())
     open(sys.argv[1], "w").write(f"""// Made by tools/neural/check-models.py, which says what they do.
 export const affine = {{ spec: {text(a + "model.mlmodel")}, weights: {text(a + "weights/weight.bin")} }};

@@ -32,7 +32,8 @@ export class NeuralInputs {
       const t = this.target.textures[i]!;
       t.name = name; t.type = type; t.minFilter = t.magFilter = THREE.NearestFilter; t.generateMipmaps = false;
     }
-    this.target.texture.userData.threeRTMainView = true;
+    // As the network was taught: on traced light, or on what three.js draws by itself.
+    this.target.texture.userData.threeRTMainView = layout.traced === true;
     const [x, y, z] = layout.origin;
     this.outputs = mrt({
       output, albedo: vec4((diffuseColor as any).rgb, metalness), normal: vec4(normalWorld as any, roughness),

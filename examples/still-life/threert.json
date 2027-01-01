@@ -1,0 +1,8 @@
+{
+  "name": "Still Life",
+  "id": "com.example.stilllife",
+  "version": "1.0.0",
+  "build": 1,
+  "description": "A bear of fur, a marble bust and two pears, lit by a network on the Neural Engine.",
+  "entry": "main.ts"
+}

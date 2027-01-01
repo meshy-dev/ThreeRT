@@ -4,7 +4,7 @@ class Block(nn.Module):
     def forward(s,x): return x+s.b(F.relu(s.a(x)))
 class Net(nn.Module):
     """Numbers of a cell of 4 x 4 pixels in, 60 out: light for the albedo of every 2 x 2 pixels, and light to add to each."""
-    def __init__(s,ins=84,outs=60,cs=(48,96,160,224),n=(1,2,3,3),up=(1,2,2)):
+    def __init__(s,ins=84,outs=60,cs=(64,96,160,224),n=(1,2,3,3),up=(1,2,2)):
         super().__init__(); s.cfg=dict(ins=ins,outs=outs,cs=cs,n=n,up=up); L=len(cs)
         s.inp=nn.Conv2d(ins,cs[0],3,padding=1)
         s.enc=nn.ModuleList(nn.Sequential(*[Block(c) for _ in range(k)]) for c,k in zip(cs,n))
