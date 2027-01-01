@@ -8,7 +8,9 @@ node cli/threert.ts build --renderer hybrid --entry examples/still-life/main.ts 
 ./out/still-life/threert-hybrid --window
 ```
 
-Drag to look around and wheel to come closer. The arrow keys move the sun, **A** and **D** turn the bear, and **Space** switches the network off and on. It needs a Mac with Apple silicon; elsewhere three.js draws the scene alone.
+Drag to look around and wheel to come closer. The arrow keys move the sun, **A** and **D** turn the bear, and **Space** switches the network off and on. On a Mac with Apple silicon the network runs on the Neural Engine.
+
+As a page for a browser with WebGPU, where compute shaders run it: `cd examples/still-life && node ../../cli/threert.ts build web`, and then a web server on `.threert/web`.
 
 `scene.ts` is ordinary three.js, and [`enableNeuralShading`](../../packages/three/README.md#neural-shading) is one call in `main.ts`.
 
@@ -16,7 +18,9 @@ Drag to look around and wheel to come closer. The arrow keys move the sun, **A**
 
 Measured on an M3 Max at 1920 × 1080: the GPU draws for 3 to 4 ms, the Neural Engine works for 12 to 14 ms beside it, and a new picture comes 60 times a second. One picture of the path tracer took about 30 s.
 
-What the Neural Engine gives is a free GPU. The same network on the GPU takes 11 ms and keeps up as well, as long as the GPU has nothing else to do. With 6.3 ms of other work in each frame it falls to 44 to 46 pictures a second, and the Neural Engine stays at 60.
+What the Neural Engine gives is a free GPU. The same network on the GPU takes 11 ms and keeps up as well, as long as the GPU has nothing else to do. With 6 to 8 ms of other work in each frame it falls to 33 to 46 pictures a second, and the Neural Engine stays at 60.
+
+As a page in Chrome, where the GPU has to do both, the same file gives 27 to 30 new pictures a second, and 19 to 22 with other work beside it ([all numbers](../../docs/NEURAL.md#what-each-costs)). The picture is the same.
 
 Against the path tracer, in 16 views that the network never saw:
 

@@ -4,7 +4,7 @@
 import * as T from "three/webgpu";
 import { texture } from "three/tsl";
 import { HybridRenderer } from "@threert/three/hybrid";
-import { enableNeuralShading } from "@threert/three/neural";
+import { enableNeuralShading, ShaderNetwork, type Plan } from "@threert/three/neural";
 import { affine, passing } from "./neural-models.ts";
 
 
@@ -61,6 +61,76 @@ async function buffers() {
   }
   model.destroy();
   return true;
+}
+
+/** The network in compute shaders against the same sums one by one, with a height that its levels do not divide evenly. */
+async function shaders() {
+  const adapter = (await navigator.gpu.requestAdapter())!, device = await adapter.requestDevice({ requiredFeatures: adapter.features.has("shader-f16") ? ["shader-f16"] : [] });
+  const plan: Plan = { ins: 6, outs: 5, cs: [8, 12, 16], n: [1, 1, 1], up: [1, 1], tensors: {} }, width = 24, height = 14;
+  let seed = 7;
+  const random = () => (seed = seed * 48271 % 2147483647) / 2147483647 - 0.5, toHalf = (v: number) => T.DataUtils.toHalfFloat(v), all: number[] = [], known = new Map<string, Float32Array>();
+  const add = (name: string, outs: number, ins: number, size: number) => {
+    for (const [end, shape] of [["weight", [outs, ins, size, size]], ["bias", [outs]]] as const) {
+      const from = all.length, count = shape.reduce((a, b) => a * b);
+      for (let i = 0; i < count; i++) all.push(toHalf(random() * (end === "bias" ? 0.4 : 2.4 / Math.sqrt(ins * size * size))));
+      plan.tensors[`${name}.${end}`] = [from * 2, [...shape]];
+      known.set(`${name}.${end}`, Float32Array.from(all.slice(from), half));
+    }
+  };
+  const { ins, outs, cs, n, up } = plan, c = cs as [number, number, number];
+  add("inp", c[0], ins, 3); add("out", outs, c[0], 3);
+  cs.forEach((c, i) => { for (let k = 0; k < n[i]!; k++) for (const e of "ab") add(`enc.${i}.${k}.${e}`, c, c, 3); });
+  up.forEach((count, i) => { add(`down.${i}`, c[i + 1]!, c[i]!, 2); add(`upc.${i}`, c[i]!, c[i + 1]!, 1); for (let k = 0; k < count; k++) for (const e of "ab") add(`dec.${i}.${k}.${e}`, c[i]!, c[i]!, 3); });
+  const input = Uint16Array.from({ length: ins * width * height }, () => toHalf(random() * 2));
+
+  interface Planes { d: Float32Array; c: number; w: number; h: number }
+  const conv = (x: Planes, name: string, size: number, step: number): Planes => {
+    const k = known.get(name + ".weight")!, bias = known.get(name + ".bias")!, y = { d: new Float32Array(bias.length * x.w / step * x.h / step), c: bias.length, w: x.w / step, h: x.h / step }, pad = size === 3 ? 1 : 0;
+    for (let o = 0; o < y.c; o++) for (let v = 0; v < y.h; v++) for (let u = 0; u < y.w; u++) {
+      let s = bias[o]!;
+      for (let i = 0; i < x.c; i++) for (let b = 0; b < size; b++) for (let a = 0; a < size; a++) {
+        const p = u * step + a - pad, q = v * step + b - pad;
+        if (p >= 0 && q >= 0 && p < x.w && q < x.h) s += k[((o * x.c + i) * size + b) * size + a]! * x.d[(i * x.h + q) * x.w + p]!;
+      }
+      y.d[(o * y.h + v) * y.w + u] = s;
+    }
+    return y;
+  };
+  const blocks = (x: Planes, path: string, count: number) => {
+    for (let k = 0; k < count; k++) {
+      const a = conv(x, `${path}.${k}.a`, 3, 1);
+      a.d = a.d.map(v => Math.max(0, v));
+      const b = conv(a, `${path}.${k}.b`, 3, 1);
+      x = { ...x, d: x.d.map((v, i) => v + b.d[i]!) };
+    }
+    return x;
+  };
+  const high = 16, filled = new Float32Array(ins * width * high);
+  for (let i = 0; i < ins; i++) for (let j = 0; j < width * height; j++) filled[i * width * high + j] = half(input[i * width * height + j]!);
+  const kept: Planes[] = [];
+  let x = conv({ d: filled, c: ins, w: width, h: high }, "inp", 3, 1);
+  for (let i = 0; i < cs.length; i++) { x = blocks(x, `enc.${i}`, n[i]!); if (i < cs.length - 1) { kept.push(x); x = conv(x, `down.${i}`, 2, 2); } }
+  for (let i = cs.length - 2; i >= 0; i--) {
+    const small = conv(x, `upc.${i}`, 1, 1), k = kept[i]!;
+    x = blocks({ ...k, d: k.d.map((v, j) => v + small.d[Math.floor(j / (k.w * k.h)) * small.w * small.h + Math.floor(Math.floor(j / k.w) % k.h / 2) * small.w + (j % k.w >> 1)]!) }, `dec.${i}`, up[i]!);
+  }
+  const wanted = conv(x, "out", 3, 1).d.map(v => Math.log(1 + Math.exp(v)));
+
+  const net = await ShaderNetwork.load(device, plan, new Uint8Array(Uint16Array.from(all).buffer), width, height), [slot] = net.slots as [(typeof net.slots)[0]];
+  device.queue.writeBuffer(slot.input, 0, input);
+  const run = net.run(slot);
+  check(net.run(slot) === 0, "a busy slot was taken again");
+  while (net.state()[0]!.run < run) await next();
+  const read = device.createBuffer({ size: slot.output.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }), e = device.createCommandEncoder();
+  e.copyBufferToBuffer(slot.output, 0, read, 0, read.size);
+  device.queue.submit([e.finish()]);
+  await read.mapAsync(GPUMapMode.READ);
+  const got = new Uint16Array(read.getMappedRange());
+  let worst = 0;
+  for (let o = 0; o < outs; o++) for (let i = 0; i < width * height; i++) worst = Math.max(worst, Math.abs(half(got[o * width * height + i]!) - wanted[o * width * high + i]!));
+  check(Math.max(...wanted) > 0.8 && worst < 0.03, `the shaders' network is off by ${worst}`);
+  net.destroy();
+  return worst;
 }
 
 /** `enableNeuralShading` with a network that gives back what it got: the picture is the scene's own colour, as it is encoded
@@ -128,6 +198,7 @@ async function shading(renderer: T.WebGPURenderer) {
 }
 
 async function main() {
+  console.log("neural checks: shaders, off by at most", (await shaders()).toFixed(4));
   if (!await buffers()) return;
   const canvas = { canvas: __threertGpuCanvas, antialias: false };
   const runs = [await shading(new T.WebGPURenderer(canvas)), await shading(new HybridRenderer(canvas))];

@@ -20,11 +20,35 @@ def to_coreml(net, channels, width, height, path):
     model.save(path)
     return path
 
-def pack(package, out, name, layout, width, height):
+def plan(saved, weights):
+    """The network for compute shaders: its shape, and where Core ML's file of weights has each tensor. That file is a list of
+    blobs without names, each behind 64 bytes that say how long it is and where; they are told apart by what is in them."""
+    blobs, at = [], 64
+    for _ in range(struct.unpack_from("<I", weights)[0]):
+        mark, _, size, start = struct.unpack_from("<IIQQ", weights, at)
+        if mark != 0xDEADBEEF: raise SystemExit("Core ML's file of weights is not as it was")
+        blobs.append((start, np.frombuffer(weights, "<f2", size // 2, start))); at = start + (size + 63) // 64 * 64
+    tensors = {}
+    for name, v in saved["ema"].items():
+        v = v.cpu().numpy(); near = [(np.abs(b - v.ravel()).max(), start) for start, b in blobs if b.size == v.size]
+        if not near or min(near)[0] > 1e-3 * max(1, np.abs(v).max()): raise SystemExit(f"{name} is not in Core ML's file of weights")
+        tensors[name] = [min(near)[1], list(v.shape)]
+    return dict(saved["cfg"], tensors=tensors)
+
+def read(path):
+    """A file's network, to go on from, and its layout."""
+    b = open(path, "rb").read(); facts, spec, _ = struct.unpack_from("<III", b, 8)
+    f = json.loads(b[20:20 + facts]); net = f["net"]; weights = b[20 + facts + spec:]
+    ema = {k: torch.from_numpy(np.frombuffer(weights, "<f2", int(np.prod(s)), at).astype("f4").reshape(s)) for k, (at, s) in net.pop("tensors").items()}
+    return {"cfg": net, "ema": ema}, f["layout"]
+
+def pack(package, out, name, layout, width, height, saved=None):
     """packages/three/src/neural/layout.ts reads it."""
     folder = package + "/Data/com.apple.CoreML/"
-    parts = [json.dumps({"name": name, "layout": layout, "width": width, "height": height}).encode()]
-    parts += [open(folder + f, "rb").read() for f in ("model.mlmodel", "weights/weight.bin")]
+    spec, weights = (open(folder + f, "rb").read() for f in ("model.mlmodel", "weights/weight.bin"))
+    facts = {"name": name, "layout": layout, "width": width, "height": height}
+    if saved: facts["net"] = plan(saved, weights)
+    parts = [json.dumps(facts, separators=(",", ":")).encode(), spec, weights]
     with open(out, "wb") as f:
         f.write(b"THREERTN" + struct.pack("<III", *map(len, parts)) + b"".join(parts))
 
@@ -45,4 +69,4 @@ if __name__ == "__main__":
     net.load_state_dict(saved["ema"])
     with tempfile.TemporaryDirectory() as d:
         package = to_coreml(net, saved["cfg"]["ins"], width // CELL, height // CELL, d + "/net.mlpackage")
-        pack(package, a.out, a.name, json.load(open(a.layout)), width, height)
+        pack(package, a.out, a.name, json.load(open(a.layout)), width, height, saved)

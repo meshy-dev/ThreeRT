@@ -3,6 +3,8 @@
   "id": "com.example.stilllife",
   "version": "1.0.0",
   "build": 1,
-  "description": "A bear of fur, a marble bust and two pears, lit by a network on the Neural Engine.",
-  "entry": "main.ts"
+  "description": "A bear of fur, a marble bust and two pears, lit by a network that has seen them path traced.",
+  "entry": "main.ts",
+  "assets": "assets",
+  "input": { "touch": { "needs": ["input.touch"], "controls": "page" }, "keyboard": { "needs": ["input.text", "input.pointer"] } }
 }

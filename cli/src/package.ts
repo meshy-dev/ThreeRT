@@ -32,7 +32,7 @@ import { rendererCheck } from "../../tools/renderer-entry.ts";
 import { parseHTML } from "linkedom";
 import { projectInput, type AppManifest } from "./manifest.ts";
 
-const FILES = [".png", ".jpg", ".jpeg", ".webp", ".ktx2", ".glb", ".gltf", ".bin", ".hdr", ".mp3", ".ogg", ".wav", ".m4a", ".txt", ".woff2", ".ttf"];
+const FILES = [".png", ".jpg", ".jpeg", ".webp", ".ktx2", ".glb", ".gltf", ".bin", ".neural", ".hdr", ".mp3", ".ogg", ".wav", ".m4a", ".txt", ".woff2", ".ttf"];
 /** The page reads one script of up to this size. */
 const MAX_SCRIPT = 32 << 20;
 

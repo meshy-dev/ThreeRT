@@ -1,14 +1,14 @@
 // Drag to look around, wheel to come closer, the arrow keys move the sun, A and D turn the bear, Space switches the network.
 import * as THREE from "three/webgpu";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { enableNeuralShading } from "@threert/three/neural";
+import { enableNeuralShading, NEURAL_LIMITS } from "@threert/three/neural";
 import { stillLife } from "./scene.ts";
 
 const file = async (url: URL) => (await fetch(url)).arrayBuffer();
 const [glb, hair, model] = await Promise.all([
   file(new URL("./assets/still-life.glb", import.meta.url)), file(new URL("./assets/fur.bin", import.meta.url)), file(new URL("./assets/still-life.neural", import.meta.url)),
 ]);
-const renderer = new THREE.WebGPURenderer({ antialias: true });
+const renderer = new THREE.WebGPURenderer({ antialias: true, requiredLimits: NEURAL_LIMITS });
 renderer.toneMapping = THREE.AgXToneMapping;
 renderer.toneMappingExposure = 1.3;
 renderer.shadowMap.enabled = true;

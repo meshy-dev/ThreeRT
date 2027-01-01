@@ -1,6 +1,8 @@
 // What a network gets and what it gives. A model file says it, so that a picture that was captured for the training and one
 // that is drawn in a game go through the same shader.
 
+import type { Plan } from "./shaders.ts";
+
 /** The inputs there are. `constant` ones are the same for the whole picture. */
 export const SOURCES = {
   /** The picture as the renderer has it: linear light as log2(1 + 4 x) / 4. */
@@ -33,6 +35,8 @@ export interface Layout {
   traced?: boolean;
 }
 export const CELL = 4;
+/** What the view's five textures need of a WebGPU device beyond its defaults: `new WebGPURenderer({ requiredLimits: NEURAL_LIMITS })`. */
+export const NEURAL_LIMITS = { maxColorAttachmentBytesPerSample: 40 };
 /** The output: light that the albedo takes its share of, for every 2 x 2 pixels, and then light to add, for every pixel. */
 export const OUTPUTS = 3 * (CELL / 2) ** 2 + 3 * CELL ** 2;
 
@@ -41,7 +45,11 @@ export const channels = (l: Layout) => l.inputs.reduce((n, i) => n + numbers(i) 
 
 const CONDITIONS = 16;
 /** One file: eight bytes "THREERTN", the lengths of the three parts as 32-bit numbers, then JSON, network and weights. */
-export interface ModelFile { layout: Layout; name: string; width: number; height: number; spec: Uint8Array; weights: Uint8Array }
+export interface ModelFile {
+  layout: Layout; name: string; width: number; height: number; spec: Uint8Array; weights: Uint8Array;
+  /** For compute shaders. Files from before they could run a network do not have it. */
+  net?: Plan;
+}
 export function parseModel(file: ArrayBuffer | Uint8Array): ModelFile {
   const b = file instanceof Uint8Array ? file : new Uint8Array(file), head = new DataView(b.buffer, b.byteOffset, Math.min(20, b.byteLength));
   if (b.length < 20 || String.fromCharCode(...b.subarray(0, 8)) !== "THREERTN") throw Error("this is not a network for neural shading");

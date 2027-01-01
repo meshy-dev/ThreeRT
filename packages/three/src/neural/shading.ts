@@ -3,7 +3,8 @@ import * as THREE from "three/webgpu";
 import { texture } from "three/tsl";
 import { nativeBackend } from "../three-compat.ts";
 import { NeuralInputs } from "./inputs.ts";
-import { CELL, channels, OUTPUTS, parseModel, unpackShader, type ModelFile } from "./layout.ts";
+import { CELL, channels, NEURAL_LIMITS, OUTPUTS, parseModel, unpackShader, type ModelFile } from "./layout.ts";
+import { ShaderNetwork } from "./shaders.ts";
 
 /** What ThreeRT's `GPUDevice` has beyond the standard (webgpu/js/webgpu.ts). */
 interface Slot { index: number; input: GPUBuffer; output: GPUBuffer }
@@ -27,13 +28,19 @@ export interface NeuralShadingOptions {
   model: string | ArrayBuffer | Uint8Array;
   /** The scene's numbers that the network was trained with, in the same order (the layout's `conditions`). */
   conditions?: () => ArrayLike<number>;
-  /** Where Core ML may run it. Default `"neural-engine"`, which leaves the GPU to the renderer. */
-  units?: Units;
+  /** What runs it: Core ML on the Neural Engine, which leaves the GPU to the renderer, on the GPU or on the processor; or
+   *  compute shaders, on any device with WebGPU. Default: the Neural Engine, and compute shaders where there is none. */
+  units?: Units | "shaders";
+  /** The most milliseconds that a run may take in compute shaders. They take the renderer's own time, so a device that is
+   *  slower goes without the network. Default 40. */
+  maxShaderMs?: number;
   /** Samples of a pixel in the picture that the network gets. Default 4. */
   samples?: 1 | 4;
 }
 
 export interface NeuralShadingStats {
+  /** What runs the network. */
+  units?: Units | "shaders";
   /** The network has made the picture that is on the screen. */
   active: boolean;
   /** Why it has not. */
@@ -85,12 +92,23 @@ export class NeuralShading {
   }
 
   private async load() {
-    const { model, units, samples } = this.options;
+    const { model, samples, maxShaderMs = 40 } = this.options;
     await this.renderer.init();
-    const device = nativeBackend(this.renderer).device as NeuralDevice;
-    if (!device?.neural) throw Error("this device has no Neural Engine that ThreeRT can reach");
-    const file = parseModel(typeof model === "string" ? await (await fetch(model)).arrayBuffer() : model);
-    const network = await device.neural.load(file.spec, file.weights, units);
+    const device = nativeBackend(this.renderer).device as NeuralDevice | undefined;
+    if (!device) throw Error("neural shading needs WebGPU");
+    if (device.limits.maxColorAttachmentBytesPerSample < NEURAL_LIMITS.maxColorAttachmentBytesPerSample) throw Error("create the renderer with { requiredLimits: NEURAL_LIMITS }");
+    const file = parseModel(typeof model === "string" ? await fetched(model) : model);
+    let units = this.options.units ?? (device.neural ? "neural-engine" : "shaders"), network: Network | undefined;
+    if (units !== "shaders") {
+      if (!device.neural) throw Error("Core ML cannot be reached from here");
+      try { network = await device.neural.load(file.spec, file.weights, units); } catch (e) { if (this.options.units || !file.net) throw e; units = "shaders"; }
+    }
+    if (!network) {
+      if (!file.net) throw Error("this network is for Core ML only: export it again");
+      network = await ShaderNetwork.load(device, file.net, file.weights, file.width / CELL, file.height / CELL);
+      const ms = network.state()[0]!.ms;
+      if (ms > maxShaderMs) { network.destroy(); throw Error(`the network takes ${Math.round(ms)} ms on this GPU`); }
+    }
     const { input, output } = network;
     if (this.disposed) { network.destroy(); return; }
     if (input.channels !== channels(file.layout) || output.channels !== OUTPUTS || input.width !== output.width || input.height !== output.height) {
@@ -105,7 +123,7 @@ export class NeuralShading {
     this.unpack = device.createComputePipeline({ label: "ThreeRT neural picture", layout: "auto", compute: { module: device.createShaderModule({ code: unpackShader(input.width, input.height, output.stride) }) } });
     this.file = file;
     this.network = network;
-    Object.assign(this.stats, { reason: "the first picture is on its way", placement: network.placement });
+    Object.assign(this.stats, { reason: "the first picture is on its way", placement: network.placement, units });
   }
 
   get name() { return this.file?.name; }
@@ -204,10 +222,15 @@ export class NeuralShading {
     this.screen.dispose();
   }
 }
+async function fetched(address: string) {
+  const answer = await fetch(address);
+  if (!answer.ok) throw Error(`${address}: ${answer.status}`);
+  return answer.arrayBuffer();
+}
 const pause = () => new Promise<void>(resolve => setTimeout(resolve, 1));
 
-/** From here on `renderer.render(scene, camera)` to the screen shows what the network makes of the view. Where there is no
- *  Neural Engine, and until the network is loaded, it draws as before. */
+/** From here on `renderer.render(scene, camera)` to the screen shows what the network makes of the view. Where nothing can
+ *  run it, and until it is loaded, it draws as before. */
 export function enableNeuralShading(renderer: THREE.WebGPURenderer, options: NeuralShadingOptions): NeuralShading {
   const shading = new NeuralShading(renderer, options), draw = renderer.render;
   let inside = false;

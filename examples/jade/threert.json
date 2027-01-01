@@ -1,0 +1,10 @@
+{
+  "name": "Jade",
+  "id": "com.example.jade",
+  "version": "1.0.0",
+  "build": 1,
+  "description": "A teapot and two cups of jade, lit by a network that one command has taught.",
+  "entry": "main.ts",
+  "assets": "assets",
+  "input": { "touch": { "needs": ["input.touch"], "controls": "page" }, "keyboard": { "needs": ["input.pointer"] } }
+}

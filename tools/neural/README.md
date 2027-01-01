@@ -1,15 +1,17 @@
 # Teaching a network to shade a scene
 
-`enableNeuralShading` ([guide](../../packages/three/README.md#neural-shading)) runs a network that has learned one scene: what three.js draws of a view goes in, and what a path tracer would have drawn comes out. These are the tools that make one.
+**[docs/NEURAL.md](../../docs/NEURAL.md) is the guide: one command, `teach.ts`, does all of this for a three.js scene.** Here is what it is made of, for scenes that need steps of their own.
 
 ```
-python3.12 -m venv .venv && .venv/bin/pip install torch==2.7.0 "numpy<2.3" coremltools lpips OpenEXR
+python3.12 -m venv .venv && .venv/bin/pip install torch==2.7.0 "numpy<2.3" coremltools lpips OpenEXR pillow
 ```
 
 1. **Views.** Cameras, lights and poses at random from all that the application allows. The network is good where it has been.
 2. **Pairs.** Each view twice: as `NeuralInputs` packs it in ThreeRT (`draw`, then `pack`), and path traced, in linear light, from the same geometry. `train.py` says what the files are called. Keep some views aside in `pairs/test`.
+   `pupil.ts` draws them in Chrome and `trace.py` path traces them in Blender, for any scene that glTF can hold.
 3. **`train.py pairs net.pt --minutes 60`** teaches it and then says how close it comes on the views that it never saw. It needs Metal or CUDA.
-4. **`export.py net.pt layout.json scene.neural`** writes the one file that the application loads, for 1920 x 1080 unless `--size` says otherwise.
+4. **`export.py net.pt layout.json scene.neural`** writes the one file that the application loads, for 1920 x 1080 unless `--size` says otherwise. It serves Core ML and, in `packages/three/src/neural/shaders.ts`, compute shaders.
+5. **`check.py`** compares the network, and three.js without it, with the path tracer.
 
 `layout.json` lists the inputs, and how many of them each cell of 4 x 4 pixels has: `scale` 1, 2 and 4 stand for all pixels, every second and one. Reading and writing its numbers can take the Neural Engine longer than the convolutions between them, so leave out what the picture does not need. Say `"traced": true` if the pairs were drawn by `HybridRenderer`; otherwise the network gets three.js's own light whichever renderer the application uses.
 

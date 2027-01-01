@@ -210,28 +210,29 @@ A `displacementMap` moves borders and seams as in three.js, where faces with dif
 
 ## Neural shading
 
-Light that goes from hair to hair, under the skin of a fruit or into marble takes a path tracer seconds for a picture. `@threert/three/neural` has a network do it that has seen such pictures of the scene. It runs on the Neural Engine, which every Apple silicon chip has beside its GPU, while the GPU draws the next frame:
+Light that goes from hair to hair, under the skin of a fruit or into marble takes a path tracer seconds for a picture. `@threert/three/neural` has a network do it that has seen such pictures of the scene. On a Mac it runs on the Neural Engine, which every Apple silicon chip has beside its GPU, while the GPU draws the next frame. In a browser the same network runs in compute shaders:
 
 ```ts
-import { enableNeuralShading } from "@threert/three/neural";
+import { enableNeuralShading, NEURAL_LIMITS } from "@threert/three/neural";
 
-const renderer = new THREE.WebGPURenderer();   // or ThreeRT's HybridRenderer
+const renderer = new THREE.WebGPURenderer({ requiredLimits: NEURAL_LIMITS });   // or ThreeRT's HybridRenderer
 const shading = enableNeuralShading(renderer, {
   model: "still-life.neural",
   conditions: () => [...sun.toArray(), Math.sin(bear.rotation.y), Math.cos(bear.rotation.y)],
 });
 ```
 
-The application goes on calling `renderer.render(scene, camera)`. Where there is no Neural Engine, and until the network is loaded, that draws what three.js draws. `shading.enabled = false` does so too.
+The application goes on calling `renderer.render(scene, camera)`. Where nothing can run the network, and until it is loaded, that draws what three.js draws. `shading.enabled = false` does so too.
 
 - **What the network gets.** Each view is drawn once into five textures: colour, base colour, normal and roughness, position, and a guide of four numbers that a material can set with `neuralGuide(material, node)`, such as the direction of a hair. A compute shader packs them, 4 x 4 pixels to a cell, straight into the memory that the Neural Engine reads. Nothing is copied, and nothing is read back.
 - **What it gives.** Light in linear HDR: some of it takes the base colour of every pixel, and some is added as it is. So textures stay as sharp as they were drawn, and tone mapping comes after it as always.
 - **When.** The Neural Engine starts by a Metal event, as soon as the GPU has packed the view. Its picture is shown with the next frame, so it is one frame late. `await shading.renderAsync(scene, camera)` waits for the picture of this very view, for stills and recordings.
-- **Where it runs.** `stats.placement` has the shares of the network's estimated cost by where Core ML plans to run it, and `stats.networkMs` how long it took. `units: "gpu"` runs the same network on the GPU, which then has less time for everything else.
+- **Where it runs.** `stats.placement` has the shares of the network's estimated cost by where Core ML plans to run it, and `stats.networkMs` how long it took. `units: "gpu"` has Core ML run it on the GPU, which then has less time for everything else.
+- **Without a Neural Engine.** Compute shaders run the same file, in every browser with WebGPU (`stats.units` is `"shaders"`). They take the GPU's time. A GPU that needs more than `maxShaderMs` (40) for a picture goes without the network.
 - **Which view.** One: that of the first scene and camera that are drawn to the screen, or of `scene` and `camera` in the options. Overlays, mirrors and a second player's view stay as three.js draws them.
-- **What it knows.** One scene, from the places, lights and poses that it was taught with. A new scene needs its own network: [how to teach one](../../tools/neural/README.md). [`examples/still-life`](../../examples/still-life) has one that is done.
+- **What it knows.** One scene, from the places, lights and poses that it was taught with. A new scene needs its own network, and one command makes it: [neural shading for your own scene](../../docs/NEURAL.md). [`examples/jade`](../../examples/jade) and [`examples/still-life`](../../examples/still-life) have one that is done.
 
-It needs the host that `threert build --renderer hybrid` makes, on a Mac with Apple silicon; the `threert` CLI's own macOS apps do not have it yet. Everywhere else `shading.ready` resolves to `false`, and `stats.reason` says why.
+The Neural Engine needs the host that `threert build --renderer hybrid` makes, on a Mac with Apple silicon; the `threert` CLI's own macOS apps do not have it yet, and a web page cannot reach it. `shading.ready` resolves to `false` where the network does not run at all, and `stats.reason` says why.
 
 ## Virtual geometry
 
