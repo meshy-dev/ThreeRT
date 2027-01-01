@@ -94,6 +94,9 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "mps"
     known, pairs = load(o.pairs + "/train")
     print(len(pairs), "pairs on", device, flush=True)
+    if not pairs: raise SystemExit("no pairs in " + o.pairs + "/train")
+    o.crop = min(o.crop, *pairs[0][0].shape[1:]) // 8 * 8   # the network halves it three times
+    if o.crop < 56: raise SystemExit("pictures of 224 x 224 at least")
     net = Net(ins=pairs[0][0].shape[0]).to(device)
     layout = json.load(open(o.layout)) if o.layout else None
     if o.start: net.load_state_dict(begin(o.start, layout, net))
