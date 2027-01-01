@@ -19,6 +19,7 @@
     "./virtual/slice-build": "./src/virtual/slice-build.ts",
     "./batching": "./src/batching/index.ts",
     "./tessellation": "./src/tessellation/index.ts",
+    "./neural": "./src/neural/index.ts",
     "./tsl": "./src/tsl.ts",
     "./nodes": "./src/nodes.ts",
     "./start": "./src/start.ts", "./controls": "./src/controls.ts",

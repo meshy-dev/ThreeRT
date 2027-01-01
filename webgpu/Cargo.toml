@@ -36,6 +36,8 @@ oidn = ["ray-query", "threert-reconstruction/oidn"]
 v8 = ["jsc/v8"]
 # The page is compiled ahead of time (tools/tsn/build.ts).
 tsn = ["jsc/tsn"]
+# Core ML networks on buffers that the page's GPU work shares (macOS).
+neural = ["dep:cc"]
 
 [dependencies]
 jsc.workspace = true
@@ -52,10 +54,13 @@ pollster = "0.4"
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # Keep a retained Metal texture until the work-done callback (src/reclaim.rs), and what the GPU has left (src/memory.rs).
 objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["MTLTexture", "MTLResource", "MTLDevice"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLBuffer", "MTLCommandQueue", "MTLDevice", "MTLEvent", "MTLResource", "MTLTexture"] }
 
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 ash = { version = "0.38", default-features = false }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dev-dependencies]
 wgpu = { workspace = true, features = ["noop"] }

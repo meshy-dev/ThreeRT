@@ -193,3 +193,4 @@ fixture("volume", /volume checks passed/, () => {
 });
 fixture("light-volume", /light volume checks passed/);
 fixture("volumetric-fog", /volumetric fog checks passed/);
+fixture("neural", /neural checks (passed|skipped)/);

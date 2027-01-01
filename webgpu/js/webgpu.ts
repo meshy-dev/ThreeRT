@@ -1038,6 +1038,59 @@ export class GPUStreaming {
   get times(): { bytes: number; read: number; unpack: number } { const [bytes, read, unpack] = N.streamTimes(); return { bytes, read, unpack }; }
 }
 
+/** One of the three pairs of buffers of a network: fill `input`, `run`, read `output` in a later frame. */
+export interface GPUNeuralSlot { readonly index: number; readonly input: GPUBuffer; readonly output: GPUBuffer }
+/** 1 x channels x height x width of half floats: rows of `stride` bytes, and one channel's rows after the other's. */
+export interface GPUNeuralShape { readonly channels: number; readonly width: number; readonly height: number; readonly stride: number }
+
+/** A Core ML network whose input and output are buffers of this device, in memory that both share (webgpu/src/neural.rs). */
+export class GPUNeuralModel {
+  readonly slots: readonly GPUNeuralSlot[];
+  readonly input: GPUNeuralShape;
+  readonly output: GPUNeuralShape;
+  /** Where Core ML runs it, as shares of its estimated cost. All zero where the system does not say (before macOS 14.4). */
+  readonly placement: { readonly cpu: number; readonly gpu: number; readonly neuralEngine: number };
+  /** @internal */ constructor(readonly _id: number, facts: number[]) {
+    const [ic, iw, ih, oc, ow, oh, is, os, ...rest] = facts as [number, number, number, number, number, number, number, number, ...number[]];
+    this.input = { channels: ic, width: iw, height: ih, stride: is };
+    this.output = { channels: oc, width: ow, height: oh, stride: os };
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    const buffer = (i: number) => new GPUBuffer(rest[i * 2]!, { size: rest[i * 2 + 1]!, usage, label: "ThreeRT neural" });
+    this.slots = [0, 1, 2].map(index => ({ index, input: buffer(index), output: buffer(index + 3) }));
+    const [cpu, gpu, neuralEngine] = rest.slice(12) as [number, number, number];
+    this.placement = { cpu, gpu, neuralEngine };
+  }
+  /** Runs once the GPU has done all that is submitted by now, whose last command buffer should be the one that fills the
+   *  input. Does not wait. The number of the run, or 0 if the slot still has one under way. */
+  run(slot: GPUNeuralSlot): number {
+    if (wbOps) flushWriteBatch();
+    return N.neuralRun(this._id, slot.index);
+  }
+  /** For each slot: a run is under way, the number of the last finished one, and the milliseconds it took. Throws what Core ML
+   *  had to say if a run has failed. */
+  state(): { busy: boolean; run: number; ms: number }[] {
+    const s = N.neuralState(this._id);
+    return [0, 1, 2].map(i => ({ busy: !!s[i * 3], run: s[i * 3 + 1], ms: s[i * 3 + 2] }));
+  }
+  destroy() {
+    N.neuralClose(this._id);
+    for (const s of this.slots) { s.input.destroy(); s.output.destroy(); }
+  }
+}
+
+/** Networks beside the GPU: on the Neural Engine, in memory that the GPU shares. */
+export class GPUNeural {
+  /** `spec` and `weights` are the two files of an ML program's .mlpackage. Core ML compiles it once and keeps the result. */
+  async load(spec: Uint8Array, weights: Uint8Array, units: "neural-engine" | "gpu" | "cpu" = "neural-engine"): Promise<GPUNeuralModel> {
+    const id = N.neuralOpen(spec, weights, ["neural-engine", "gpu", "cpu"].indexOf(units));
+    for (;;) {
+      const facts = N.neuralPoll(id);
+      if (facts) return new GPUNeuralModel(id, facts);
+      await new Promise<void>(resolve => setTimeout(resolve, 8));
+    }
+  }
+}
+
 export class GPUTextureView extends GPUObjectBase {}
 
 export class GPUTexture extends GPUObjectBase {
@@ -1364,6 +1417,8 @@ export class GPUDevice extends EventTarget {
   declare readonly hitRecords?: { normals: Function; colors: Function; uv: Function };
   /** Where the host has the program's files on a drive: reads and unpacks parts of them into buffers, off this thread. */
   declare readonly streaming?: GPUStreaming;
+  /** On macOS: networks on the Neural Engine, whose inputs and outputs are buffers of this device. */
+  declare readonly neural?: GPUNeural;
   readonly features: GPUSupportedFeatures;
   readonly limits: GPUSupportedLimits;
   readonly adapterInfo: GPUAdapterInfo;
@@ -1377,6 +1432,7 @@ export class GPUDevice extends EventTarget {
     this.features = features; this.limits = limits; this.adapterInfo = info;
     if (N.createRayScene) this.createRayScene = () => new GPURayScene();
     if (N.hitNormals) this.hitRecords = { normals: N.hitNormals, colors: N.hitColors, uv: N.hitUV };
+    if (N.neuralOpen) this.neural = new GPUNeural();
     if (N.streamOpen) this.streaming = new GPUStreaming();
     this.lost = new Promise((r) => (this._lost = r));
     devices.add(this);
