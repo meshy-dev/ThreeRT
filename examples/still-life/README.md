@@ -12,6 +12,23 @@ Drag to look around and wheel to come closer. The arrow keys move the sun, **A**
 
 `scene.ts` is ordinary three.js, and [`enableNeuralShading`](../../packages/three/README.md#neural-shading) is one call in `main.ts`.
 
+## What it gains, and what it does not
+
+Measured on an M3 Max at 1920 × 1080: the GPU draws for 3 to 4 ms, the Neural Engine works for 12 to 14 ms beside it, and a new picture comes 60 times a second. One picture of the path tracer took about 30 s.
+
+What the Neural Engine gives is a free GPU. The same network on the GPU takes 11 ms and keeps up as well, as long as the GPU has nothing else to do. With 6.3 ms of other work in each frame it falls to 44 to 46 pictures a second, and the Neural Engine stays at 60.
+
+Against the path tracer, in 16 views that the network never saw:
+
+| | PSNR | LPIPS (lower is better) |
+|---|---|---|
+| three.js r188 alone: all 884,711 strands, SSGI, SSR, TRAA, translucent marble, fruit and fur, four times supersampled | 19.78 dB | 0.298 |
+| This example | 30.54 dB | 0.177 |
+
+The settings of three.js alone were chosen for the least error in four of these views. In the other twelve, two reviewers (language models that were not told what made which picture) were asked which of two looks more like a photograph. Both chose the network's picture 12 times of 12, though each found one pair close to even.
+
+It is not the path tracer: a third reviewer told the two apart 12 times of 12. Strands melt into each other close up, the window in the bear's eyes is a blur, and thin strips of sunlight break. It is not sharper than three.js either, whose single hairs, wood and eyes are crisper. And it knows this scene only: another one needs its own network.
+
 ## How the network was made
 
 [`train/`](train) has all of it, for [the tools](../../tools/neural/README.md) that teach any scene. Start in a new folder `work`, with Blender 5.1 and the tools' Python, which needs `scikit-image` and `scipy` too:
