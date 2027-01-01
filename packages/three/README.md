@@ -228,9 +228,10 @@ The application goes on calling `renderer.render(scene, camera)`. Where there is
 - **What it gives.** Light in linear HDR: some of it takes the base colour of every pixel, and some is added as it is. So textures stay as sharp as they were drawn, and tone mapping comes after it as always.
 - **When.** The Neural Engine starts by a Metal event, as soon as the GPU has packed the view. Its picture is shown with the next frame, so it is one frame late. `await shading.renderAsync(scene, camera)` waits for the picture of this very view, for stills and recordings.
 - **Where it runs.** `stats.placement` has the shares of the network's estimated cost by where Core ML plans to run it, and `stats.networkMs` how long it took. `units: "gpu"` runs the same network on the GPU, which then has less time for everything else.
+- **Which view.** One: that of the first scene and camera that are drawn to the screen, or of `scene` and `camera` in the options. Overlays, mirrors and a second player's view stay as three.js draws them.
 - **What it knows.** One scene, from the places, lights and poses that it was taught with. A new scene needs its own network: [how to teach one](../../tools/neural/README.md). [`examples/still-life`](../../examples/still-life) has one that is done.
 
-It needs ThreeRT's desktop host on a Mac with Apple silicon. Everywhere else `shading.ready` resolves to `false`, and `stats.reason` says why.
+It needs the host that `threert build --renderer hybrid` makes, on a Mac with Apple silicon; the `threert` CLI's own macOS apps do not have it yet. Everywhere else `shading.ready` resolves to `false`, and `stats.reason` says why.
 
 ## Virtual geometry
 

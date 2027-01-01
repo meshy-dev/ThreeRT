@@ -102,9 +102,25 @@ async function shading(renderer: T.WebGPURenderer) {
   if (renderer instanceof HybridRenderer) check(renderer.hybridStats?.active || renderer.hybridStats?.rasterReason === "ray-query-unavailable", "the network's view was not traced: " + renderer.hybridStats?.rasterReason);
   const { stats } = shade, { runs } = stats;
   check(await shade.renderAsync(scene, camera) && stats.runs > runs, "no picture of this very frame");
+  // While a picture is waited for, the page may go on drawing. And what it got is of that very view.
+  const before = stats.runs, still = shade.renderAsync(scene, camera).then(made => made && stats.runs);
+  for (let i = 0; i < 4; i++) { await next(); renderer.render(scene, camera); }
+  check(await still === before + 1, `a still has run ${await still} after ${before}`);
+  // Another view is three.js's own.
+  const other = camera.clone(), waited = stats.runs + stats.waited;
+  for (let i = 0; i < 4; i++) { await next(); renderer.render(scene, other); }
+  check(stats.runs + stats.waited === waited, "a second camera went through the network");
+  renderer.render(scene, camera);
   shade.enabled = false;
   renderer.render(scene, camera);
   check(!stats.active && stats.reason === "off", "it is still on");
+  for (let i = 0; i < 4; i++) await next();
+  // (The run from before is over by now. Its picture is an old one.)
+  shade.enabled = true;
+  renderer.render(scene, camera);
+  check(!stats.active, "an old picture came back");
+  for (let i = 0; !stats.active && i < 200; i++) { await next(); renderer.render(scene, camera); }
+  check(stats.active, "no picture after it was on again");
   shade.dispose();
   renderer.render(scene, camera);
   renderer.dispose();
@@ -117,4 +133,4 @@ async function main() {
   const runs = [await shading(new T.WebGPURenderer(canvas)), await shading(new HybridRenderer(canvas))];
   console.log("neural checks passed, runs", runs.join());
 }
-main().then(() => __native.sys.exit(0), e => { console.error("neural check failed:", e?.stack ?? e); __native.sys.exit(1); });
+main().then(() => __native.sys.exit(0), e => { console.error("neural check failed:", String(e), e?.stack); __native.sys.exit(1); });

@@ -27,7 +27,10 @@ typedef struct { uint32_t channels, width, height; } Shape;
     _stride = CVPixelBufferGetBytesPerRow(_pixels);
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(_pixels);
     size_t page = 16384, bytes = (IOSurfaceGetAllocSize(surface) + page - 1) / page * page;
-    _buffer = [device newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(surface) length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+    // The GPU may still be at work on it when the network is gone: the memory stays for as long as the buffer.
+    CVPixelBufferRef held = CVPixelBufferRetain(_pixels);
+    _buffer = [device newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(surface) length:bytes options:MTLResourceStorageModeShared deallocator:^(void *_, NSUInteger __) { CVPixelBufferRelease(held); }];
+    if (!_buffer) CVPixelBufferRelease(held);
     return _array && _buffer ? self : nil;
 }
 @end
@@ -42,7 +45,8 @@ typedef struct { uint32_t channels, width, height; } Shape;
     double share[3];                // of the estimated cost: processor, GPU, Neural Engine
 }
 @property(nonatomic, strong) MLModel *model;
-@property(nonatomic, copy) NSString *in, *out, *wrong;
+@property(nonatomic, copy) NSString *in, *out;
+@property(atomic, copy) NSString *wrong;   // two threads
 @property(nonatomic, strong) NSMutableArray<ThreertTensor *> *inputs, *outputs;
 @property(nonatomic, strong) NSMutableArray<MLPredictionOptions *> *options;
 @property(nonatomic, strong) NSMutableArray *features;
@@ -76,11 +80,20 @@ static Shape shapeOf(MLFeatureDescription *d) {
     return (Shape){ s[1].unsignedIntValue, s[3].unsignedIntValue, s[2].unsignedIntValue };
 }
 
-// `package`: an .mlpackage on disk. `compiled`: where its compiled form is kept for the next start. `units`: 0 Neural
+static BOOL hasEngine(void) {
+    if (@available(macOS 14, iOS 17, *)) {
+        for (id d in MLAllComputeDevices()) if ([d isKindOfClass:MLNeuralEngineComputeDevice.class]) return YES;
+        return NO;
+    }
+    return YES;
+}
+
+// `package`: an .mlpackage on disk, read if `compiled` is not there or cannot be used. `compiled`: where its compiled form is kept for the next start. `units`: 0 Neural
 // Engine, 1 GPU, 2 processor only. Blocks for as long as Core ML takes: not for the page's thread.
 void *threert_neural_open(void *device, const char *package, const char *compiled, int units, uint32_t *shapes, uint64_t *strides, void **buffers, double *share, char **wrong) {
     @autoreleasepool {
         if (@available(macOS 13, iOS 16, *)) {
+            if (units == 0 && !hasEngine()) { *wrong = copied(@"this device has no Neural Engine"); return NULL; }
             NSError *e = nil;
             NSFileManager *files = NSFileManager.defaultManager;
             NSURL *kept = [NSURL fileURLWithPath:@(compiled)];
@@ -91,8 +104,8 @@ void *threert_neural_open(void *device, const char *package, const char *compile
             if (!n.model) {
                 NSURL *made = [MLModel compileModelAtURL:[NSURL fileURLWithPath:@(package)] error:&e];
                 if (!made) { *wrong = copied(e.localizedDescription); return NULL; }
-                [files removeItemAtURL:kept error:nil];
-                if (![files moveItemAtURL:made toURL:kept error:&e]) { *wrong = copied(e.localizedDescription); return NULL; }
+                // (Another process may have been first: then its copy serves.)
+                if (![files moveItemAtURL:made toURL:kept error:&e] && ![files fileExistsAtPath:kept.path]) { *wrong = copied(e.localizedDescription); return NULL; }
                 n.model = [MLModel modelWithContentsOfURL:kept configuration:how error:&e];
             }
             if (!n.model) { *wrong = copied(e.localizedDescription); return NULL; }

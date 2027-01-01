@@ -39,6 +39,7 @@ export const OUTPUTS = 3 * (CELL / 2) ** 2 + 3 * CELL ** 2;
 export const numbers = (i: Input) => i.from === "conditions" ? i.count ?? 0 : SOURCES[i.from];
 export const channels = (l: Layout) => l.inputs.reduce((n, i) => n + numbers(i) * (i.from === "conditions" ? 1 : (CELL / i.scale) ** 2), 0);
 
+const CONDITIONS = 16;
 /** One file: eight bytes "THREERTN", the lengths of the three parts as 32-bit numbers, then JSON, network and weights. */
 export interface ModelFile { layout: Layout; name: string; width: number; height: number; spec: Uint8Array; weights: Uint8Array }
 export function parseModel(file: ArrayBuffer | Uint8Array): ModelFile {
@@ -47,6 +48,7 @@ export function parseModel(file: ArrayBuffer | Uint8Array): ModelFile {
   const [json, spec, weights] = [8, 12, 16].map(i => head.getUint32(i, true)) as [number, number, number];
   if (20 + json + spec + weights !== b.length) throw Error("the network's file is not whole");
   const facts = JSON.parse(new TextDecoder().decode(b.subarray(20, 20 + json)));
+  if ((facts as ModelFile).layout.inputs.some(i => i.from === "conditions" && numbers(i) > CONDITIONS)) throw Error(`a network can have ${CONDITIONS} conditions at most`);
   return { ...facts, spec: b.subarray(20 + json, 20 + json + spec), weights: b.subarray(20 + json + spec) };
 }
 

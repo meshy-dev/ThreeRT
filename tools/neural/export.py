@@ -35,6 +35,8 @@ if __name__ == "__main__":
     a.add_argument("net"); a.add_argument("layout"); a.add_argument("out")
     a.add_argument("--name", default="neural shading"); a.add_argument("--size", default="1920x1080")
     a = a.parse_args()
+    if any(i["from"] == "conditions" and i.get("count", 0) > 16 for i in json.load(open(a.layout))["inputs"]):
+        raise SystemExit("16 conditions at most")
     width, height = map(int, a.size.split("x"))
     if width % (CELL * 16) or height % CELL:
         raise SystemExit("the width is a multiple of 64 and the height one of 4")

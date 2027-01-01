@@ -19,6 +19,10 @@ type Units = "neural-engine" | "gpu" | "cpu";
 interface NeuralDevice extends GPUDevice { neural?: { load(spec: Uint8Array, weights: Uint8Array, units?: Units): Promise<Network> } }
 
 export interface NeuralShadingOptions {
+  /** The view that it shades. Default: the first one that is drawn. Every other (an overlay, a mirror, a second player) is
+   *  drawn by three.js as ever. */
+  scene?: THREE.Object3D;
+  camera?: THREE.Camera;
   /** The network: a file that `tools/neural` made, or its address. */
   model: string | ArrayBuffer | Uint8Array;
   /** The scene's numbers that the network was trained with, in the same order (the layout's `conditions`). */
@@ -46,6 +50,8 @@ export interface NeuralShadingStats {
 /** Light that a network has learned from path-traced pictures of a scene, on top of what three.js draws. */
 export class NeuralShading {
   enabled = true;
+  scene?: THREE.Object3D;
+  camera?: THREE.Camera;
   readonly stats: NeuralShadingStats = { active: false, reason: "loading", networkMs: 0, runs: 0, waited: 0, placement: { cpu: 0, gpu: 0, neuralEngine: 0 } };
   /** Resolves once the network is there, to whether it is. */
   readonly ready: Promise<boolean>;
@@ -60,13 +66,17 @@ export class NeuralShading {
   private readonly groups = new Map<number, GPUBindGroup>();
   private readonly runs = [0, 0, 0];
   private shown = 0;
+  /** Runs up to this one began before it was last switched off. */
+  private since = 0;
+  /** `renderAsync` waits for its picture, and no other may come between. */
+  private still = false;
   private readonly screen: THREE.RenderPipeline;
   private disposed = false;
 
   readonly renderer: THREE.WebGPURenderer;
   readonly options: NeuralShadingOptions;
   constructor(renderer: THREE.WebGPURenderer, options: NeuralShadingOptions) {
-    this.renderer = renderer; this.options = options;
+    this.renderer = renderer; this.options = options; this.scene = options.scene; this.camera = options.camera;
     this.picture = new THREE.StorageTexture(4, 4);
     this.picture.type = THREE.HalfFloatType;
     this.picture.generateMipmaps = false;
@@ -103,19 +113,17 @@ export class NeuralShading {
   /** Starts the network on this view and shows the newest picture that it has finished, which is that of the frame before.
    *  False: nothing is shown, and the caller draws the view as ever. */
   render(scene: THREE.Object3D, camera: THREE.Camera): boolean {
-    if (!this.enabled || !this.network) { this.stats.active = false; if (!this.enabled) this.stats.reason = "off"; this.shown = 0; return false; }
-    try {
-      this.take();
-      const s = this.free();
-      if (s) this.start(s, scene, camera);
-      else this.stats.waited++;
-    } catch (e) {
-      // Core ML has stopped: the application goes on without.
-      this.stats.reason = e instanceof Error ? e.message : String(e);
-      this.stats.active = false;
-      this.close();
+    if (!this.network) return false;
+    if (!this.enabled) {
+      if (!this.still) { this.since = Math.max(...this.runs); this.shown = 0; }
+      Object.assign(this.stats, { active: false, reason: "off" });
       return false;
     }
+    if (scene !== (this.scene ??= scene) || camera !== (this.camera ??= camera)) return false;
+    let s: Slot | undefined;
+    try { this.take(); s = this.free(); } catch (e) { this.fail(e); return false; }
+    if (s && !this.still) this.start(s, scene, camera);
+    else this.stats.waited++;
     if (!this.shown) return false;
     this.screen.render();
     return true;
@@ -123,13 +131,24 @@ export class NeuralShading {
 
   /** The picture of this very view, however long it takes: for stills and recordings. */
   async renderAsync(scene: THREE.Object3D, camera: THREE.Camera): Promise<boolean> {
-    if (!await this.ready || !this.network) return false;
-    let s: Slot | undefined;
-    while (!(s = this.free())) await pause();
-    const run = this.start(s, scene, camera);
-    while (this.shown < run) { await pause(); this.take(); }
-    this.screen.render();
-    return true;
+    await this.ready;
+    while (this.still) await pause();
+    this.still = true;
+    try {
+      let s: Slot | undefined;
+      while (this.network && !(s = this.free())) await pause();
+      if (!this.network) return false;
+      const run = this.start(s!, scene, camera);
+      while (this.shown < run) { await pause(); if (!this.network) return false; try { this.take(); } catch (e) { this.fail(e); return false; } }
+      this.screen.render();
+      return true;
+    } finally { this.still = false; }
+  }
+
+  /** Core ML has stopped: the application goes on without. */
+  private fail(e: unknown) {
+    Object.assign(this.stats, { active: false, reason: e instanceof Error ? e.message : String(e) });
+    this.close();
   }
 
   private free() {
@@ -138,12 +157,12 @@ export class NeuralShading {
   }
 
   private start(s: Slot, scene: THREE.Object3D, camera: THREE.Camera) {
-    const inputs = this.inputs!, device = nativeBackend(this.renderer).device!;
+    const inputs = this.inputs!, device = nativeBackend(this.renderer).device!, conditions = this.options.conditions?.();
     inputs.draw(scene, camera);
     const e = device.createCommandEncoder({ label: "ThreeRT neural albedo" });
     e.copyTextureToTexture({ texture: inputs.texture(1) }, { texture: this.albedo[s.index]! }, [inputs.width, inputs.height]);
     device.queue.submit([e.finish()]);
-    inputs.pack(s.input, this.network!.input.stride, camera, this.options.conditions?.());
+    inputs.pack(s.input, this.network!.input.stride, camera, conditions);
     return this.runs[s.index] = this.network!.run(s);
   }
 
@@ -151,7 +170,7 @@ export class NeuralShading {
   private take() {
     const { network, stats } = this, state = network!.state();
     let newest = -1;
-    for (const [i, { run }] of state.entries()) if (run > this.shown && run === this.runs[i] && (newest < 0 || run > state[newest]!.run)) newest = i;
+    for (const [i, { run }] of state.entries()) if (run > Math.max(this.shown, this.since) && run === this.runs[i] && (newest < 0 || run > state[newest]!.run)) newest = i;
     if (newest < 0) return;
     const device = nativeBackend(this.renderer).device!, { width, height } = network!.output;
     let group = this.groups.get(newest);
