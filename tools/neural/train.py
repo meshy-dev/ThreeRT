@@ -1,23 +1,24 @@
 """Teaches a network to shade a scene, from pairs of what three.js drew and what was path traced.
 
-    python tools/neural/train.py pairs/ net.pt --minutes 60 [--start net.pt]
+    python tools/neural/train.py pairs/ net.pt --minutes 60
+    python tools/neural/train.py pairs/ sharp.pt --minutes 60 --start net.pt --rate 2e-4 --perceptual .5 --judge .01
 
 `pairs/train` and `pairs/test` have for each view <id>.npy (the tensor that NeuralInputs packed: channels x h/4 x w/4, half
 floats), <id>.albedo.npy (3 x h x w, bytes) and <id>.exr (the path-traced picture, linear light, h x w). Views in `test` are
-only looked at once the training is over.
+only looked at once the training is over. Pairs may still be added to `train` while it runs.
 """
 import argparse, glob, math, os, random, time
 from concurrent.futures import ThreadPoolExecutor
-import lpips, numpy as np, OpenEXR, torch
+import lpips, numpy as np, OpenEXR, torch, torch.nn.functional as F
 from net import Net, picture
 
 def exr(path):
     c = OpenEXR.File(path).channels()
     return np.asarray(c["RGB"].pixels if "RGB" in c else np.stack([c[k].pixels for k in "RGB"], -1), "f2")
 
-def load(folder):
+def load(folder, known=()):
     ids = [os.path.basename(p)[:-4] for p in sorted(glob.glob(folder + "/*.exr")) if p.count(".exr") == 1]
-    ids = [i for i in ids if os.path.exists(f"{folder}/{i}.npy")]
+    ids = [i for i in ids if i not in known and os.path.exists(f"{folder}/{i}.npy")]
     def one(i):
         return (torch.from_numpy(np.load(f"{folder}/{i}.npy")), torch.from_numpy(np.load(f"{folder}/{i}.albedo.npy")),
                 torch.from_numpy(exr(f"{folder}/{i}.exr").transpose(2, 0, 1).copy()))
@@ -43,21 +44,37 @@ def slopes(a, b):
     d = lambda t: (t[..., 1:] - t[..., :-1], t[..., 1:, :] - t[..., :-1, :])
     return sum((p - q).abs().mean() for p, q in zip(d(a), d(b)))
 
+class Judge(torch.nn.Module):
+    """Tells path-traced patches from the network's, given what three.js drew there. It asks for the crisp detail that
+    averages of many possible hairs do not have."""
+    def __init__(self):
+        super().__init__()
+        c, norm = (7, 48, 96, 160, 160), torch.nn.utils.spectral_norm
+        self.layers = torch.nn.ModuleList(norm(torch.nn.Conv2d(a, b, 4, 2 if i < 3 else 1, 1)) for i, (a, b) in enumerate(zip(c, c[1:])))
+        self.out = norm(torch.nn.Conv2d(c[-1], 1, 3, padding=1))
+    def forward(self, picture, drawn):
+        x = torch.cat([picture, drawn], 1); seen = []
+        for layer in self.layers: x = F.leaky_relu(layer(x), .2); seen.append(x)
+        return self.out(x), seen
+
 def main():
     o = argparse.ArgumentParser()
     o.add_argument("pairs"); o.add_argument("out")
     o.add_argument("--minutes", type=float, default=60); o.add_argument("--start")
     o.add_argument("--crop", type=int, default=96, help="cells of 4 x 4 pixels"); o.add_argument("--batch", type=int, default=8)
     o.add_argument("--rate", type=float, default=5e-4); o.add_argument("--perceptual", type=float, default=.25)
+    o.add_argument("--judge", type=float, default=0, help="weight of the judge; for a second round, with --start")
     o = o.parse_args()
     device = "cuda" if torch.cuda.is_available() else "mps"
-    _, pairs = load(o.pairs + "/train")
+    known, pairs = load(o.pairs + "/train")
     print(len(pairs), "pairs on", device, flush=True)
     net = Net(ins=pairs[0][0].shape[0]).to(device)
     if o.start: net.load_state_dict(torch.load(o.start, map_location=device)["ema"])
     mean = {k: v.detach().clone() for k, v in net.state_dict().items()}
     eye = lpips.LPIPS(net="vgg", verbose=False).to(device).eval().requires_grad_(False)
     steps = torch.optim.AdamW(net.parameters(), lr=o.rate, weight_decay=1e-4, betas=(.9, .98))
+    judge = Judge().to(device) if o.judge else None
+    if judge: lessons = torch.optim.Adam(judge.parameters(), lr=o.rate, betas=(.5, .98))
     workers = ThreadPoolExecutor(6)
     ahead = [workers.submit(crops, pairs, o.batch, o.crop) for _ in range(12)]
     save = lambda: torch.save({"cfg": net.cfg, "ema": mean}, o.out)
@@ -72,6 +89,15 @@ def main():
             v, u = (random.randrange(o.crop * 4 - 223) for _ in range(2))
             part = lambda t: t[..., v:v + 224, u:u + 224].clamp(0, 1) * 2 - 1
             loss = loss + o.perceptual * eye(part(p), part(q)).mean()
+        if judge:
+            # (The layout's first 16 channels are the luminance of every pixel.)
+            drawn = torch.cat([F.pixel_shuffle(x[:, :16], 4), albedo / 255], 1)
+            (yes, real), (no, _) = judge(q, drawn), judge(p.detach(), drawn)
+            lesson = F.relu(1 - yes).mean() + F.relu(1 + no).mean()
+            lessons.zero_grad(set_to_none=True); lesson.backward(); lessons.step()
+            if k > 200:
+                said_of, made = judge(p, drawn)
+                loss = loss + o.judge * (-said_of.mean() + 4 * sum((a - b.detach()).abs().mean() for a, b in zip(made, real)))
         steps.zero_grad(set_to_none=True); loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.); steps.step(); k += 1
         if k % 4 == 0:
@@ -81,7 +107,9 @@ def main():
         if k % 25 == 0: seen.append(plain.item())
         if time.time() - said > 60:
             said = time.time(); save()
-            print(f"{100 * done:.0f} %, step {k}, off by {np.mean(seen[-20:]):.4f}, {k / (said - begun):.1f} steps/s", flush=True)
+            # Pictures that have been path traced since.
+            new, more = load(o.pairs + "/train", set(known)); known += new; pairs += more
+            print(f"{100 * done:.0f} %, step {k}, {len(pairs)} pairs, off by {np.mean(seen[-20:]):.4f}, {k / (said - begun):.1f} steps/s", flush=True)
     save()
     ids, tests = load(o.pairs + "/test")
     net.load_state_dict(mean); net.eval(); marks = []
