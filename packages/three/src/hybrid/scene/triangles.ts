@@ -101,6 +101,8 @@ export abstract class TriangleTable<T extends TriangleBlock> {
         if (high > block.end) end = Math.min(total, high + room);
       }
       const length = (end - first) * stride + rest;
+      // The geometry has another one from now on.
+      if (block) block.held = false;
       block = { geometry, length, first, end, total, offset: this.end, dirty: true, held } as T;
       cache.set(geometry, block);
       this.fresh.push(block);

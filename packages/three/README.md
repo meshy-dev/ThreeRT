@@ -18,8 +18,9 @@ npm install three @threert/three
 |---|---|
 | `@threert/three/path` | Path tracing: `PathTracedRenderer` takes the place of `THREE.WebGLRenderer`, and ThreeRT draws every pixel. `@threert/three` exports the same. |
 | `@threert/three/tsl` | The same renderer with three.js node materials (TSL) compiled. |
-| `@threert/three/hybrid` | Hybrid ray tracing: `enableHybridRayTracing(renderer)` keeps three.js's own `WebGPURenderer` drawing the image and adds ray-traced lighting. |
+| `@threert/three/hybrid` | Hybrid ray tracing: `HybridRenderer` is three.js's own `WebGPURenderer`, which draws the image, with ray-traced lighting added. `enableHybridRayTracing(renderer)` adds it to a `WebGPURenderer` that exists already. |
 | `@threert/three/virtual` | [Virtual geometry](#virtual-geometry): meshes of any size, streamed so that no error on the screen exceeds a pixel. |
+| `@threert/three/tessellation` | [Adaptive tessellation](#adaptive-tessellation): the GPU makes the triangles that a height or normal map stands for, as many as the view needs, for the camera and for rays alike. |
 | `@threert/three/preview` | [Bounded previews](#bounded-previews), verified downloads, loading progress, camera limits and a still panorama. |
 | `@threert/three/preview/build` | Node tools to package a finite set of content-addressed files. |
 | `@threert/three/preview/render` | Offscreen material preparation and an optional check of the rendered view before revealing a canvas. |
@@ -27,7 +28,7 @@ npm install three @threert/three
 | `@threert/three/start` | `start()` gives a page the finest of its versions that the device has the memory for, in ThreeRT and in browsers, phones included. [A page that fits every device](../../docs/HOSTS.md#a-page-that-fits-every-device). |
 | `@threert/three/controls` | `createWalkControls()`: walking about in a scene by keys and mouse, controller or two thumbs, read in the same way whichever it is. The stick for the thumb shows where `ThreeRT.device.inputScheme` is `touch`. |
 
-For full path tracing, use `PathTracedRenderer` and `PathTracedRendererParameters` from `@threert/three/path`. The renderer exposes `isPathTracedRenderer`. For hybrid lighting, keep your `WebGPURenderer` and check the handle returned by `enableHybridRayTracing` (`stats.active` after a draw).
+For full path tracing, use `PathTracedRenderer` and `PathTracedRendererParameters` from `@threert/three/path`. The renderer exposes `isPathTracedRenderer`. For hybrid lighting, create a `HybridRenderer` from `@threert/three/hybrid` and check `renderer.hybridStats?.active` after a draw.
 
 ## Hybrid ray tracing for WebGPURenderer
 
@@ -118,6 +119,60 @@ Use `light.castShadow`, `mesh.castShadow` and `mesh.receiveShadow` as in three.j
 
 If a custom presentation node throws while ThreeRT inspects its inputs, the handle returned by `enableHybridRayTracing` exposes the stage and a short error in `hybrid.viewFailure`. The next presentation clears that message before inspecting the graph again. With diagnostics enabled, inspect `hybrid.diagnostics.draws[].issues[].needs` for light and material binding failures. A transient exception in a registered light or a material's light selection is retried on the next scene gather.
 
+## Adaptive tessellation
+
+`@threert/three/tessellation` gives a three.js scene the relief that its maps only paint. One call at the start, and before every frame compute shaders cut the meshes with relief into triangles that are about six pixels long in the picture, and move their vertices by the height map:
+
+```ts
+import { HybridRenderer } from "@threert/three/hybrid";
+import { enableAdaptiveTessellation } from "@threert/three/tessellation";
+
+const renderer = new HybridRenderer();     // or three.js's WebGPURenderer, without rays
+await renderer.init();
+const tessellation = enableAdaptiveTessellation(renderer);
+```
+
+Where `enableHybridRayTracing` adds rays to an existing `WebGPURenderer`, call `enableAdaptiveTessellation` after it.
+
+Every mesh with a `displacementMap` takes part. Its own vertices no longer decide how fine the relief can be, so a plane of two triangles is enough. With `{ normalMaps: true }` so does every mesh whose `normalMap` tiles: the heights are integrated from the slopes on the GPU, once for each map. The scene stays as it is: geometries, materials and the graph are what the application made them, also for its raycasts and physics, and `tessellation.enabled = false` brings back the same pixels as before.
+
+WebGPU has no tessellator stage. Six compute passes do its work, and write an ordinary vertex and index buffer that stays on the GPU. That is what lets hardware ray tracing in: the rasterizer draws these buffers, and the acceleration structure is built from the same ones, so shadows, reflections and bounced light meet the relief that the camera sees.
+
+- **Levels.** Each edge gets a level between 1 and 128 segments from its length and its distance, and never finer than the texels of the map. Triangles on both sides of an edge compute the same level, so there are no cracks. Levels are fractional: vertices slide out of an edge as it gets closer, and nothing pops. Rays go everywhere, so what is beside or behind the camera has its relief too, with edges up to four times as long (two levels less). A camera that turns has only those cells made again that come into the picture or leave it.
+- **Budget.** `maxTriangles` (1,000,000) holds for all meshes together. Where a view wants more, all edges get longer. `stats.bias` says by how many levels.
+- **Cost.** Meshes larger than two cells of `cell` units (8) are made cell by cell. A cell is made again when the camera has moved by 3 % of its distance to it, so the near ones often and the others only now and then. A camera that stands still costs nothing. The buffers take some 250 to 350 bytes for each triangle, which `stats.bytes` adds up. A million triangles more also cost the rasterizer and the rays something: in EdinburghRT at 1080p with full ray tracing on an Apple M5, a frame went from 63 to 81 ms, and to 85 ms while the camera moved. Lower `maxTriangles` or raise `pixelsPerEdge` where that is too much.
+
+`userData.threeRTTessellation` on a mesh or a material sets more, or is `false` to leave one out:
+
+```ts
+material.userData.threeRTTessellation = {
+  map: heights, scale: 0.04, bias: -0.02,   // a height map for a material that has none, such as one with a normal map
+  depth: 2,                                 // of a normal map: deeper than its slopes say
+  smooth: 0.75,                             // rounds the mesh between its normals (Phong tessellation)
+  seam: 0.02,                               // flat that close to borders, folds and seams of the uv, which so stay closed
+  distance: 40,                             // relief of normal maps ends here
+};
+```
+
+### Surfaces from nodes
+
+A flat wall with a picture of stains stays a flat wall. `bakeSurface` turns a procedural surface, written in TSL, into the maps of an ordinary material that agree with each other: colour, roughness, a normal map from the slopes of the heights, and the heights themselves, for adaptive tessellation.
+
+```ts
+import { applySurface, bakeSurface } from "@threert/three/tessellation";
+import { mix, mx_worley_noise_float, smoothstep, vec3 } from "three/tsl";
+
+const maps = await bakeSurface(renderer, uv => {
+  const chipped = smoothstep(0.3, 0.35, mx_worley_noise_float(vec3(uv.mul(6), 0)));
+  return { height: chipped.mul(0.02), color: mix(vec3(0.35, 0.12, 0.07), vec3(0.7, 0.66, 0.58), chipped), roughness: 0.9 };
+}, { size: 2048, width: 2, depth: 0.02 });   // 2 m of wall, relief of 2 cm
+applySurface(wall.material, maps);
+```
+
+`height` is in the units of the scene, and `width` is how many of them one repeat of the uv covers. For maps that repeat, the nodes have to as well. `depth` and `level` are the Scale and the Midlevel of Blender's Displacement node. TSL's `mx_` noises come from MaterialX and play the part of Blender's Noise, Voronoi and mix nodes, so a node tree can be written again here by hand; displacement maps that were baked in Blender go straight into `displacementMap`. Scanned textures can be sampled in the same function, and mixed.
+
+A `displacementMap` moves borders and seams as in three.js, where faces with different normals or heights come apart; `seam` keeps them together. `tessellation.wireframe = true` shows the triangles, `await tessellation.prepare(scene, camera)` makes everything before the first frame, and `stats.skipped` counts by reason the meshes that asked and stay as they are: skinned, morphed, instanced and batched meshes, several materials on one mesh, virtual or other geometry from the GPU, a `positionNode`, and node materials on a geometry with attributes of its own, which rays could not read any more. Rays also see no light map on a second uv there. One camera decides for a frame. In browsers without ray queries all of it works for the camera.
+
 ## Virtual geometry
 
 `@threert/three/virtual` draws scenes that do not fit in memory. A mesh is cut into clusters of at most 64 triangles offline, and simplified group by group into a graph whose every cut is watertight. At run time three.js r188's `MeshletDrawingPipeline` picks the clusters of each frame on the GPU, and a store keeps in a pool of fixed size what the camera can resolve, now and where it will be shortly. There are no levels of detail to make and none to see changing.
@@ -135,14 +190,15 @@ renderer.drawingPipeline = store.pipeline;
 
 const mesh = new THREE.Mesh(store.geometry(record, read, proxy), material); // read(offset, bytes): a range of the file
 store.add(mesh);
-await store.ready(mesh.geometry); // its coarsest step is there: the rest comes while it is on the screen
+await store.ready(mesh.geometry); // the initial steps are on the GPU
 scene.add(mesh);
 
 store.update(camera, height, dt); // once a frame, before the scene is drawn; height in pixels that are drawn
 ```
 
 - **The file** holds a mesh as steps from coarse to fine, and any number of them from the start is the whole mesh. Refining reads and uploads only the steps that are new, and giving up detail reads nothing: the store forgets the end of the mesh.
-- **Memory** never grows. Where the pool cannot hold the detail that a view asks for, what is beside the picture gets coarser first (`beside`, up to 6 times), and only then every target by one factor (`stats.pressure`): the picture is a little softer, and nothing is missing.
+- **Minimum detail.** A vehicle shared by many instances may need several steps before its body and wheels have a usable silhouette. Use `store.geometry(record, read, proxy, { minimumSteps: 3 })` for a record with at least three steps. The first read bundles those steps, `store.ready` waits for them as a unit, and memory pressure can drop only later steps. The default is one. Larger prefixes cost bandwidth and memory even off camera. Count each distinct geometry once and leave room for the other meshes and refinement.
+- **Memory.** The pool has a fixed size. When the requested detail would exceed it, the store reduces detail outside the view first (`beside`, up to 6 times), then adjusts targets across the scene (`stats.pressure`). If the minimums alone take most of the pool, keep fewer regions open at once. A resident store requests every step regardless of the minimum.
 - **After a leap** the store reads and unpacks first what the picture lacks most, and lets go of what was on its way for the old place. Whoever gives a distance of their own with `nearest` multiplies it by `store.away(center, radius)`, so that it counts for less beside the picture too.
 - **Leaves, grass, wires** and other crowds of small things have no surface to simplify. With `aggregate` the builder thins them out and enlarges those that stay, so that a tree keeps its density. Nobody sees that each leaf is a few pixels off: `store.geometry(record, read, proxy, { errorScale: 0.4 })` has the errors of a crown count for less, and draws about a third of the triangles.
 - **Materials** are told apart by the two vertex colours `surf` and `paint`. A line between two materials stays where it is until it is thinner than the error, and no material spreads.
@@ -218,6 +274,8 @@ await preparePreview(base, preview, { limit, transfer: { concurrency: 3, retries
 
 A resident store installs the whole selected set, including hidden meshes. Size the pool for it, leaving room for render targets and transient allocations. A failed transfer, insufficient space, or a rejected frame keeps the scene closed. Dispose of the failed visit, and offer retry, a different scene, a panorama or the native player. Cancel the previous visit before changing scenes. `mountPreview` manages a replaceable canvas and worker.
 
+When a poster or panorama covers the page during loading, set `revealOnReady: true` on `mountPreview`. Start with a hidden canvas and size it from a visible container or the viewport. The host hides the canvas during preparation, reveals it before delivering the ready message, and hides it again on failure or stop. This avoids an empty first frame when a second canvas covers a transferred one. The default leaves visibility under the application's control.
+
 Run `preparePreviewSurface` on an initialized renderer before starting its animation loop. Pass a draw function that respects the current render target, including any post-processing. The helper discovers material variants offscreen, advances the renderer frame to invalidate cached passes, and restores the original target. Add `check: { draw, accept }` alongside `signal` to draw a second, complete frame and check a 128 × 72 sRGB RGBA sample. Choose a check appropriate for the entry camera. For example, exclude a distant background and verify that the foreground contains recognizable detail. The helper reads back only this one sample. Always draw the final view on the presentation surface and wait for the GPU before revealing it.
 
 Apply `confine([left, top, right, bottom], x, z, warningDistance)` after movement and collision. Use the returned coordinates and show a warning or an app link on `near` and `blocked`. This boundary controls navigation. Excluding the rest of the world from the published files controls transfer size.
@@ -292,6 +350,46 @@ encoding for a fixed virtual-geometry cut. It reduces repeated values before com
 the selected triangles and decoded attributes unchanged. Ship a matching reader from
 `@threert/three/virtual/slice` with those assets. Existing encodings remain readable and prediction is
 off by default.
+
+### Reusing public files across launches
+
+An app can dedicate its private `ThreeRT.content` store to a bounded startup cache. Open it once and
+pass only immutable public resources. Use a new generation whenever the same name can refer to
+different bytes. Choose short ASCII identifiers made of letters, digits and `_./:-`. Do not include
+passwords, signed links or user data. The caller supplies a validated source and the expected number
+of bytes in the representation being stored. A compressed file can stay compressed.
+
+```ts
+import { openBlockCache } from "@threert/three/content";
+
+const cache = await openBlockCache(ThreeRT.content, "gallery/7", 128 * 1024 * 1024);
+const read = () => fetchCheckedTile(tile);
+const data = await (cache ? cache.load(tile.id, tile.bytes, read) : read());
+// End capture once the scene can be used. Further loads go straight to the source.
+await cache?.close();
+// On an explicit request to free space, call await cache?.clear().
+```
+
+Storage is optional. Unavailable storage, a foreign index or a host with no content support leaves
+the ordinary reader in charge. The store verifies each block on read. A missing or damaged file
+uses the source again. Network failures still reach the caller. Checkpoints retain completed work
+across an interrupted load. `cache.bytes` counts the admitted payloads, `cache.reused` counts local reads.
+Each key consumes its full size against the budget even when the store deduplicates identical blocks.
+After the budget fills, new files pass through. A cache cannot guarantee offline availability.
+
+Use one writer per application. Choose either this cache or the content library below for a given
+store. An application managing installed packs should use the library.
+
+For a startup sequence with many small reads, pass a fourth argument such as
+`{ pageBytes: 2 * 1024 * 1024 }`. The writer combines payloads in arrival order up to that
+size or the host's block limit. Larger payloads stay separate. `close()` saves the last partial
+page. Only completed checkpoints survive an interrupted capture. Omitting the option keeps one
+write per resource.
+
+Choose a page size based on which resources the application reads together. A hit reads and verifies
+the whole page, then gives the caller an independent slice. Up to 16 recently used pages can share
+16 MiB of memory during capture. A damaged page refetches its members as requested. Existing
+single-resource entries remain usable. Earlier SDKs skip a cache with grouped entries.
 
 ### Optional content groups
 
