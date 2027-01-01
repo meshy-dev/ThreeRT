@@ -41,6 +41,9 @@ pub struct GpuOptions {
     /// Allow NGX extension negotiation before the shared device is created.
     #[cfg(feature = "ray-query")]
     pub allow_dlss: bool,
+    /// Reserve presentation queues for the optional native FSR swapchain.
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    pub frame_generation: bool,
 }
 
 impl Default for GpuOptions {
@@ -52,6 +55,8 @@ impl Default for GpuOptions {
             memory_hints: wgpu::MemoryHints::Performance,
             #[cfg(feature = "ray-query")]
             allow_dlss: true,
+            #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+            frame_generation: false,
         }
     }
 }
@@ -116,13 +121,30 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
         js_features.push("threert-texture-tables");
     }
     let descriptor = threert_gpu::device_descriptor("threert-webgpu", want, adapter.limits(), opts.memory_hints.clone());
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    let presentation = if opts.frame_generation {
+        match pollster::block_on(threert_reconstruction::Context::request_frame_generation(
+            &instance, &adapter, &descriptor, cache_dir.as_deref(),
+        )) {
+            Ok(ctx) => Some(ctx),
+            Err(err) => {
+                eprintln!("[gpu] frame generation disabled: {err:#}");
+                None
+            }
+        }
+    } else { None };
+    #[cfg(not(all(feature = "fsr", windows, target_arch = "x86_64")))]
+    let presentation = None;
     #[cfg(feature = "ray-query")]
     let request = threert_reconstruction::Context::request_with_dlss(
         instance, adapter, descriptor, crate::ray::FEATURES, cache_dir.as_deref(), opts.allow_dlss,
     );
     #[cfg(not(feature = "ray-query"))]
     let request = threert_gpu::GpuContext::request(instance, adapter, descriptor, wgpu::Features::empty(), cache_dir.as_deref());
-    let context = pollster::block_on(request).map_err(|e| format!("request_device: {e}"))?;
+    let context = match presentation {
+        Some(ctx) => ctx,
+        None => pollster::block_on(request).map_err(|e| format!("request_device: {e}"))?,
+    };
     let device = &context.device;
     device.on_uncaptured_error(std::sync::Arc::new(sink_wgpu));
     device.set_device_lost_callback(|reason, msg| {

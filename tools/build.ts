@@ -234,8 +234,11 @@ function stageVendors(opts: BuildOptions, out: string) {
   if (process.platform !== "win32") return;
   if (opts.fsr) {
     const kit = join(process.env.FSR_SDK!, "Kits/FidelityFX");
-    for (const file of ["amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]) {
-      copyFileSync(join(kit, "signedbin", file), join(out, file));
+    for (const api of ["vk", "dx12"]) {
+      for (const effect of ["loader", "upscaler", "framegeneration"]) {
+        const file = `amd_fidelityfx_${effect}_${api}.dll`;
+        copyFileSync(join(kit, "signedbin", file), join(out, file));
+      }
     }
     copyFileSync(join(kit, "docs/license.md"), join(out, "FSR-LICENSE.md"));
   }

@@ -14,6 +14,7 @@ declare const __boot: { visit?: string };
 declare const __native: { sys: PointerLockHost & FullscreenHost & GamepadHost & {
   userEntry: number; mode: string; rayScale: number; raySampling: string; reflectionMode: string; interactive: number; live: number;
   backgroundCompile?: number;
+  upscaler?: string; renderScale?: number; frameGeneration?: number; fsrLive?: number;
   frames: number; frameIndex?: number; analyze?: number; analyzeAll?: number; bounces?: 1 | 2 | 3 | 4;
   profileRenderer?(renderer: object): void;
   surfaces: typeof import("../../runtime/js/shared/surfaces.ts").surfaces;

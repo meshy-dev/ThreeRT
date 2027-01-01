@@ -267,6 +267,28 @@ pub struct Blitter {
     pipelines: Vec<((wgpu::TextureFormat, bool), wgpu::RenderPipeline)>,
 }
 
+/// A desktop page can reserve the rest of the client for an HTML sidebar.
+/// The default remains stretch-to-window for intentionally low-res canvases.
+pub(crate) fn native_fit() -> bool {
+    static FIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIT.get_or_init(|| std::env::var("THREERT_CANVAS_FIT").as_deref() == Ok("native"))
+}
+
+fn blit_extent(native: bool, src: [u32; 2], dst: [u32; 2]) -> [u32; 2] {
+    if native && src[0] <= dst[0] && src[1] <= dst[1] { src } else { dst }
+}
+
+#[test]
+fn subcanvas_keeps_its_physical_size_only_when_requested() {
+    let wide = [2560, 1440];
+    let page = [1920, 1440];
+    assert_eq!(blit_extent(false, page, wide), wide);
+    assert_eq!(blit_extent(true, page, wide), page);
+    assert_eq!(blit_extent(true, wide, page), page);
+    assert_eq!(blit_extent(true, [2400, 1500], wide), wide);
+    assert_eq!(blit_extent(true, wide, wide), wide);
+}
+
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
@@ -350,6 +372,11 @@ impl Blitter {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bg, &[]);
+            let size = [dst.width(), dst.height()];
+            let [w, h] = blit_extent(native_fit(), [src.width(), src.height()], size);
+            if [w, h] != size {
+                pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+            }
             pass.draw(0..3, 0..1);
         }
         queue.submit([enc.finish()]);

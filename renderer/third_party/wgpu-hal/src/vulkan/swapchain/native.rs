@@ -7,15 +7,15 @@ use ash::{google, khr, vk};
 use wgpu_sync::{Mutex, MutexGuard};
 
 use crate::vulkan::{
-    conv, map_host_device_oom_and_lost_err,
+    DeviceShared, InstanceShared, PnextChain, conv, map_host_device_oom_and_lost_err,
     semaphore_list::SemaphoreType,
     swapchain::{
         Surface, SurfaceTextureMetadata, Swapchain, SwapchainSubmissionSemaphoreGuard, WindowHandle,
     },
-    DeviceShared, InstanceShared, PnextChain,
 };
 
 pub(crate) struct NativeSurface {
+    pub(crate) provider: Mutex<Option<Arc<dyn super::super::SwapchainProvider>>>,
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
@@ -47,6 +47,7 @@ impl NativeSurface {
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
             next_swapchain_create_chain: Mutex::new(None),
+            provider: Mutex::new(None),
         }
     }
 
@@ -207,6 +208,15 @@ impl Surface for NativeSurface {
             .contains(&google::display_timing::NAME)
             .then(|| google::display_timing::Device::new(&self.instance.raw, &device.shared.raw));
 
+        let provider = self.provider.lock().clone();
+        // Replacement handles are opaque to the driver. Drain them before
+        // recreation instead of passing one as a driver-owned oldSwapchain.
+        let provided_old_swapchain = if provider.is_some() {
+            drop(provided_old_swapchain);
+            None
+        } else {
+            provided_old_swapchain
+        };
         let old_swapchain = provided_old_swapchain
             .as_ref()
             .map(|osc| osc.as_any().downcast_ref::<NativeSwapchain>().unwrap().raw)
@@ -259,9 +269,28 @@ impl Surface for NativeSurface {
             info.p_next = unsafe { chain.splice_into(info.p_next) };
         }
 
+        let mut proxy = None;
         let result = {
             profiling::scope!("vkCreateSwapchainKHR");
-            unsafe { functor.create_swapchain(&info, None) }
+            let replacement = match provider {
+                Some(provider) => unsafe {
+                    provider.create(
+                        device.shared.physical_device,
+                        device.shared.raw.handle(),
+                        &info,
+                    )
+                },
+                None => Ok(None),
+            };
+            match replacement {
+                Ok(Some(owner)) => {
+                    let handle = owner.handle();
+                    proxy = Some(owner);
+                    Ok(handle)
+                }
+                Ok(None) => unsafe { functor.create_swapchain(&info, None) },
+                Err(error) => Err(error),
+            }
         };
 
         let raw = match result {
@@ -280,8 +309,11 @@ impl Surface for NativeSurface {
             }
         };
 
-        let images = unsafe { functor.get_swapchain_images(raw) }
-            .map_err(crate::vulkan::map_host_device_oom_err)?;
+        let images = match &proxy {
+            Some(owner) => owner.images(),
+            None => unsafe { functor.get_swapchain_images(raw) },
+        }
+        .map_err(crate::vulkan::map_host_device_oom_err)?;
 
         // This fence is only used to throttle FIFO acquisition on Windows. It is very important to
         // avoid bad frame pacing when the Vulkan driver is using a DXGI swapchain. See
@@ -333,7 +365,8 @@ impl Surface for NativeSurface {
             present_semaphores,
             next_present_time: None,
             next_present_chain: None,
-            display_timing,
+            display_timing: display_timing.filter(|_| proxy.is_none()),
+            proxy,
             next_present_id: 1,
             last_actual_present_ns: None,
             pending_presents: VecDeque::new(),
@@ -351,6 +384,7 @@ impl Surface for NativeSurface {
 }
 
 pub(crate) struct NativeSwapchain {
+    proxy: Option<Arc<dyn super::super::SwapchainProxy>>,
     raw: vk::SwapchainKHR,
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
@@ -421,8 +455,8 @@ pub(crate) struct NativeSwapchain {
 
 impl Drop for NativeSwapchain {
     fn drop(&mut self) {
-        unsafe {
-            self.functor.destroy_swapchain(self.raw, None);
+        if self.proxy.take().is_none() {
+            unsafe { self.functor.destroy_swapchain(self.raw, None) };
         }
     }
 }
@@ -455,6 +489,9 @@ fn destroy_swapchain_semaphores(
 impl Swapchain for NativeSwapchain {
     unsafe fn release_resources(&mut self, device: &crate::vulkan::Device) {
         profiling::scope!("Swapchain::release_resources");
+        if let Some(owner) = &self.proxy {
+            owner.drain();
+        }
         {
             profiling::scope!("vkDeviceWaitIdle");
             // We need to also wait until all presentation work is done. Because there is no way to portably wait until
@@ -510,7 +547,10 @@ impl Swapchain for NativeSwapchain {
         // Spend a single budget across semaphore reuse, acquisition and image
         // readiness. Keep the driver's original timeouts for other callers.
         let budget = self.acquire_budget.map(|limit| {
-            (std::time::Instant::now(), limit.min(Duration::from_nanos(timeout_ns)))
+            (
+                std::time::Instant::now(),
+                limit.min(Duration::from_nanos(timeout_ns)),
+            )
         });
         let remaining = || match budget {
             Some((start, limit)) => limit.saturating_sub(start.elapsed()).as_nanos() as u64,
@@ -549,12 +589,19 @@ impl Swapchain for NativeSwapchain {
 
             profiling::scope!("vkAcquireNextImageKHR");
             unsafe {
-                self.functor.acquire_next_image(
-                    self.raw,
-                    remaining(),
-                    acquire_semaphore_guard.acquire,
-                    self.fence.unwrap_or_else(vk::Fence::null),
-                )
+                match &self.proxy {
+                    Some(owner) => owner.acquire(
+                        remaining(),
+                        acquire_semaphore_guard.acquire,
+                        self.fence.unwrap_or_default(),
+                    ),
+                    None => self.functor.acquire_next_image(
+                        self.raw,
+                        remaining(),
+                        acquire_semaphore_guard.acquire,
+                        self.fence.unwrap_or_else(vk::Fence::null),
+                    ),
+                }
             }
         };
         let (index, suboptimal) = match acquired {
@@ -566,10 +613,10 @@ impl Swapchain for NativeSwapchain {
             Ok(pair) => pair,
             Err(error) => {
                 return match error {
-                    vk::Result::TIMEOUT | vk::Result::NOT_READY => Err(crate::SurfaceError::Timeout),
-                    vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                        Err(crate::SurfaceError::Outdated)
+                    vk::Result::TIMEOUT | vk::Result::NOT_READY => {
+                        Err(crate::SurfaceError::Timeout)
                     }
+                    vk::Result::ERROR_OUT_OF_DATE_KHR => Err(crate::SurfaceError::Outdated),
                     vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
                     // We don't use VK_EXT_full_screen_exclusive
                     // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
@@ -716,7 +763,11 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+            match &self.proxy {
+                Some(owner) => unsafe { owner.present(queue.raw, &vk_info) },
+                None => unsafe { self.functor.queue_present(queue.raw, &vk_info) },
+            }
+            .map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
                     vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
@@ -801,8 +852,8 @@ impl Swapchain for NativeSwapchain {
 }
 
 impl NativeSwapchain {
-    pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
-        self.raw
+    pub(crate) fn as_raw(&self) -> Option<vk::SwapchainKHR> {
+        self.proxy.is_none().then_some(self.raw)
     }
 
     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {

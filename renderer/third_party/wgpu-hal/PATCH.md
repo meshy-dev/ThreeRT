@@ -103,6 +103,18 @@ and now and then an allocation failed. `create_buffer` (`src/vulkan/device.rs`) 
 writes while it runs, stay where they were: the copy out of them costs the GPU less. DirectX 12's upload heap is in the
 computer's memory already.
 
+## Optional presentation providers on Windows
+
+A raster window can install a swapchain provider on its own surface before configuration.
+`src/dx12/presentation.rs` delegates creation for an HWND and exposes a borrowed recording list.
+`src/vulkan/presentation.rs` provides per-surface creation, acquisition and presentation hooks
+for a native Vulkan swapchain. The ordinary surface path is used without a provider.
+The AMD SDK implementation lives in `gpu/crates/reconstruction`. The HAL has no SDK dependency.
+
+The motivation is [AMD frame interpolation](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-swap-chain/).
+These hooks can go away when the upstream HAL can delegate per-surface presentation and
+provide the same command-recording access.
+
 ## Clusters as acceleration structures
 
 `src/vulkan/adapter.rs` enables `VK_NV_cluster_acceleration_structure` wherever a driver has it. A device of wgpu's can't be

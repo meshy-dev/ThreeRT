@@ -83,6 +83,8 @@ mod conv;
 mod descriptor;
 mod device;
 mod instance;
+mod presentation;
+pub use presentation::{ComInterface, SwapchainProvider, SwapchainProxy};
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
@@ -98,7 +100,6 @@ use suballocation::Allocator;
 use wgpu_sync::atomic::AtomicU64;
 use wgpu_sync::{Mutex, RwLock};
 use windows::{
-    core::{Free as _, Interface},
     Win32::{
         Foundation,
         Graphics::{
@@ -108,6 +109,7 @@ use windows::{
         },
         System::Threading,
     },
+    core::{Free as _, Interface},
 };
 
 use crate::auxil::{
@@ -248,6 +250,7 @@ impl Instance {
             target: SurfaceTarget::Visual(visual.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            provider: RwLock::new(None),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -267,6 +270,7 @@ impl Instance {
             target: SurfaceTarget::SurfaceHandle(surface_handle),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            provider: RwLock::new(None),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -285,6 +289,7 @@ impl Instance {
             target: SurfaceTarget::SwapChainPanel(swap_chain_panel.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            provider: RwLock::new(None),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -310,6 +315,8 @@ struct SwapChain {
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
     restart_pending: bool,
+    // Last to drop, after the DXGI and backbuffer references.
+    proxy: Option<Arc<dyn SwapchainProxy>>,
 }
 
 pub struct Surface {
@@ -318,6 +325,7 @@ pub struct Surface {
     target: SurfaceTarget,
     supports_allow_tearing: bool,
     swap_chain: RwLock<Option<SwapChain>>,
+    provider: RwLock<Option<Arc<dyn SwapchainProvider>>>,
     options: wgt::Dx12BackendOptions,
     /// HDR-info source for HWND-backed targets; `None` for composition /
     /// SwapChainPanel / surface-handle targets, which have no monitor identity.
@@ -1115,11 +1123,20 @@ pub struct AccelerationStructure {
 impl crate::DynAccelerationStructure for AccelerationStructure {}
 
 impl SwapChain {
-    unsafe fn release_resources(mut self) -> Dxgi::IDXGISwapChain3 {
+    unsafe fn release_resources(mut self) -> Option<Dxgi::IDXGISwapChain3> {
+        if let Some(proxy) = &self.proxy {
+            proxy.drain();
+        }
         if let Some(mut waitable) = self.waitable.take() {
             unsafe { Foundation::HANDLE::free(&mut waitable) };
         }
-        self.raw
+        // Proxies own size-dependent presentation resources. Release the
+        // old chain completely before calling the factory for the same HWND.
+        if self.proxy.is_some() {
+            None
+        } else {
+            Some(self.raw)
+        }
     }
 }
 
@@ -1159,10 +1176,14 @@ impl crate::Surface for Surface {
 
         // A newly-created waitable object can be awaited `maximum_frame_latency` times before stall.
         let pending_present_count = config.maximum_frame_latency as usize;
-        let swap_chain = match self.swap_chain.write().take() {
-            //Note: this path doesn't properly re-initialize all of the things
-            Some(sc) => {
-                let raw = unsafe { sc.release_resources() };
+        let mut proxy = None;
+        let old = self
+            .swap_chain
+            .write()
+            .take()
+            .and_then(|sc| unsafe { sc.release_resources() });
+        let swap_chain = match old {
+            Some(raw) => {
                 let result = unsafe {
                     raw.ResizeBuffers(
                         swap_chain_buffer,
@@ -1217,14 +1238,20 @@ impl crate::Surface for Surface {
                     }
                     SurfaceTarget::WndHandle(hwnd) => {
                         profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
-                        unsafe {
-                            self.factory.CreateSwapChainForHwnd(
-                                &device.present_queue,
-                                hwnd,
-                                &desc,
-                                None,
-                                None,
-                            )
+                        if let Some((sc, owner)) = unsafe { self.create_proxy(device, hwnd, &desc) }
+                        {
+                            proxy = Some(owner);
+                            Ok(sc)
+                        } else {
+                            unsafe {
+                                self.factory.CreateSwapChainForHwnd(
+                                    &device.present_queue,
+                                    hwnd,
+                                    &desc,
+                                    None,
+                                    None,
+                                )
+                            }
                         }
                     }
                 };
@@ -1344,6 +1371,7 @@ impl crate::Surface for Surface {
         let mut swapchain = self.swap_chain.write();
         *swapchain = Some(SwapChain {
             raw: swap_chain,
+            proxy,
             resources,
             waitable,
             acquired_count: 0,
@@ -1486,6 +1514,9 @@ impl crate::Queue for Queue {
 
         let (interval, flags) = auxil::dxgi::swapchain::present_flags(sc.present_mode);
 
+        if let Some(proxy) = &sc.proxy {
+            proxy.before_present();
+        }
         if sc.restart_pending {
             sc.restart_pending = false;
 
@@ -1502,6 +1533,9 @@ impl crate::Queue for Queue {
             unsafe { sc.raw.Present(interval, flags) }
                 .ok()
                 .into_device_result("Present")?;
+        }
+        if let Some(proxy) = &sc.proxy {
+            proxy.after_present();
         }
         sc.pending_present_count += 1;
 

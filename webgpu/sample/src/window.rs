@@ -206,6 +206,10 @@ pub struct Demo {
     quality: Option<String>,
     denoiser: Option<String>,
     upscaler: Option<String>,
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    pub frame_generation: bool,
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    pub fsr_live: bool,
     ray_sampling: Option<String>,
     diffuse_bounces: Option<u8>,
     shadow_lights: Option<u8>,
@@ -375,6 +379,13 @@ impl Demo {
             );
             std::process::exit(1);
         }
+        let generation = choice("--frame-generation", &["off", "fsr"]);
+        let frame_generation = generation.as_deref() == Some("fsr");
+        let fsr_live = args.iter().any(|a| a == "--fsr-live");
+        if (frame_generation || fsr_live) && (!window || mode != "raster" || !cfg!(all(feature = "fsr", windows, target_arch = "x86_64"))) {
+            eprintln!("--frame-generation fsr / --fsr-live require --window --mode raster and a Windows x64 --with-fsr build");
+            std::process::exit(1);
+        }
         let frames = get("--frames")
             .and_then(|s| s.parse::<u32>().ok())
             .map(|n| n.max(1));
@@ -395,6 +406,10 @@ impl Demo {
             quality,
             denoiser,
             upscaler,
+            #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+            frame_generation,
+            #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+            fsr_live,
             ray_sampling,
             diffuse_bounces,
             shadow_lights,
@@ -475,6 +490,11 @@ impl Demo {
         sys.set(c, "platform", c.str("Linux x86_64"));
         sys.set(c, "scene", c.str(SCENES[self.scene]));
         sys.set(c, "live", c.num(self.live as u8 as f64));
+        #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+        {
+            sys.set(c, "frameGeneration", c.num(self.frame_generation as u8 as f64));
+            sys.set(c, "fsrLive", c.num(self.fsr_live as u8 as f64));
+        }
         sys.set(c, "merged", c.num(self.merged as u8 as f64));
         for (name, value) in [
             ("quality", &self.quality),
@@ -836,6 +856,12 @@ impl Preview<'_> {
             config.present_mode = mode;
         }
         config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
+        #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+        if self.opts.demo.frame_generation || self.opts.demo.fsr_live {
+            if let Some(gpu) = webgpu::gpu() {
+                gpu.context.attach_frame_generation(&surface);
+            }
+        }
         configure_surface(&surface, &config);
         self.config = Some(config);
         self.resized = Some(Viewport { size, scale: self.viewport.scale });
@@ -1587,6 +1613,21 @@ mod device_tests {
             let i = args.iter().position(|s| s == key)?;
             args.get(i + 1).cloned()
         })
+    }
+
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    #[test]
+    fn raster_interpolation_is_independent_of_upscaling() {
+        let base = ["--window", "--mode", "raster"];
+        assert!(!launch(&base).frame_generation);
+        let fg = launch(&[&base[..], &["--frame-generation", "fsr"]].concat());
+        assert!(fg.frame_generation && fg.upscaler.is_none());
+        let sr = launch(&[&base[..], &["--upscaler", "fsr"]].concat());
+        assert!(!sr.frame_generation && sr.upscaler.as_deref() == Some("fsr"));
+        let live = launch(&[&base[..], &["--fsr-live"]].concat());
+        assert!(live.fsr_live && !live.frame_generation && live.upscaler.is_none());
+        let both = launch(&[&base[..], &["--fsr-live", "--frame-generation", "fsr", "--upscaler", "fsr"]].concat());
+        assert!(both.fsr_live && both.frame_generation && both.upscaler.as_deref() == Some("fsr"));
     }
 
     const OFF: &str = "app();\n// threert:reconstruction {\"upscaler\":\"off\"}\n";
