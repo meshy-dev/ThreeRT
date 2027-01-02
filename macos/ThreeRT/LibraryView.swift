@@ -1,5 +1,5 @@
-// The library: the featured project (EdinburghRT), projects from GitHub, and Meshy Land's titles when Settings turns
-// them on (Preferences.meshyLand).
+// The library: the featured project (EdinburghRT), projects from GitHub, those in folders of this Mac (LocalView.swift),
+// and Meshy Land's titles when Settings turns them on (Preferences.meshyLand).
 import AppKit
 import SwiftUI
 
@@ -12,7 +12,7 @@ struct LibraryView: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(320, min(1180, geo.size.width - 56))
-            let columns = min(4, max(1, Int((width + 16) / 256)))
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 16), count: min(4, max(1, Int((width + 16) / 256))))
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if let featured = library.projects.first(where: \.featured) {
@@ -20,19 +20,20 @@ struct LibraryView: View {
                     }
                     SectionHead(title: "From GitHub", note: "Any repository with a threert.json and a published package opens here")
                         .padding(.bottom, 14)
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: columns), spacing: 20) {
+                    LazyVGrid(columns: columns, spacing: 20) {
                         ForEach(library.projects) { p in
                             let admission = device.admit(library.input(p.id))
                             Card(id: p.id, name: p.name, line: p.repo, badge: !admission.badge.isEmpty ? admission.badge : p.renderer == "hybrid" ? "Ray traced" : nil,
                                  cover: library.covers[p.id], lit: admission.badge.isEmpty && p.renderer == "hybrid", dim: !admission.ok)
                         }
-                        AddCard()
+                        AddCard(symbol: "plus", title: "Add a GitHub project", note: "owner/repo with a threert.json") { app.adding = true }
                     }
+                    LocalSection(columns: columns).padding(.top, 40)
                     // Off by default (Settings → Library → Meshy Land games).
                     if settings.meshyLand {
                         SectionHead(title: "Meshy Land", note: "three.js games from meshy.land, checked for ThreeRT · keyboard and mouse, or a controller", count: library.titles.count)
                             .padding(.top, 40).padding(.bottom, 14)
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: columns), spacing: 20) {
+                        LazyVGrid(columns: columns, spacing: 20) {
                             ForEach(library.titles) { t in
                                 let admission = device.admit(library.input(t.id))
                                 Card(id: t.id, name: t.name, line: [t.author, t.genre.capitalized].filter { !$0.isEmpty }.joined(separator: " · "),
@@ -198,14 +199,17 @@ struct Card: View {
 }
 
 struct AddCard: View {
-    @EnvironmentObject var app: AppState
+    let symbol: String
+    let title: String
+    let note: String
+    let action: () -> Void
     @State private var hover = false
     var body: some View {
-        Button { app.adding = true } label: {
+        Button(action: action) {
             VStack(spacing: 10) {
-                Image(systemName: "plus").font(.system(size: 20, weight: .medium))
-                Text("Add a GitHub project").font(.title)
-                Text("owner/repo with a threert.json").font(.caption).foregroundStyle(Ink.mute)
+                Image(systemName: symbol).font(.system(size: 20, weight: .medium))
+                Text(title).font(.title)
+                Text(note).font(.caption).foregroundStyle(Ink.mute)
             }
             .foregroundStyle(hover ? Ink.bone : Ink.bone2)
             .frame(maxWidth: .infinity, minHeight: 200)

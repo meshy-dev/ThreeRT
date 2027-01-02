@@ -33,6 +33,8 @@ struct Launch {
     var bytes: Int64 = 0
     /// Consumed by the shared runtime. Only the matching project can receive a validated entry key.
     var openLink: String?
+    /// Who has its files, in place of its address: `threert serve`, for a project in a folder of this Mac (Local.swift).
+    var server: URL?
     /// Where it comes from and what it declares, for the compatibility report (Reports.swift, `boot.package`).
     var package: [String: Any] = [:]
 }
@@ -122,6 +124,39 @@ func json(_ object: Any) -> String {
 
 extension Notification.Name {
     static let pagePresented = Notification.Name("ThreeRT.pagePresented")
+}
+
+/// Style sheets, pictures and fonts of the HUD in an app that carries its game, and of a project in a folder of a Mac: a web
+/// view asks for https addresses itself, and nobody answers at this one. So the HUD's document is in another scheme, and
+/// what the page names from its own place is found there too.
+final class CarriedFiles: NSObject, WKURLSchemeHandler {
+    static let scheme = "threert-game"
+    private let resources: Resources
+    private var next = 0, open: [ObjectIdentifier: Int] = [:]
+    init(_ resources: Resources) { self.resources = resources }
+
+    /// What the page says, or its own address, with the files of the app in this scheme.
+    static func point(_ said: String, _ page: URL) -> String {
+        guard let host = page.host else { return said }
+        return said.replacingOccurrences(of: "https://\(host)/", with: "\(scheme)://\(host)/")
+    }
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let asked = task.request.url, var parts = URLComponents(url: asked, resolvingAgainstBaseURL: true) else { return task.didFailWithError(URLError(.badURL)) }
+        parts.scheme = "https"
+        next += 1
+        let id = -next, key = ObjectIdentifier(task)
+        open[key] = id
+        resources.fetch(id: id, method: "GET", url: parts.url?.absoluteString ?? "") { [weak self] event, data in
+            guard let self, self.open[key] == id else { return }
+            self.open[key] = nil
+            guard let data, event["status"] as? Int == 200 else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
+            task.didReceive(URLResponse(url: asked, mimeType: event["mime"] as? String, expectedContentLength: data.count, textEncodingName: nil))
+            task.didReceive(data)
+            task.didFinish()
+        }
+    }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { open[ObjectIdentifier(task)] = nil }
 }
 
 extension HUDView {

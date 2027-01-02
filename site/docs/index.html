@@ -97,7 +97,7 @@
     <section id="install">
       <span class="num">01</span>
       <h2>Install the client</h2>
-      <p>The client is the runtime: it fetches a game’s code, runs it and traces it on the device’s own GPU. There is one for macOS (macOS 14 or later, Apple silicon), one for Windows (10 or 11, x64, DirectX 12), one for iPhone and iPad (iOS 17 or later), one for Android (Android 10 or later, arm64) and one for the Steam Deck and Linux (x86_64). The macOS one also carries the <code>threert</code> command line you develop with (<a href="#dev">step 4</a>): that is ThreeRT for macOS <a href="../releases/ThreeRT-0.5.3-macos-arm64.dmg">0.5.3</a>. Version 0.6, on macOS, Windows, iPhone and Android, opens three.js <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/PROJECTS.md">projects from GitHub</a> such as <a href="https://edinburgh.threert.app/">EdinburghRT</a>, ray traced where the GPU can, and does not carry the command line. The Meshy Land games are off until you turn them on in its settings; Android handhelds list them. To put your own project in it, see the <a href="integrate/">Integration FAQ</a>.</p>
+      <p>The client is the runtime: it fetches a game’s code, runs it and traces it on the device’s own GPU. There is one for macOS (macOS 14 or later, Apple silicon), one for Windows (10 or 11, x64, DirectX 12), one for iPhone and iPad (iOS 17 or later), one for Android (Android 10 or later, arm64) and one for the Steam Deck and Linux (x86_64). The macOS one also carries the <code>threert</code> command line you develop with (<a href="#dev">step 4</a>): that is ThreeRT for macOS <a href="../releases/ThreeRT-0.5.3-macos-arm64.dmg">0.5.3</a>. Version 0.6, on macOS, Windows, iPhone and Android, opens three.js <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/PROJECTS.md">projects from GitHub</a> such as <a href="https://edinburgh.threert.app/">EdinburghRT</a>, ray traced where the GPU can, and does not carry the command line. On macOS, 0.6.13 also makes three.js projects and opens them from a folder (<a href="#project">step 4</a>). The Meshy Land games are off until you turn them on in its settings; Android handhelds list them. To put your own project in it, see the <a href="integrate/">Integration FAQ</a>.</p>
       <div class="acts"><a class="btn primary sm" href="../download/" data-dl><span>Download</span></a></div>
     </section>
 
@@ -155,6 +155,10 @@ export default defineGame({
     <section id="dev">
       <span class="num">04</span>
       <h2>The dev loop</h2>
+      <h3 id="project">A three.js project, in ThreeRT 0.6.13 for macOS</h3>
+      <p>Press <b>New project</b> (<kbd>⌘</kbd><kbd>N</kbd>) for a folder with a small ray traced scene to start from, or <b>Open project</b> (<kbd>⌘</kbd><kbd>O</kbd>) for any folder with a <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/PROJECTS.md" rel="noopener"><code>threert.json</code></a>. The app builds the project and plays it. Save a file, in an editor or with a coding agent, and it starts again with the change; a build error shows over the running game. The first time, the app downloads Node.js (28 MB), which builds projects.</p>
+
+      <h3>A <code>@threert/scene</code> game, with the command line of 0.5.3</h3>
       <p>The <code>threert</code> command line creates a project, serves it to every client on your network and reloads them on each save. It ships inside ThreeRT for macOS, with everything it needs: open the app and press <b>Install threert</b> under <b>Develop</b> in its library. That links the command into <code>/usr/local/bin</code> (macOS asks for your password), or into <code>~/.local/bin</code> when that is already on your PATH.</p>
       <pre class="code sh" aria-label="Terminal"><span class="c">$</span> threert create my-game
 <span class="c">$</span> cd my-game

@@ -1,9 +1,10 @@
 // ThreeRT for macOS: a library of three.js games and projects, played natively.
 //
 //   Library   projects from GitHub (a repository with a threert.json, such as
-//             EdinburghRT) and, when Settings turns them on, Meshy Land's
-//             checked titles (the Android client's catalog). A card opens its
-//             page; Play opens the player.
+//             EdinburghRT), projects in folders of this Mac (Local.swift) and,
+//             when Settings turns them on, Meshy Land's checked titles (the
+//             Android client's catalog). A card opens its page; Play opens the
+//             player.
 //   Player    the page: JavaScriptCore + WebGPU on Metal (android/native),
 //             three.js r188, and for hybrid projects hardware ray tracing.
 //
@@ -20,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     // An app stays open for days: what the library shows is asked for again when someone comes back to it.
     func applicationDidBecomeActive(_ notification: Notification) {
-        Task { @MainActor in if !AppState.shared.playing { Library.shared.wake() } }
+        Task { @MainActor in if !AppState.shared.playing { Library.shared.wake(); LocalProjects.shared.reload() } }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) { Page.shared.close(); Reports.shared.flush() }
@@ -51,7 +52,10 @@ struct ThreeRTApp: App {
                 if updates.enabled { Button("Check for Updates…") { updates.check() }.disabled(!updates.canCheck) }
             }
             CommandGroup(replacing: .newItem) {
-                Button("Add a GitHub Project…") { if app.playing { app.stop() }; app.screen = .library; app.adding = true }.keyboardShortcut("o")
+                Button("New Project…") { LocalProjects.shared.askNew() }.keyboardShortcut("n")
+                Button("Open Project…") { LocalProjects.shared.askOpen() }.keyboardShortcut("o")
+                Divider()
+                Button("Add a GitHub Project…") { if app.playing { app.stop() }; app.screen = .library; app.adding = true }.keyboardShortcut("o", modifiers: [.command, .shift])
             }
             GameCommands(app: app, settings: settings, player: Page.shared.state)
         }
@@ -94,6 +98,7 @@ struct GameCommands: Commands {
 struct RootView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var library: Library
+    @ObservedObject private var local = LocalProjects.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -104,10 +109,12 @@ struct RootView: View {
                 case .library:
                     LibraryView().transition(.opacity)
                 case .detail(let id):
-                    DetailView(id: id).id(id).transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 28)), removal: .opacity))
+                    Group { if let project = local.project(id) { LocalDetail(project: project) } else { DetailView(id: id) } }
+                        .id(id).transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 28)), removal: .opacity))
                 case .player:
                     PlayerScreen()
                 }
+                LocalWork().padding(20).frame(maxHeight: .infinity, alignment: .bottom)
                 if let notice = app.notice {
                     VStack {
                         Spacer()
@@ -135,6 +142,7 @@ struct TopBar: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var settings: Preferences
     @ObservedObject private var state = Page.shared.state
+    @ObservedObject private var local = LocalProjects.shared
 
     var body: some View {
         HStack(spacing: 12) {
@@ -143,7 +151,7 @@ struct TopBar: View {
             case .player(let id):
                 Button { app.stop() } label: { Label("Library", systemImage: "chevron.left") }
                     .buttonStyle(InkButtonStyle(kind: .ghost, inset: true)).keyboardShortcut("[", modifiers: .command)
-                Text(Library.shared.titles.first { $0.id == id }?.name ?? Library.shared.project(id)?.name ?? "")
+                Text(Library.shared.titles.first { $0.id == id }?.name ?? Library.shared.project(id)?.name ?? local.project(id)?.name ?? "")
                     .font(.title).foregroundStyle(Ink.bone).lineLimit(1)
                 if state.locked { Text("Esc releases the mouse").font(.caption).foregroundStyle(Ink.mute) }
                 Spacer(minLength: 12)
@@ -158,6 +166,8 @@ struct TopBar: View {
             case .library:
                 Lockup()
                 Spacer(minLength: 12)
+                Button { local.askNew() } label: { Label("New project", systemImage: "plus") }.buttonStyle(InkButtonStyle(kind: .ghost, inset: true)).help("New Project (⌘N)")
+                Button { local.askOpen() } label: { Label("Open project", systemImage: "folder") }.buttonStyle(InkButtonStyle(kind: .ghost, inset: true)).help("Open Project (⌘O)")
                 Button { app.adding = true } label: { Label("Add from GitHub", systemImage: "plus") }.buttonStyle(InkButtonStyle(kind: .secondary, inset: true))
                 settingsLink
             }

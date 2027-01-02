@@ -26,7 +26,6 @@ import { formatErrors, REPO, threeGlobals } from "./bundle.ts";
 import { projectControls, rendererRequirements } from "../../android/catalog/manifest.ts";
 import { packageHybrid } from "../../android/catalog/hybrid-package.ts";
 import { scriptKind, type ScriptElement } from "../../runtime/dom/script-kind.ts";
-import { classicModule } from "../../tools/tsn/classic.ts";
 import { checkPage, isPage, viteProject, watchViteEntry, withViteEntry, type ViteEntry } from "../../tools/hybrid-vite.ts";
 import { rendererCheck } from "../../tools/renderer-entry.ts";
 import { parseHTML } from "linkedom";
@@ -160,12 +159,13 @@ function scriptsModule(scripts: PageScript[], compiled: boolean): Plugin {
     name: "threert-page-scripts",
     setup(b) {
       b.onResolve({ filter: /^threert:page-scripts(\/\d+)?$/ }, ({ path }) => ({ path, namespace: "page-scripts" }));
-      b.onLoad({ filter: /.*/, namespace: "page-scripts" }, ({ path }) => {
+      b.onLoad({ filter: /.*/, namespace: "page-scripts" }, async ({ path }) => {
         const one = scripts.find(({ at }) => path.endsWith("/" + at));
         let contents = compiled
           ? `import { callScripts } from ${runner};\n${scripts.map(({ at }) => `import s${at} from "threert:page-scripts/${at}";\n`).join("")}callScripts({ ${scripts.map(({ at }) => `${at}: s${at}`).join(", ")} });`
           : `import { evaluateScripts } from ${runner};\nawait evaluateScripts(${JSON.stringify(scripts.flatMap(({ src }) => src ?? []))});`;
         if (one) {
+          const { classicModule } = await import("../../tools/tsn/classic.ts");
           // One that fails does not stop the next.
           try { contents = classicModule(one.text()); } catch (e) {
             const why = `The page's script ${one.src ?? "at " + one.at} cannot be compiled: ${(e as Error).message.split("\n").find(line => line.includes("ERROR"))?.replace(/^.*ERROR:\s*/, "") ?? (e as Error).message}`;

@@ -8,14 +8,19 @@ struct PlayerScreen: View {
     @EnvironmentObject var library: Library
     @EnvironmentObject var settings: Preferences
     @ObservedObject private var state = Page.shared.state
+    @ObservedObject private var local = LocalProjects.shared
 
     var body: some View {
         ZStack {
             Color.black
-            if !state.drawn && state.failure == nil { LoadingCard(name: name, cover: library.covers[id], state: state).transition(.opacity) }
+            if !state.drawn && state.failure == nil { LoadingCard(name: name, cover: library.covers[id] ?? local.covers[id], state: state).transition(.opacity) }
             if let view = app.playerView { PageHost(view: view) }
             if let failure = state.failure { stopped(failure) }
             rays
+            if let failure = local.failures[id] {
+                BuildFailure(title: "The last change does not build. The game goes on as it was", text: failure).frame(maxWidth: 720).padding(20)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+            }
         }
         .animation(.easeOut(duration: 0.25), value: state.drawn)
         .sheet(isPresented: $state.reportShown) {
@@ -39,7 +44,7 @@ struct PlayerScreen: View {
         }
     }
 
-    private var name: String { library.titles.first { $0.id == id }?.name ?? library.project(id)?.name ?? "" }
+    private var name: String { library.titles.first { $0.id == id }?.name ?? library.project(id)?.name ?? local.project(id)?.name ?? "" }
 
     private var id: String { if case .player(let id) = app.screen { return id } else { return "" } }
 

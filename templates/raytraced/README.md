@@ -1,7 +1,11 @@
 # Lamplight
 
-A ray traced three.js game as an iPhone app of its own: tap the icon and it plays. A room at night and one lamp. Tap the
-floor to move it, drag to look around.
+A ray traced three.js scene: a room at night and one lamp. Click or tap the floor to move it, drag to look around. It plays
+in [ThreeRT for macOS](https://threert.dev/download/), and as an iPhone app of its own.
+
+**On the Mac**, open this folder with **Open project**. Save a file and the game starts again with the change.
+
+**On an iPhone:**
 
 ```sh
 npm install                                     # editor types only; the runtime brings three.js

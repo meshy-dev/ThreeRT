@@ -34,6 +34,10 @@ targets:
       - path: build/page
         type: folder
         buildPhase: resources
+      # What makes and serves a project in a folder (Local.swift, tools/project-tools.ts).
+      - path: build/tools
+        type: folder
+        buildPhase: resources
       - path: build/AppIcon.icns
         buildPhase: resources
     settings:

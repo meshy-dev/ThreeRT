@@ -1,7 +1,9 @@
 // Test hooks, for scripts that check a build without anyone at the Mac:
 //
 //   THREERT_OPEN=<id>          open a title (a catalog slug) or a GitHub project
-//                              (github.com/owner/repo; installed first if needed) at launch
+//                              (github.com/owner/repo; installed first if needed) at launch; on a Mac also a project
+//                              in a folder, by its path
+//   THREERT_NEW=<folder>       macOS only: makes a project there and plays it, as New Project… does
 //   THREERT_TEST_FRAMES=1      macOS only, with THREERT_INSTALLED. Drive a covered test window with a timer.
 //                              For functional checks only. Do not measure frame rate with this option.
 //   THREERT_INSTALLED=1        with THREERT_DATA, play the cached package without refreshing it first
@@ -69,7 +71,11 @@ enum Hooks {
            let port = Int(env["THREERT_TEST_PORT"] ?? ""), (1024...65535).contains(port) {
             Resources.fixturePort = port
         }
-        if let open = env["THREERT_OPEN"], !open.isEmpty {
+        #if os(macOS)
+        if let folder = env["THREERT_NEW"], !folder.isEmpty { LocalProjects.shared.create(URL(fileURLWithPath: folder)) }
+        if let folder = env["THREERT_OPEN"], folder.hasPrefix("/") { LocalProjects.shared.open(URL(fileURLWithPath: folder)) }
+        #endif
+        if let open = env["THREERT_OPEN"], !open.isEmpty, !open.hasPrefix("/") {
             AppState.shared.pendingLink = open
             if Library.shared.titles.contains(where: { $0.id == open }) { AppState.shared.play(open) }
             else if installedOnly, let repo = Library.repo(from: open) {
@@ -235,6 +241,11 @@ enum Hooks {
             now["preparation"] = ["label": progress.label, "percent": progress.percent]
         }
         now.merge(library) { $1 }
+        #if os(macOS)
+        let local = LocalProjects.shared
+        now["local"] = ["projects": local.projects.map { ["id": $0.id, "folder": $0.folder.path, "name": $0.name, "problem": $0.problem ?? ""] }, "failures": local.failures,
+                        "work": local.work?.label ?? "", "opened": local.opened] as [String: Any]
+        #endif
         now["ray"] = s.raySwitch(preference: Preferences.shared.rayTracing)?.name ?? NSNull()
         now["rayNotice"] = s.rayNotice?.text ?? NSNull()
         now["rayReason"] = s.rayReason ?? NSNull()

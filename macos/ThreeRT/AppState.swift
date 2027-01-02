@@ -33,6 +33,11 @@ final class AppState: ObservableObject {
 
     /// Opens a title or project in the player.
     func play(_ id: String) {
+        #if os(macOS)
+        // One in a folder is built first, and opens itself (Local.swift).
+        if LocalProjects.shared.start(id) { return }
+        LocalProjects.shared.stop()
+        #endif
         let library = Library.shared
         do {
             var launch: Launch
@@ -41,14 +46,19 @@ final class AppState: ObservableObject {
             else { throw Failure("Nothing called \(id) in the library") }
             launch.openLink = pendingLink
             pendingLink = nil
-            if !playing { returnTo = screen }
-            playerView = Page.shared.open(launch)
-            screen = .player(id)
-            Recents.played(id)
+            present(launch)
         } catch {
             notice = error.localizedDescription
             refused(id, error)
         }
+    }
+
+    /// The player, with this in it.
+    func present(_ launch: Launch) {
+        if !playing { returnTo = screen }
+        playerView = Page.shared.open(launch)
+        screen = .player(launch.id)
+        Recents.played(launch.id)
     }
 
     /// The library could not open it: the reason stays in Settings' reports after the notice is gone.
@@ -79,6 +89,9 @@ final class AppState: ObservableObject {
 
     func stop() {
         Page.shared.close()
+        #if os(macOS)
+        LocalProjects.shared.stop()
+        #endif
         playerView = nil
         screen = returnTo == .library ? .library : returnTo
         Library.shared.wake()

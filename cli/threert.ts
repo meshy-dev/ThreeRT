@@ -8,6 +8,7 @@
 //   threert build web                a page for a browser: .threert/web (threert run web serves it)
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
+//   threert serve                    the project for ThreeRT for macOS on this computer, built again on save (the client runs it)
 //   threert check [--host <id>]      threert.json, and the hosts the project fits (docs/HOSTS.md)
 //   threert doctor                   what this machine has for each platform
 //
@@ -33,6 +34,8 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert package                stage what ThreeRT for macOS and Windows download to play the project
                                  (index.html, game.js, the assets, files.json); publish it and name its URL
                                  in threert.json "package"
+  threert serve                  serve the project to ThreeRT for macOS, which runs this for a folder that you open in it,
+                                 and build it again on save
   threert check [--host <id>]    check threert.json, and which hosts the project fits: one of ThreeRT's, or
                                  another program's by the path or https address of its threert.host.json
   threert doctor                 check this machine's tools for each platform
@@ -170,6 +173,7 @@ async function main(argv: string[]) {
       const { dev } = await import("./src/dev.ts");
       return dev(project, m, target, { device, port, rebuild: args.flags.has("rebuild") });
     }
+    case "serve": return (await import("./src/serve.ts")).run(project);
     case "check": {
       const { check, print } = await import("./src/hosts.ts"), host = str(args, "host");
       if (args.flags.has("host") && !host) throw new Error("--host needs an id, a path or an address");
