@@ -7,7 +7,7 @@ import type { Draw } from "../../../three-compat.ts";
 import { packReceiver } from "../../shared/receiver.ts";
 import type { MotionTable } from "../../tables/motion.ts";
 import type { TriangleList } from "./list.ts";
-import { cutout } from "../../scene/sections.ts";
+import { cutout, transmits } from "../../scene/sections.ts";
 
 type Params = { vertexCount: number; instanceCount: number; firstVertex: number };
 type Prepared = {
@@ -57,8 +57,9 @@ export function rigidReceiver(object: T.Object3D, geometry: T.BufferGeometry, ma
     !mesh.morphTargetInfluences && !mesh.morphTexture && !mesh.occlusionTest &&
     !(geometry as T.InstancedBufferGeometry).isInstancedBufferGeometry && !geometry.indirect &&
     (m.isMeshStandardMaterial || (material as T.MeshBasicMaterial).isMeshBasicMaterial) &&
-    !node.isNodeMaterial && !node.receivedShadowPositionNode && !node.positionNode &&
-    !m.transparent && !(material as T.MeshPhysicalMaterial).transmission && !cutout(m) && !m.displacementMap && !m.stencilWrite &&
+    !node.receivedShadowPositionNode && !node.positionNode &&
+    !node.vertexNode && !node.geometryNode && !node.depthNode && !node.opacityNode &&
+    !m.transparent && !transmits(m) && !cutout(m) && !m.displacementMap && !m.stencilWrite &&
     mesh.onBeforeRender === T.Object3D.prototype.onBeforeRender && mesh.onAfterRender === T.Object3D.prototype.onAfterRender;
 }
 
