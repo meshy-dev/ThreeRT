@@ -220,3 +220,35 @@ fn a_font_is_written_as_a_browser_writes_it() {
     assert_eq!(css("300 16px monospace"), "300 16px monospace");
     assert_eq!(css("10px Arial"), "10px Arial");
 }
+
+#[test]
+fn a_canvas_drawn_on_another_is_as_it_was_then() {
+    let full = |d: &mut Canvas, c: [f64; 4]| {
+        d.state.fill = Paint::Color(c);
+        d.fill_rect(0.0, 0.0, 200.0, 200.0);
+    };
+    let (red, green) = ([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+    let (mut a, mut b) = (Surface::canvas(200, 200), Surface::canvas(200, 200));
+    for _ in 0..50 {
+        full(a.canvas_mut(), red);
+        let now = a.canvas_mut().source().unwrap();
+        b.canvas_mut().draw_image(now, 0.0, 0.0, 200.0, 200.0, 0.0, 0.0, 200.0, 200.0);
+        full(a.canvas_mut(), green);
+        assert_eq!((at(&b, 100, 100), at(&a, 100, 100)), ([255, 0, 0, 255], [0, 255, 0, 255]));
+    }
+    // (On itself, half a canvas to the right, with a shadow that reaches what it is drawn from.)
+    let d = a.canvas_mut();
+    d.clear_rect(100.0, 0.0, 100.0, 200.0);
+    (d.state.shadow_x, d.state.shadow_color) = (-100.0, red);
+    let own = d.source().unwrap();
+    d.draw_image(own, 0.0, 0.0, 100.0, 200.0, 100.0, 0.0, 100.0, 200.0);
+    assert_eq!((at(&a, 50, 50), at(&a, 150, 50)), ([255, 0, 0, 255], [0, 255, 0, 255]));
+    // (And one that is gone before its turn.)
+    let mut gone = Surface::canvas(200, 200);
+    full(gone.canvas_mut(), red);
+    let last = gone.canvas_mut().source().unwrap();
+    drop(gone);
+    b.canvas_mut().reset();
+    b.canvas_mut().draw_image(last, 0.0, 0.0, 200.0, 200.0, 0.0, 0.0, 200.0, 200.0);
+    assert_eq!(at(&b, 1, 1), [255, 0, 0, 255]);
+}

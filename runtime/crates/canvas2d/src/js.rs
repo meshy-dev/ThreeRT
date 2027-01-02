@@ -596,8 +596,8 @@ pub(crate) fn install(c: Ctx, native: Value) {
         // (id, srcId, sx, sy, sw, sh, dx, dy, dw, dh) — normalized by JS (positive sizes)
         let (dst, src) = (uid(c, a, 0), uid(c, a, 1));
         let v: Vec<f64> = (2..10).map(|i| num(c, a, i)).collect();
-        let Some(img) = registry::snapshot(src) else { return Ok(c.undefined()) };
-        registry::with_canvas(dst, |d| d.draw_image(&img, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]));
+        let Some(img) = registry::source(src) else { return Ok(c.undefined()) };
+        registry::with_canvas(dst, |d| d.draw_image(img, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]));
         Ok(c.undefined())
     }));
     def("getImageData", f!(|c, a| {
