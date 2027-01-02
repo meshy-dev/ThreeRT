@@ -349,6 +349,141 @@ test("sparse rows skip large gaps, preserve canceled/out-of-order changes and re
   assert.equal(rows.upload(device), 0);
 });
 
+/** A table and what the GPU has of it, with the writes of the last upload as pairs of their first row and their rows. */
+function uploads(t: { after(f: () => void): void }, stride: number, slots: number) {
+  const rows = new Rows(stride), writes: number[][] = [], gpu = { values: new Float32Array(0) };
+  if (!("GPUBufferUsage" in globalThis)) {
+    Object.defineProperty(globalThis, "GPUBufferUsage", { value: { COPY_DST: 8, STORAGE: 128 }, configurable: true });
+    t.after(() => { delete (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage; });
+  }
+  const device = {
+    limits: { maxStorageBufferBindingSize: 2 ** 27 },
+    createBuffer({ size }: GPUBufferDescriptor) { gpu.values = new Float32Array(size / 4); return { size, destroy() {} }; },
+    queue: { writeBuffer(_: GPUBuffer, offset: number, data: Float32Array, first: number, count: number) {
+      assert.equal(offset, first * 4);
+      assert.ok(count > 0);
+      writes.push([first / stride, count / stride]);
+      gpu.values.set(data.subarray(first, first + count), first);
+    } },
+  } as unknown as GPUDevice;
+  const edit = (slot: number, value: number) => rows.set(slot, new Float32Array(stride).fill(value));
+  const send = () => {
+    writes.length = 0;
+    const bytes = rows.upload(device);
+    assert.equal(bytes, writes.reduce((sum, [, count]) => sum + count * stride * 4, 0));
+    return writes.slice();
+  };
+  const next = (count = slots) => { rows.begin(); rows.retain(count - 1); };
+  assert.deepEqual(send(), [], "a table without rows");
+  rows.reserve(slots);
+  assert.deepEqual(send(), [[0, slots]]);
+  return { rows, gpu, edit, send, next };
+}
+
+test("rows join those that are less than 4 KiB away, in whatever order they are set", t => {
+  // 64 bytes each, so 64 of them between two others are 4 KiB.
+  const { rows, edit, send, next } = uploads(t, 16, 2048);
+  let value = 0;
+  const cases: [string, number[], number[][]][] = [
+    ["apart, backwards", [1000, 500, 0], [[0, 1], [500, 1], [1000, 1]]],
+    ["just far enough after another", [100, 165], [[100, 1], [165, 1]]],
+    ["just too near after another", [100, 164], [[100, 65]]],
+    ["just far enough before another", [165, 100], [[100, 1], [165, 1]]],
+    ["just too near before another", [164, 100], [[100, 65]]],
+    ["between two, near both", [100, 200, 150], [[100, 101]]],
+    ["between two, near the first", [100, 300, 150], [[100, 51], [300, 1]]],
+    ["between two, near the second", [100, 300, 250], [[100, 1], [250, 51]]],
+    ["between two, near neither", [100, 500, 300], [[100, 1], [300, 1], [500, 1]]],
+    ["the same again", [700, 100, 700, 100], [[100, 1], [700, 1]]],
+    ["within another", [100, 160, 900, 130], [[100, 61], [900, 1]]],
+    ["the first and the last row", [2047, 0], [[0, 1], [2047, 1]]],
+    ["near the end, after the last row", [2000], [[2000, 1]]],
+    ["many, from the middle outwards", [800, 600, 1000, 400, 1200, 200, 1400], [200, 400, 600, 800, 1000, 1200, 1400].map(slot => [slot, 1])],
+  ];
+  for (const [name, order, expected] of cases) {
+    next();
+    assert.equal(rows.changed, false, name);
+    value++;
+    // A row that is set again to something else is still one change.
+    order.forEach((slot, i) => edit(slot, value + i / 16));
+    assert.equal(rows.changed, true, name);
+    assert.deepEqual(send(), expected, name);
+    assert.deepEqual(send(), [], name);
+  }
+  next();
+  for (const slot of [100, 300, 500, 700, 900]) edit(slot, -1);
+  rows.renew(290, 710);
+  assert.deepEqual(send(), [[100, 1], [290, 420], [900, 1]], "one that covers others takes their place");
+  for (const slot of [100, 300, 500]) edit(slot, -2);
+  rows.renew(301, 302);
+  rows.renew(80, 460);
+  assert.deepEqual(send(), [[80, 421]], "and joins the next one");
+  edit(1000, -3);
+  next(1000);
+  assert.equal(rows.changed, false, "what this view does not show has not changed for it");
+});
+
+test("rows set in any order send what changed and little else", t => {
+  const slots = 4096, { gpu, edit, send, next } = uploads(t, 16, slots), want = new Float32Array(slots * 16);
+  let seed = 1;
+  const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
+  for (let round = 1; round < 60; round++) {
+    const changed = new Set<number>();
+    // A frame can be left before its upload, and the next one goes on from there.
+    for (let frame = random(3); frame >= 0; frame--) {
+      next();
+      for (let k = 0; k < 12; k++) {
+        const slot = random(slots);
+        changed.add(slot);
+        edit(slot, round + frame / 4);
+        want.fill(round + frame / 4, slot * 16, slot * 16 + 16);
+      }
+    }
+    const writes = send();
+    assert.deepEqual(gpu.values, want);
+    for (const [i, [first]] of writes.entries()) if (i) assert.ok(first - writes[i - 1][0] - writes[i - 1][1] >= 64, "in order and apart");
+    const sent = writes.reduce((sum, [, count]) => sum + count, 0);
+    assert.ok(sent >= changed.size && sent <= changed.size * 64, `${sent} rows for ${changed.size}`);
+  }
+});
+
+test("rows above the buffer wait until it has grown", t => {
+  const { rows, gpu, edit, send, next } = uploads(t, 16, 512);
+  const shown = (...slots: number[]) => slots.map(slot => gpu.values[slot * 16]);
+  // A view that is not drawn sets rows that the buffer has no room for. One of them lies next to one that fits.
+  rows.begin();
+  edit(520, 6);
+  edit(500, 5);
+  next(512);
+  assert.deepEqual(send(), [[500, 12]]);
+  assert.deepEqual(send(), []);
+  // A larger view that does not reach it makes a new buffer, and the next one finds the row set already.
+  next(515);
+  assert.deepEqual(send(), [[0, 521]]);
+  next(521);
+  edit(520, 6);
+  assert.deepEqual(send(), []);
+  assert.deepEqual(shown(500, 511, 512, 520), [5, 0, 0, 6]);
+  // The same far from the end of the buffer, twice.
+  rows.begin();
+  edit(5000, 8);
+  edit(3000, 7);
+  for (const slot of [1, 2]) {
+    next(521);
+    edit(slot, 9);
+    assert.deepEqual(send(), [[slot, 1]]);
+  }
+  next(2000);
+  assert.deepEqual(send(), [[0, 5001]]);
+  assert.deepEqual(shown(1, 2, 500, 520, 3000, 5000), [9, 9, 5, 6, 7, 8]);
+  // Without a change a new buffer has all that the view shows.
+  const { capacity } = rows;
+  rows.reserve(capacity + 1);
+  next(capacity + 1);
+  assert.deepEqual(send(), [[0, capacity + 1]]);
+  assert.deepEqual(shown(1, 2, 500, 520, 3000, 5000), [9, 9, 5, 6, 7, 8]);
+});
+
 test("hybrid forwards to an ordinary WebGPURenderer without native ray queries", () => {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera();

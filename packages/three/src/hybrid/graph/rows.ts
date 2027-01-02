@@ -8,9 +8,8 @@ const GAP_WORDS = 4096 / Float32Array.BYTES_PER_ELEMENT;
 export class Rows {
   readonly stride: number;
   private data: Float32Array<ArrayBuffer>;
-  private dirty = Infinity;
-  private end = 0;
-  private readonly gaps: number[] = [];
+  /** What the buffer does not have yet: where each stretch starts and ends, in order and at least `GAP_WORDS` apart. */
+  private readonly spans: number[] = [];
   private count = 0;
   buffer?: GPUBuffer;
   /** Bytes after all rows that only the GPU writes. */
@@ -42,12 +41,22 @@ export class Rows {
     if (from < until) this.mark(from, until);
   }
   private mark(from: number, until: number) {
-    // Out-of-order edits may land in any earlier gap. Coalesce the prefix
-    // conservatively, including dirty rows left by an abandoned gather.
-    if (from < this.end) this.gaps.length = 0;
-    else if (this.end && from - this.end >= GAP_WORDS) this.gaps.push(this.end, from);
-    this.dirty = Math.min(this.dirty, from);
-    this.end = Math.max(this.end, until);
+    // Rows are set in the order of the draws, not of the table: an edit can lie before, within or between others.
+    const { spans } = this;
+    // Behind all stretches that start before it, or where it starts.
+    let i = 0, end = spans.length;
+    while (i < end) {
+      const middle = (i + end >> 2) * 2;
+      if (spans[middle] > from) end = middle;
+      else i = middle + 2;
+    }
+    if (i && from - spans[i - 1] < GAP_WORDS) from = spans[i -= 2];
+    let next = i;
+    for (; next < spans.length && spans[next] - until < GAP_WORDS; next += 2) until = Math.max(until, spans[next + 1]);
+    if (next === i + 2) {
+      spans[i] = from;
+      spans[i + 1] = until;
+    } else spans.splice(i, next - i, from, until);
   }
   set(slot: number, row: Float32Array) {
     const start = slot * this.stride;
@@ -69,32 +78,27 @@ export class Rows {
   /** The rows that fit before the tail, whether in use or not. */
   get capacity() { return this.data.length / this.stride; }
   get extent() { return this.tail ? this.data.byteLength + this.tail : this.bytes; }
-  get changed() { return this.dirty < this.count; }
+  get changed() { return this.spans[0] < this.count; }
   upload(device: GPUDevice) {
+    const { spans } = this;
     if (!this.buffer || this.buffer.size < this.extent) {
       this.buffer?.destroy();
       this.buffer = device.createBuffer({
         size: Math.min(this.data.byteLength + this.tail, device.limits.maxStorageBufferBindingSize),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
-      this.dirty = 0;
-      this.end = Math.max(this.count, this.end);
-      this.gaps.length = 0;
+      spans.splice(0, spans.length, 0, Math.max(this.count, spans[spans.length - 1] ?? 0));
     }
-    // A previously rejected view may have dirty rows above this device's
-    // binding limit. If the buffer ever grows we upload its full contents.
-    const end = Math.min(this.end, this.data.length, this.buffer.size / 4);
-    let start = this.dirty, words = 0;
-    for (let i = 0; start < end; i += 2) {
-      const stop = Math.min(this.gaps[i] ?? end, end);
-      device.queue.writeBuffer(this.buffer, start * 4, this.data, start, stop - start);
-      words += stop - start;
-      if (stop === end) break;
-      start = this.gaps[i + 1];
+    // A view that was skipped may have left rows above the end of the buffer. They wait until it has grown.
+    const end = Math.min(this.data.length, this.buffer.size / 4);
+    let words = 0, i = 0;
+    for (; spans[i] < end; i += 2) {
+      const start = spans[i], count = Math.min(spans[i + 1], end) - start;
+      if (count) device.queue.writeBuffer(this.buffer, start * 4, this.data, start, count);
+      words += count;
     }
-    this.gaps.length = 0;
-    this.dirty = Infinity;
-    this.end = 0;
+    if (spans[i - 1] > end) spans[i -= 2] = end;
+    spans.splice(0, i);
     return words * 4;
   }
 }
