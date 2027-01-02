@@ -240,6 +240,14 @@ pub fn source(id: u32) -> Option<Source> {
     })
 }
 
+/// What is drawn on a canvas by now, for `to` (`Sheet::read`). Nothing when there is no such canvas.
+pub fn read(id: u32, to: impl FnOnce(Vec<u8>) + Send + 'static) {
+    match source(id) {
+        Some(Source::Canvas(sheet)) => sheet.read(to),
+        _ => to(Vec::new()),
+    }
+}
+
 pub(crate) fn with_bitmap<R>(id: u32, f: impl FnOnce(&Bitmap) -> R) -> Option<R> {
     SURFACES.with_borrow(|s| {
         let surface = s.get(&id)?;

@@ -93,6 +93,8 @@ interface DocumentHost {
   desktop?:boolean;
   pointer?:'coarse'|'fine';
   hudCanvases?:string[];
+  // The view fetches what a 2D canvas shows (canvases.ts). It only hears which ones have changed.
+  canvasPixels?:boolean;
   // The text of a file in the package, where the host can read one at once.
   read?(url:URL):string|undefined;
   // The view of the page, where a script can wait for what it says.
@@ -101,7 +103,7 @@ interface DocumentHost {
 // The grammar of CSS takes a while to set up, and few pages ask for it.
 declare const require:(module:'./css-supports.ts')=>typeof import('./css-supports.ts');
 
-export function installDocument(html:string, {surfaces,post,optimize,desktop,pointer,hudCanvases,read,view}:DocumentHost) {
+export function installDocument(html:string, {surfaces,post,optimize,desktop,pointer,hudCanvases,canvasPixels,read,view}:DocumentHost) {
   if(!g.requestIdleCallback) {
     let lastRafAt=0;
     const origRaf=g.requestAnimationFrame;
@@ -544,11 +546,11 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(typeof g.Blob==="function" && surfaces.encodeBlob?.(this,(bytes:Uint8Array|undefined,mime:string)=>{
       callback(bytes?new g.Blob([bytes],{type:mime}):null);
     },type,q)){
-      previews.mark(this);
+      if(!canvasPixels)previews.mark(this);
       return;
     }
     const data=this.toDataURL(type,q);
-    previews.mark(this);
+    if(!canvasPixels)previews.mark(this);
     fetch(data).then(r=>r.blob()).then(callback,()=>callback(null));
   };
   cp.toDataURL=function(type:string,q:number){return surfaces.toDataURL!(this,type,q);};
@@ -742,6 +744,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     ctx.drawImage(c,0,0,w,h);
     return out.toDataURL();
   }
+  /** The canvases that were drawn on since the view heard of them. */
+  const redrawn=()=>Array.from(widgets).filter(([c,shown])=>surfaces.version!(c)!==shown.version);
   let sentHead:string|undefined,sentModals='';
   /** What there was when the fonts of a page without a view were last looked at. */
   let looked=0;
@@ -749,7 +753,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   function flush(time:number) {
     // Reduce bridge work on unchanged HUDs. Only the DOM, never a captured 3D frame, is sent.
     if(time-lastTime<(desktop?15:80))return;
-    const dueCanvases=widgets.size>0&&time-lastCanvasTime>=160;
+    const dueCanvases=canvasPixels?redrawn().length>0:widgets.size>0&&time-lastCanvasTime>=160;
     const dueGpu=previews.hasDirtyGpu()&&time-lastGpuTime>=110;
     if(!mutations.dirty&&!dueCanvases&&!dueGpu&&!previews.pending&&!blank&&!layout?.due()&&!animations.due(false))return;
     lastTime=time;
@@ -761,9 +765,13 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       lastGpuTime=time;
       previews.takeGpu(images);
     }
-    // A game's tiny 2D widgets (such as a radar) are independent of its GPU surface.
+    // A game's 2D widgets (such as a radar) are independent of its GPU surface.
+    const canvases=canvasPixels?redrawn().map(([c,shown])=>{
+      shown.version=surfaces.version!(c);
+      return [c.__trtKey,c._context._surfaceId];
+    }):undefined;
     if(dueCanvases)lastCanvasTime=time;
-    if(blank||dueCanvases)for(const [c,shown] of widgets){
+    if(!canvasPixels&&(blank||dueCanvases))for(const [c,shown] of widgets){
       if(!dueCanvases&&shown.data!==undefined||c.width*c.height>widgetSourcePixels)continue;
       const version=surfaces.version?.(c);
       if(version!==undefined&&version===shown.version)continue;
@@ -772,7 +780,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       if(data&&data!==shown.data){shown.data=data;images.push([c.__trtKey,data]);}
     }
     blank=false;
-    if(message||images.length)post({type:'overlay',...message,images});
+    if(message||images.length||canvases?.length)post({type:'overlay',...message,images,...canvases&&{canvases}});
   }
   /** Goes with it, and counts for the elements as they are after that. */
   function beside(watch:object|undefined,asked:boolean):object|undefined{

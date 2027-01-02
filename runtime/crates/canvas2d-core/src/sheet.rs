@@ -6,6 +6,8 @@ use std::thread;
 
 use skia_safe::{Image, Surface};
 
+use crate::canvas::unpremultiplied;
+
 type Step = Box<dyn FnOnce() + Send>;
 
 /// The calls that are still to be drawn. (A page that is this far ahead waits.)
@@ -61,6 +63,17 @@ impl Sheet {
     /// For a step: the pixels as they are when its turn has come.
     pub fn now(&self) -> Image {
         self.0 .0.clone().image_snapshot()
+    }
+
+    /// The pixels as `ImageData` has them when their turn has come, for `to` on the canvases' thread. Nobody waits. (And
+    /// `to` must not wait for the page, which may be waiting for this thread.)
+    pub fn read(&self, to: impl FnOnce(Vec<u8>) + Send + 'static) {
+        let (w, h) = self.size();
+        self.draw(move |canvas| {
+            let mut rgba = vec![0; w as usize * h as usize * 4];
+            let _ = canvas.read_pixels(&unpremultiplied(w as usize, h as usize), &mut rgba, w as usize * 4, (0, 0));
+            to(rgba);
+        });
     }
 
     /// For the page: the surface with everything drawn.

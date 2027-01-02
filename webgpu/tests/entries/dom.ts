@@ -3,7 +3,7 @@
 import { Color, OrthographicCamera, Scene, WebGPURenderer } from "three/webgpu";
 import "./dom.css";
 
-declare const __native: { sys: { exit(code: number): void; hudOpen?: unknown } };
+declare const __native: { sys: { exit(code: number): void; hudOpen?: unknown; canvasPixels?: boolean } };
 const scene = new Scene();
 scene.background = new Color(0x1a4058);
 const canvas = document.querySelector<HTMLCanvasElement>("#scene")!;
@@ -15,10 +15,12 @@ renderer.render(scene, new OrthographicCamera());
 
 const swatch = document.createElement("canvas");
 swatch.id = "swatch";
-swatch.width = swatch.height = 20;
+// (A view that is given pictures gets none of a canvas this large.)
+swatch.width = swatch.height = __native.sys.canvasPixels ? 640 : 20;
+swatch.style.cssText = "width: 20px; height: 20px";
 const paint = swatch.getContext("2d")!;
 paint.fillStyle = "#ed8844";
-paint.fillRect(0, 0, 20, 20);
+paint.fillRect(0, 0, 640, 640);
 document.getElementById("controls")!.appendChild(swatch);
 canvas.dataset.window = [innerWidth, innerHeight].join(",");
 

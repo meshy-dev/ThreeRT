@@ -487,6 +487,9 @@ impl Demo {
         sys.set(c, "platform", c.str("Win32"));
         #[cfg(target_os = "linux")]
         sys.set(c, "platform", c.str("Linux x86_64"));
+        // (WebView2 is said to take long for large answers. It gets pictures until that is measured.)
+        #[cfg(target_os = "macos")]
+        sys.set(c, "canvasPixels", c.bool(true));
         sys.set(c, "scene", c.str(SCENES[self.scene]));
         sys.set(c, "live", c.num(self.live as u8 as f64));
         #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]

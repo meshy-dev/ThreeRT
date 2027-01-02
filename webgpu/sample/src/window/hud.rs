@@ -18,10 +18,10 @@ use winit::dpi::PhysicalSize;
 use winit::window::Window;
 #[cfg(target_os = "windows")]
 use wry::WebViewExtWindows;
-use wry::{NewWindowResponse, PermissionResponse, Rect, WebView, WebViewBuilder, http::Response};
+use wry::{NewWindowResponse, PermissionResponse, Rect, RequestAsyncResponder, WebView, WebViewBuilder, http::Response};
 
 const DOCUMENT: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
 </head><body></body></html>"#;
 
 type Files = HashMap<String, (String, String)>;
@@ -50,6 +50,19 @@ fn asset(files: &Files, dir: &Path, path: &str) -> Option<Response<Cow<'static, 
         .header("Access-Control-Allow-Origin", "*")
         .body(Cow::Owned(read_asset(dir, id).ok()?))
         .ok()
+}
+
+/// Gives the view what is drawn on a canvas by now (`installCanvases` in runtime/dom/canvases.ts asks for it).
+fn canvas(id: u32, responder: RequestAsyncResponder) {
+    canvas2d::read(id, move |pixels| {
+        // WebKit has the thread of its caller wait for this one, which may itself be waiting for that canvas.
+        rt::post(move || {
+            let answer = Response::builder()
+                .header("Content-Type", "application/octet-stream")
+                .header("Cache-Control", "no-store");
+            responder.respond(answer.body(pixels).unwrap());
+        });
+    });
 }
 
 /// How long the system view may take to report ready. Only time in which the
@@ -264,23 +277,21 @@ impl Hud {
             .with_permission_handler(|_| PermissionResponse::Deny)
             .with_download_started_handler(|_, _| false)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_custom_protocol("threert".into(), move |_, request| {
+            .with_asynchronous_custom_protocol("threert".into(), move |_, request, responder| {
                 let uri = request.uri();
                 if request.method() == "GET" && uri.host() == Some("localhost") {
+                    if let Some(id) = uri.path().strip_prefix("/.canvas/").and_then(|id| id.parse().ok()) {
+                        return canvas(id, responder);
+                    }
                     if uri.path() == path {
-                        return Response::builder()
-                            .header("Content-Type", "text/html; charset=utf-8")
-                            .body(Cow::Borrowed(DOCUMENT))
-                            .unwrap();
+                        let page = Response::builder().header("Content-Type", "text/html; charset=utf-8");
+                        return responder.respond(page.body(DOCUMENT).unwrap());
                     }
                     if let Some(file) = asset(&files, &dir, uri.path()) {
-                        return file;
+                        return responder.respond(file);
                     }
                 }
-                Response::builder()
-                    .status(404)
-                    .body(Cow::Borrowed(&[][..]))
-                    .unwrap()
+                responder.respond(Response::builder().status(404).body(&[][..]).unwrap());
             })
             .with_url(&page)
             .with_navigation_handler(move |url| url == page || url == windows_page)

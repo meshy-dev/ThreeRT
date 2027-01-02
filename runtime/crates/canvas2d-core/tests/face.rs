@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use threert_canvas2d_core::canvas::{composite_from_name, image_from_rgba, Canvas, Gradient, GradientKind, LineCap, LineJoin, Mat, Paint, Path, Pattern, Use2, IDENTITY};
-use threert_canvas2d_core::registry::Surface;
+use threert_canvas2d_core::registry::{self, Surface};
 use threert_canvas2d_core::fonts;
 
 fn at(s: &Surface, x: i64, y: i64) -> [u8; 4] {
@@ -219,6 +219,31 @@ fn a_font_is_written_as_a_browser_writes_it() {
     assert_eq!(css("italic 700 12.5px 'My Font', serif"), "italic bold 12.5px \"My Font\", serif");
     assert_eq!(css("300 16px monospace"), "300 16px monospace");
     assert_eq!(css("10px Arial"), "10px Arial");
+}
+
+#[test]
+fn a_canvas_is_read_in_its_turn() {
+    let id = registry::create_canvas(300, 200);
+    let fill = |c: [f64; 4]| registry::with_canvas(id, |d| {
+        d.reset();
+        d.state.fill = Paint::Color(c);
+        d.fill_rect(0.0, 0.0, 300.0, 200.0);
+    });
+    let (said, heard) = std::sync::mpsc::channel();
+    let read = |id| {
+        let said = said.clone();
+        registry::read(id, move |rgba| said.send((rgba.len(), rgba.get(..4).map(<[u8]>::to_vec))).unwrap());
+    };
+    fill([1.0, 0.0, 0.0, 1.0]);
+    read(id);
+    fill([0.0, 0.0, 1.0, 0.5]);
+    read(id);
+    // (Not premultiplied, and nothing where there is no canvas.)
+    assert_eq!(heard.recv().unwrap(), (240_000, Some(vec![255, 0, 0, 255])));
+    assert_eq!(heard.recv().unwrap(), (240_000, Some(vec![0, 0, 255, 128])));
+    registry::release(id);
+    read(id);
+    assert_eq!(heard.recv().unwrap(), (0, None));
 }
 
 #[test]

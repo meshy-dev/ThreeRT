@@ -27,7 +27,7 @@ fn premultiplied(w: u32, h: u32) -> ImageInfo {
 }
 
 /// `ImageData`'s pixels.
-fn unpremultiplied(w: usize, h: usize) -> ImageInfo {
+pub(crate) fn unpremultiplied(w: usize, h: usize) -> ImageInfo {
     ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Unpremul, None)
 }
 
