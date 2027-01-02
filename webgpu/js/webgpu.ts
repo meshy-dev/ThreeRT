@@ -30,7 +30,7 @@ export const GPUColorWrite = Object.freeze({ RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8
 
 /** Command stream opcodes (crates/webgpu/src/cmd.rs `op`). */
 const OP = {
-  BEGIN_RENDER_PASS: 1, BEGIN_COMPUTE_PASS: 2, END_PASS: 3, COPY_B2B: 4, COPY_B2T: 5, COPY_T2B: 6, COPY_T2T: 7, CLEAR_BUFFER: 8, RESOLVE_QUERY_SET: 9,
+  BEGIN_STEREO_PASS: 10, BEGIN_RENDER_PASS: 1, BEGIN_COMPUTE_PASS: 2, END_PASS: 3, COPY_B2B: 4, COPY_B2T: 5, COPY_T2B: 6, COPY_T2T: 7, CLEAR_BUFFER: 8, RESOLVE_QUERY_SET: 9,
   SET_PIPELINE: 16, SET_BIND_GROUP: 17, SET_VERTEX_BUFFER: 18, SET_INDEX_BUFFER: 19, DRAW: 20, DRAW_INDEXED: 21, DRAW_INDIRECT: 22, DRAW_INDEXED_INDIRECT: 23,
   SET_VIEWPORT: 24, SET_SCISSOR: 25, SET_BLEND_CONSTANT: 26, SET_STENCIL_REF: 27, BEGIN_OCCLUSION: 28, END_OCCLUSION: 29, DISPATCH: 30, DISPATCH_INDIRECT: 31,
   RASTER: 32, EXECUTE_BUNDLES: 33,
@@ -774,7 +774,7 @@ export class GPUCommandEncoder {
     const k = ca.length;
     const s = this._s; if (s.n + 2 + k * 9 + 15 > s.u.length) s.grow(2 + k * 9 + 15);
     const u = s.u, f = s.f; let n = s.n;
-    u[n++] = OP.BEGIN_RENDER_PASS; u[n++] = k;
+    u[n++] = desc.threertStereo ? OP.BEGIN_STEREO_PASS : OP.BEGIN_RENDER_PASS; u[n++] = k;
     for (let i = 0; i < k; i++) {
       const a = ca[i];
       if (!a) { for (let j = 0; j < 9; j++) u[n++] = 0; continue; }

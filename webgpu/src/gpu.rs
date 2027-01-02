@@ -146,6 +146,9 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
         None => pollster::block_on(request).map_err(|e| format!("request_device: {e}"))?,
     };
     let device = &context.device;
+    if device.features().contains(wgpu::Features::MULTIVIEW) && device.limits().max_multiview_view_count >= 2 {
+        js_features.push("threert-stereo");
+    }
     device.on_uncaptured_error(std::sync::Arc::new(sink_wgpu));
     device.set_device_lost_callback(|reason, msg| {
         if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {

@@ -376,6 +376,9 @@ impl super::Instance {
         // so that we don't have to conditionally use the functions provided by the 1.1 instance
         extensions.push(khr::get_physical_device_properties2::NAME);
 
+        #[cfg(target_os = "android")]
+        super::add_host_extensions(&mut extensions, false);
+
         // Only keep available extensions.
         extensions.retain(|&ext| {
             if instance_extensions

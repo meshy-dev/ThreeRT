@@ -2084,3 +2084,41 @@ where
 /// - Callback must not change anything to what the instance does not support.
 pub type CreateInstanceCallback<'this> =
     dyn for<'arg, 'pnext> FnOnce(CreateInstanceCallbackArgs<'arg, 'pnext, 'this>) + 'this;
+
+
+// An Android OpenXR runtime can require extension names beyond wgpu's own
+// requirements. Keep their backing strings alive as long as the Vulkan HAL.
+// This is opt-in, before ThreeRT's process-wide GPU is initialized.
+#[cfg(target_os = "android")]
+static ANDROID_HOST_EXTENSIONS: std::sync::OnceLock<[Vec<CString>; 2]> =
+    std::sync::OnceLock::new();
+
+/// Register host instance and device requirements before creating Vulkan.
+/// A second session may reuse this list, but cannot reconfigure a live GPU.
+#[cfg(target_os = "android")]
+pub fn set_android_host_extensions(instance: &str, device: &str) -> Result<(), &'static str> {
+    let names = |list: &str| {
+        list.split_ascii_whitespace()
+            .map(|s| CString::new(s).map_err(|_| "Invalid Vulkan extension name"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let wanted = [names(instance)?, names(device)?];
+    if let Err(list) = ANDROID_HOST_EXTENSIONS.set(wanted) {
+        if Some(&list) != ANDROID_HOST_EXTENSIONS.get() {
+            return Err("Android Vulkan host extensions changed; restart the process");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn add_host_extensions(extensions: &mut Vec<&'static CStr>, device: bool) {
+    if let Some(lists) = ANDROID_HOST_EXTENSIONS.get() {
+        for name in &lists[usize::from(device)] {
+            let name = name.as_c_str();
+            if !extensions.contains(&name) {
+                extensions.push(name);
+            }
+        }
+    }
+}

@@ -23,7 +23,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["jsc"]
+default = ["jsc", "canvas2d"]
+# WebGPU-only hosts can omit bitmap uploads and the Skia dependency.
+canvas2d = ["dep:canvas2d"]
 jsc = ["jsc/jsc"]
 # Opt-in native draw packets for renderers sharing a page's WebGPU resources.
 native-raster = []
@@ -33,14 +35,14 @@ fsr = ["ray-query", "threert-reconstruction/fsr"]
 dlss = ["ray-query", "threert-reconstruction/dlss"]
 oidn = ["ray-query", "threert-reconstruction/oidn"]
 # Experimental V8 JS engine backend (Windows / Linux A/B validation; macOS/iOS keep JSC).
-v8 = ["jsc/v8"]
+v8 = ["jsc/v8", "canvas2d"]
 # The page is compiled ahead of time (tools/tsn/build.ts).
 tsn = ["jsc/tsn"]
 
 [dependencies]
 jsc.workspace = true
 rt.workspace = true
-canvas2d.workspace = true
+canvas2d = { workspace = true, optional = true }
 system.workspace = true
 wgpu.workspace = true
 threert-gpu = { path = "../gpu/crates/core" }
@@ -63,6 +65,7 @@ wgpu = { workspace = true, features = ["noop"] }
 [[bin]]
 name = "webgpu-shot"
 path = "src/bin/webgpu-shot.rs"
+required-features = ["canvas2d"]
 
 [profile.dev]
 opt-level = 1

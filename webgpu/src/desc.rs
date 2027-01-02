@@ -496,6 +496,7 @@ pub struct RenderPipelineSpec {
     pub primitive: wgpu::PrimitiveState,
     pub depth_stencil: Option<wgpu::DepthStencilState>,
     pub multisample: wgpu::MultisampleState,
+    pub stereo: bool,
     pub fragment: Option<(StageSpec, Vec<Option<wgpu::ColorTargetState>>)>,
 }
 
@@ -518,6 +519,8 @@ fn blend_component(j: Option<&J>) -> R<wgpu::BlendComponent> {
         operation: enum_of(j, "operation", wgpu::BlendOperation::Add, fmt::blend_op)?,
     })
 }
+
+pub(crate) const STEREO_MASK: std::num::NonZeroU32 = std::num::NonZeroU32::new(3).unwrap();
 
 pub fn render_pipeline(j: &J) -> R<RenderPipelineSpec> {
     let vj = get(j, "vertex").ok_or("required member 'vertex' is missing")?;
@@ -608,7 +611,7 @@ pub fn render_pipeline(j: &J) -> R<RenderPipelineSpec> {
             Some((stage(f)?, targets))
         }
     };
-    Ok(RenderPipelineSpec { label: label(j), layout: layout_ref(j)?, vertex: stage(vj)?, buffers, primitive, depth_stencil, multisample, fragment })
+    Ok(RenderPipelineSpec { label: label(j), layout: layout_ref(j)?, vertex: stage(vj)?, buffers, primitive, depth_stencil, multisample, fragment, stereo: boolean(j, "threertStereo", false) })
 }
 
 fn constants(s: &StageSpec) -> Vec<(&str, f64)> {
@@ -665,7 +668,7 @@ impl RenderPipelineSpec {
             depth_stencil: self.depth_stencil.clone(),
             multisample: self.multisample,
             fragment,
-            multiview_mask: None,
+            multiview_mask: self.stereo.then_some(STEREO_MASK),
             cache,
         }))
     }
@@ -764,6 +767,17 @@ mod tests {
         assert_eq!(g.layout, 9);
         assert_eq!(g.entries, vec![(0, BgResource::Buffer { id: 3, offset: 256, size: Some(64) }), (1, BgResource::Object(12)), (2, BgResource::Table(vec![7, 8]))]);
         assert!(bind_group(&json!({"layout": 9, "entries": [{"binding": 0}]})).is_err());
+    }
+
+    #[test]
+    fn stereo_is_part_of_pipeline_identity() {
+        let mut spec = json!({"layout":"auto", "vertex":{"module":1}});
+        let mono = render_pipeline(&spec).unwrap();
+        assert!(!mono.stereo);
+        spec["threertStereo"] = json!(true);
+        let stereo = render_pipeline(&spec).unwrap();
+        assert!(stereo.stereo);
+        assert_ne!(mono, stereo);
     }
 
     #[test]

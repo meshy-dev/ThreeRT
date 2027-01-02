@@ -39,6 +39,9 @@ const COLOR_WORDS: usize = 9;
 
 pub mod op {
     pub const BEGIN_RENDER_PASS: u32 = 1;
+    // Identical payload, fixed view mask 0b11. Older readers reject the
+    // opcode instead of silently rendering only one layer.
+    pub const BEGIN_STEREO_PASS: u32 = 10;
     pub const BEGIN_COMPUTE_PASS: u32 = 2;
     pub const END_PASS: u32 = 3;
     pub const COPY_B2B: u32 = 4;
@@ -227,7 +230,7 @@ pub(crate) fn encode_stream(
     while !r.done() {
         counts.commands += 1;
         match r.u()? {
-            op::BEGIN_RENDER_PASS => render_pass(&mut enc, slab, &mut r, hooks, counts,
+            kind @ (op::BEGIN_RENDER_PASS | op::BEGIN_STEREO_PASS) => render_pass(&mut enc, slab, &mut r, hooks, counts, kind == op::BEGIN_STEREO_PASS,
                 cache.as_mut().map(|(device, cache)| (*device, &mut **cache)))?,
             op::BEGIN_COMPUTE_PASS => compute_pass(&mut enc, slab, &mut r, counts, hooks)?,
             op::COPY_B2B => {
@@ -425,6 +428,7 @@ fn render_pass(
     r: &mut Reader,
     hooks: &mut dyn Hooks,
     counts: &mut Counts,
+    stereo: bool,
     mut cache: Option<(&wgpu::Device, &mut cache::Cache)>,
 ) -> Result<(), String> {
     counts.passes += 1;
@@ -497,11 +501,12 @@ fn render_pass(
         profile = None; // Never replace timestamps requested by the application.
     }
     let device = cache.as_ref().map(|(device, _)| *device);
-    if occ != 0 || timestamp_writes.is_some() || !cache::enabled() {
+    // Cached bundles currently target a single view.
+    if stereo || occ != 0 || timestamp_writes.is_some() || !cache::enabled() {
         cache = None;
     }
     let timestamp_writes = timestamp_writes.or_else(|| profile.as_ref().map(|p| p.timestamps()));
-    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &colors, depth_stencil_attachment, timestamp_writes, occlusion_query_set, multiview_mask: None });
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &colors, depth_stencil_attachment, timestamp_writes, occlusion_query_set, multiview_mask: stereo.then_some(crate::desc::STEREO_MASK) });
     let initial_draws = counts.draws;
     let mut draws = DrawStats::default();
     let mut start = None;
@@ -653,7 +658,7 @@ pub fn validate(words: &[u32]) -> Result<Counts, String> {
         let o = r.u()?;
         c.commands += 1;
         let n = match (in_pass, o) {
-            (None, op::BEGIN_RENDER_PASS) => {
+            (None, op::BEGIN_RENDER_PASS | op::BEGIN_STEREO_PASS) => {
                 let k = r.u()? as usize;
                 r.take(k * COLOR_WORDS)?;
                 if r.u()? != 0 {
@@ -731,7 +736,7 @@ pub(crate) fn stream_references_canvas(words: &[u32], tex_id: u32, view_ids: &[u
     while !r.done() {
         let Ok(o) = r.u() else { return true };
         let skip = match (in_pass, o) {
-            (None, op::BEGIN_RENDER_PASS) => {
+            (None, op::BEGIN_RENDER_PASS | op::BEGIN_STEREO_PASS) => {
                 let Ok(k) = r.u() else { return true };
                 if k > 8 {
                     return true;
@@ -854,6 +859,17 @@ mod tests {
     fn stream_structure() {
         let c = validate(&sample()).unwrap();
         assert_eq!((c.passes, c.draws), (2, 2));
+    }
+
+    #[test]
+    fn stereo_pass_has_the_same_payload() {
+        let mut s = sample();
+        s[0] = op::BEGIN_STEREO_PASS;
+        let stats = validate(&s).unwrap();
+        assert_eq!((stats.passes, stats.draws), (2, 2));
+        assert!(validate(&s[..3]).is_err());
+        assert!(stream_references_canvas(&s, 999, &[7]));
+        assert!(!stream_references_canvas(&s, 999, &[998]));
     }
 
     #[test]

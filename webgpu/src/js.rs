@@ -2230,6 +2230,9 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
         if done { Ok(()) } else { image::upload_source(&g.queue, &dst, mip, origin, &source, &params, format, tuned) }
     };
     let result = match kind {
+        #[cfg(not(feature = "canvas2d"))]
+        1 => return Err("TypeError: Canvas 2D bitmap uploads are disabled in this host".into()),
+        #[cfg(feature = "canvas2d")]
         1 => canvas2d::with_bitmap_upload(u(c, a, 1), |bm| {
             upload(image::Source { width: bm.width, height: bm.height, stride: bm.stride, data: bm.data, premultiplied: true })
         }),

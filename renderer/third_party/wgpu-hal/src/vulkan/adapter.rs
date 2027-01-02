@@ -2867,9 +2867,12 @@ impl super::Adapter {
     }
 
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {
-        let (supported_extensions, unsupported_extensions) = self
-            .phd_capabilities
-            .get_required_extensions(features)
+        let requested = self.phd_capabilities.get_required_extensions(features);
+        #[cfg(target_os = "android")]
+        let mut requested = requested;
+        #[cfg(target_os = "android")]
+        super::add_host_extensions(&mut requested, true);
+        let (supported_extensions, unsupported_extensions) = requested
             .iter()
             .partition::<Vec<&CStr>, _>(|&&extension| {
                 self.phd_capabilities.supports_extension(extension)
