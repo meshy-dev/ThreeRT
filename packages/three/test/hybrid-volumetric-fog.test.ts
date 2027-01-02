@@ -3,7 +3,7 @@ import test from "node:test";
 import * as T from "three/webgpu";
 import { context, densityFogFactor, fog, rangeFogFactor, reference, uniform, vec4 } from "three/tsl";
 import { VolumetricFog } from "../src/hybrid/passes/air/volumetric-fog.ts";
-import { HitMedia } from "../src/hybrid/tables/materials/media.ts";
+import { HitMedia, mediaWGSL } from "../src/hybrid/tables/materials/media.ts";
 import { CameraLighting, type CameraLightingFrame, type CameraLightingSetup } from "../src/hybrid/passes/camera/camera-lighting.ts";
 import { checkHybridOptions } from "../src/hybrid/settings/options.ts";
 import { ViewParams } from "../src/hybrid/shared/view.ts";
@@ -94,4 +94,21 @@ test("a plain background is drawn, others stay", () => {
 test("the switch is checked", () => {
   assert.throws(() => checkHybridOptions({ volumetricFog: 1 as unknown as boolean }), /volumetricFog/);
   checkHybridOptions({ volumetricFog: true });
+});
+
+test("a surface or ray segment without a medium on the way does not integrate any", () => {
+  const media = new HitMedia(), params = ViewParams.create(), place = new T.Group();
+  media.begin(new T.Scene(), params);
+  for (const density of [1, 2]) media.add(place, { color: 0x808080, density }, params);
+  const material = new T.MeshBasicNodeMaterial(), mesh = new T.Mesh(new T.PlaneGeometry(), material);
+  material.outputNode = media.camera(vec4(1), mesh, material, new T.PerspectiveCamera());
+  const fold = cameraShader(material, [], () => new Map()).split("fn foldMedia2")[1]!;
+  const leaves = fold.indexOf("return vec4f(0,0,0,1);");
+  assert.ok(leaves > 0 && leaves < fold.indexOf("for ("));
+  assert.match(fold.slice(0, leaves), /\(s0\.y <= s0\.x \|\| c0\.w == 0\.0\) && \(s1\.y <= s1\.x \|\| c1\.w == 0\.0\)/);
+  const segment = mediaWGSL(false, 2).split("fn mediumSegment")[1]!;
+  const guard = segment.indexOf("if (hits) {");
+  const sweep = segment.indexOf("for (var boundary=0u;");
+  assert.ok(guard > 0 && sweep > guard);
+  assert.match(segment.slice(0, guard), /if \(span\.y > span\.x\) \{ hits = true; \}/);
 });

@@ -96,6 +96,8 @@ function cameraFold(n:number) {
   const ids = Array.from({length:n},(_,k)=>k);
   const fold = wgslFn(/* wgsl */ `
 fn foldMedia${n}(pathLength: f32, ${ids.map(k=>`s${k}: vec2f, c${k}: vec4f`).join(", ")}) -> vec4f {
+  // Most of a picture has none of them on the way.
+  if (${ids.map(k=>`(s${k}.y <= s${k}.x || c${k}.w == 0.0)`).join(" && ")}) { return vec4f(0,0,0,1); }
   const count = ${n}u;
   let spans = array<vec2f,${n}>(${ids.map(k=>"s"+k).join(",")});
   let sources = array<vec4f,${n}>(${ids.map(k=>"c"+k).join(",")});
@@ -227,6 +229,7 @@ fn mediumSegment(a: vec3f, b: vec3f, distance: f32, sceneFog: bool${cases && ", 
   var sources: array<vec4f,${volumeCapacity}>;
   ${cases ? `let direction = (b-a)/max(pathLength,1e-8);
   var phase: array<f32,${volumeCapacity}>;` : ""}
+  var hits = false;
   for (var j=0u; j<count; j++) {
     let field = params.media[j];
     let source = field.scattering;
@@ -235,12 +238,15 @@ fn mediumSegment(a: vec3f, b: vec3f, distance: f32, sceneFog: bool${cases && ", 
     let shape = select(source.w,source.z,source.w == 0.0);
     let span = mediumInterval(a,b,field.worldToLocal,shape);
     spans[j] = span;
+    if (span.y > span.x) { hits = true; }
     ${cases ? `if (source.w == 0.0 && span.x < span.y) {
       phase[j] = saturate(mediumAt(j,mix(a,b,span.x),direction).opacity);
     }` : ""}
   }
-  ${sweep(!!cases)}
-  medium = Air(rgb,through);` : ""}
+  if (hits) {
+    ${sweep(!!cases)}
+    medium = Air(rgb,through);
+  }` : ""}
   ${fog ? `
   if (sceneFog) {
     let past = sceneTransmission(distance);
