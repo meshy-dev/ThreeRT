@@ -167,17 +167,20 @@ fn packaged(script: &str, field: &str) -> Option<String> {
     Some(app[field].as_str()?.to_owned())
 }
 
-/// A packaged game keeps what it saves where this system has its applications' data, by the `id` its publisher gave it
-/// (app.json, from its threert.json): the same through every version. A build without one keeps it in its own folder.
+/// A packaged game keeps its files where this system has its applications' data, by the `id` its publisher gave it
+/// (app.json, from its threert.json): the same through every version. A build without one keeps them in its own folder.
+pub fn own_folder(script: &str) -> Option<std::path::PathBuf> {
+    match packaged(script, "id") {
+        Some(id) => Some(application_data()?.join(id)),
+        None => Some(std::path::Path::new(script).with_file_name("_saves")),
+    }
+}
+
 pub fn install_saves(c: Ctx, sys: Value, script: &str) {
-    let beside = |name: &str| std::path::Path::new(script).with_file_name(name);
-    let id = packaged(script, "id");
-    let file = match (&id, application_data()) {
-        (Some(id), Some(data)) => data.join(id).join("local-storage.json"),
-        (Some(_), None) => return eprintln!("[hybrid] this account has no folder for application data: nothing is saved"),
-        (None, _) => beside("_saves").join("local-storage.json"),
+    let Some(folder) = own_folder(script) else {
+        return eprintln!("[hybrid] this account has no folder for application data: nothing is saved");
     };
-    saves::install(c, sys, file);
+    saves::install(c, sys, folder.join("local-storage.json"));
 }
 
 fn application_data() -> Option<std::path::PathBuf> {

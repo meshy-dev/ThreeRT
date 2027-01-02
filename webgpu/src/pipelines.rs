@@ -17,6 +17,7 @@ use crate::desc::{ComputePipelineSpec, PipelineInputs, RenderPipelineSpec};
 use crate::gpu::{self, ErrKind};
 use crate::res::{ComputeRes, RenderRes, Res, ShaderRes, Slab};
 use crate::shader::ShaderSpec;
+use threert_gpu::pipeline_cache::Making;
 
 /// The big programs of a ray scene take most of a start, and hundreds of megabytes each while they compile.
 /// A phone has less room for that.
@@ -264,7 +265,7 @@ impl Compiler {
         token: f64,
         spec: Spec,
         slab: &Slab,
-        cache: Option<&wgpu::PipelineCache>,
+        cache: Option<Making>,
     ) -> Result<(), String> {
         if self.workers.is_empty() {
             return Err("Pipeline compiler is unavailable".into());
@@ -280,10 +281,10 @@ impl Compiler {
                 Work::Render(spec, inputs)
             }
         };
-        let (device, cache, finished) = (self.device.clone(), cache.cloned(), self.finished.0.clone());
+        let (device, finished) = (self.device.clone(), self.finished.0.clone());
         let job = move || {
             let shader = matches!(work, Work::Shader(_));
-            let done = compile(&device, || work.build(&device, cache.as_ref()));
+            let done = compile(&device, || work.build(&device, cache.as_deref()));
             let result = match done.error {
                 Some((ErrKind::Validation, message)) => Err((message, "validation")),
                 Some((_, message)) => Err((message, "internal")),

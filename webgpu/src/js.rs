@@ -18,6 +18,7 @@ use crate::gpu::{self, ErrKind};
 use crate::image;
 use crate::res::{BufferRes, MapState, QuerySetRes, Res, TextureRes, ViewRes};
 use crate::{STATE, State, WINDOW, completions, flush_writes_now, token};
+use threert_gpu::pipeline_cache::Making;
 
 type F = fn(Ctx, &[Value]) -> NativeResult;
 
@@ -1643,6 +1644,11 @@ fn create_bind_group(c: Ctx, a: &[Value]) -> NativeResult {
     }
 }
 
+/// The cache for a pipeline that a thread makes later: the host's own, or the one that is kept on disk.
+fn making(st: &State, g: &gpu::Gpu) -> Option<Making> {
+    st.pipeline_cache.clone().map(Making::elsewhere).or_else(|| g.making())
+}
+
 /// The page has its pipeline at once, and hears of what is wrong with it through the error scopes that are open now.
 fn render_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> {
     let g = gpu()?;
@@ -1650,8 +1656,8 @@ fn render_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> {
     Ok(with(|st| -> Result<u32, String> {
         let inputs = spec.resolve(&st.slab)?;
         let label = spec.label.as_deref().map(Into::into);
-        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache()).cloned();
-        let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_ref()));
+        let cache = making(st, &g);
+        let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_deref()));
         Ok(st.slab.insert(Res::RenderPipeline(crate::res::RenderRes { pipeline, label })))
     }))
 }
@@ -1662,8 +1668,8 @@ fn compute_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> 
     Ok(with(|st| -> Result<u32, String> {
         let inputs = spec.resolve(&st.slab)?;
         let label = spec.label.clone();
-        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache()).cloned();
-        let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_ref()));
+        let cache = making(st, &g);
+        let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_deref()));
         Ok(st.slab.insert(Res::ComputePipeline(crate::res::ComputeRes { pipeline, label })))
     }))
 }
@@ -1705,7 +1711,8 @@ fn queue_compile(c: Ctx, spec: crate::pipelines::Spec) -> NativeResult {
     let tok = token();
     with(|st| {
         st.compiler(&g);
-        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache());
+        // A shader is not in it.
+        let cache = if matches!(spec, crate::pipelines::Spec::Shader(_)) { None } else { making(st, &g) };
         match st.compiler.as_ref().unwrap().enqueue(tok, spec, &st.slab, cache) {
             Ok(()) => Ok(args::num_val(c, tok)),
             Err(error) => Ok(c.array(&[id_val(c, 0), c.str(&error), c.str("validation")])),

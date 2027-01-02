@@ -23,7 +23,7 @@ impl Pass {
             module,
             entry_point: Some(name),
             compilation_options: Default::default(),
-            cache: g.cache(),
+            cache: g.making().as_deref(),
         });
         let live = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(name),

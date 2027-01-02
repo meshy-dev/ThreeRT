@@ -25,7 +25,7 @@ The [radiance cache helpers](shaders/radiance.wgsl) share voxel quantization, no
 
 4. Keep material conversion in the producer. The [path tracer](../renderer/src/gpu/compiler.rs) imports the shared WGSL during pipeline compilation. [WebGPU](../webgpu/src/ray.rs) gives the same text to the three.js generator. Light selection, material records, custom nodes and texture binding depend on the view. A shared BRDF function alone does not guarantee identical pixels.
 5. Keep one reconstruction view per independent history. Use the provider's negotiated input dimensions. Pass linear HDR before display transforms, unjittered current-to-previous pixel motion and a reset on cuts or resizes. The [hybrid adapter](crates/reconstruction/src/hybrid.rs) packs the WebGPU depth and guide textures. Submit any returned native command buffer immediately after its producer encoder. Keep a valid HDR image for fallback. Offline OIDN can block for readback.
-6. Release dependent views and scene handles with the host. Hosts choose when to save the optional cache. `THREERT_PIPELINE_CACHE` selects its directory in the WebGPU host. It is safe to start with no cache.
+6. Release dependent views and scene handles with the host. Hosts choose when to save the optional cache. The WebGPU host takes its directory from `GpuOptions::pipeline_cache` or `THREERT_PIPELINE_CACHE`, and saves it while it runs. Use `GpuContext::making` for a pipeline that another thread compiles, so that no save misses it. It is safe to start with no cache.
 
 The optional [tsn example](examples/tsn) is a small standalone host. It takes its device from `threert-gpu` and draws a TypeScript simulation offscreen.
 

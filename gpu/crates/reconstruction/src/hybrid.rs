@@ -157,7 +157,7 @@ impl Pack {
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: g.cache(),
+                cache: g.making().as_deref(),
             });
         if let Some(other) = share_targets {
             return Self {

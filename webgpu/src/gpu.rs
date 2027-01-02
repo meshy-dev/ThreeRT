@@ -1,6 +1,8 @@
 //! The process-wide wgpu instance/adapter/device/queue, and the error sink that turns wgpu's
 //! errors into WebGPU error scopes and `uncapturederror` events.
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -38,6 +40,9 @@ pub struct GpuOptions {
     pub power_preference: wgpu::PowerPreference,
     /// Memory allocation hint (`Performance` by default; `MemoryUsage` for low-footprint hosts).
     pub memory_hints: wgpu::MemoryHints,
+    /// Where compiled pipelines are kept between runs (default: nowhere; `THREERT_PIPELINE_CACHE=<directory>` names
+    /// another place, and turns it off if it is empty). Only Vulkan has such a cache.
+    pub pipeline_cache: Option<PathBuf>,
     /// Allow NGX extension negotiation before the shared device is created.
     #[cfg(feature = "ray-query")]
     pub allow_dlss: bool,
@@ -53,6 +58,7 @@ impl Default for GpuOptions {
             debug: false,
             power_preference: wgpu::PowerPreference::HighPerformance,
             memory_hints: wgpu::MemoryHints::Performance,
+            pipeline_cache: None,
             #[cfg(feature = "ray-query")]
             allow_dlss: true,
             #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
@@ -104,7 +110,7 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
     let have = adapter.features();
     let mut want = opts.extra_features & have;
     if !prefer_rays { want.remove(threert_gpu::RAY_QUERY); }
-    let cache_dir = std::env::var_os("THREERT_PIPELINE_CACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let cache_dir = cache_dir(std::env::var_os("THREERT_PIPELINE_CACHE"), opts.pipeline_cache.clone());
     if cache_dir.is_some() {
         want |= threert_gpu::pipeline_cache::PipelineCache::feature(&adapter, &adapter.get_info()).unwrap_or_default();
     }
@@ -159,10 +165,32 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
     });
     let created = Gpu { context, js_features };
     #[cfg(not(target_os = "android"))]
-    let _ = GPU.set(created);
+    if GPU.set(created).is_ok() {
+        keep_pipelines();
+    }
     #[cfg(target_os = "android")]
     { *GPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(created)); }
     Ok(get().unwrap())
+}
+
+fn cache_dir(named: Option<OsString>, host: Option<PathBuf>) -> Option<PathBuf> {
+    named.map(PathBuf::from).or(host).filter(|dir| !dir.as_os_str().is_empty())
+}
+
+/// Saves the compiled pipelines while the program runs, on a thread of its own: to read and write those of a large game
+/// takes longer than a frame.
+#[cfg(not(target_os = "android"))]
+fn keep_pipelines() {
+    let mut pace = Default::default();
+    let mut settle = move || !is_lost() && get().is_some_and(|g| g.settle_pipeline_cache(&mut pace));
+    if settle() {
+        // Without this thread they are saved when a page ends.
+        let _ = std::thread::Builder::new().name("pipeline cache".into()).spawn(move || {
+            while settle() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -508,6 +536,16 @@ mod tests {
         assert_eq!(BACKENDS, wgpu::Backends::VULKAN);
         #[cfg(not(target_os = "android"))]
         assert_eq!(BACKENDS, wgpu::Backends::PRIMARY);
+    }
+
+    #[test]
+    fn the_player_names_another_cache_or_none() {
+        let (named, host) = (|dir: &str| Some(OsString::from(dir)), Some(PathBuf::from("host")));
+        assert_eq!(cache_dir(None, None), None);
+        assert_eq!(cache_dir(None, host.clone()), host);
+        assert_eq!(cache_dir(named("other"), None), Some("other".into()));
+        assert_eq!(cache_dir(named("other"), host.clone()), Some("other".into()));
+        assert_eq!(cache_dir(named(""), host), None);
     }
 
     #[test]

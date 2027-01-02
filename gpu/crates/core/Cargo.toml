@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 wgpu.workspace = true
 sha2 = "0.10"
+
+[dev-dependencies]
+wgpu = { workspace = true, features = ["noop"] }

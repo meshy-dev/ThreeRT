@@ -374,6 +374,9 @@ fn main() {
         // smaller allocation blocks for this host, including on resize.
         #[cfg(feature = "hybrid")]
         memory_hints: wgpu::MemoryHints::MemoryUsage,
+        // A run without a window measures or checks something, and should not depend on the run before.
+        #[cfg(feature = "hybrid")]
+        pipeline_cache: window::own_folder(&o.script).filter(|_| o.demo.window).map(|folder| folder.join("pipelines")),
         #[cfg(feature = "hybrid")]
         extra_features: (match std::env::var("THREERT_HWRT").as_deref() {
             Ok("0") => wgpu::Features::empty(),

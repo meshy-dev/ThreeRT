@@ -1,4 +1,4 @@
-//! Compiled pipelines kept on disk between runs (`gpu::GpuOptions::pipeline_cache`; THREERT_PIPELINE_CACHE=<directory>).
+//! Compiled pipelines kept on disk between runs (a host's `GpuOptions::pipeline_cache`; THREERT_PIPELINE_CACHE=<directory>).
 //! A phone's driver compiles a kernel for seconds (Adreno 740: ten), and every variant a game uses again each time it
 //! is opened; with the cache the second opening reads what the first compiled (docs/RUNTIME.md "Android"). Off unless
 //! a host names a directory; only where the backend has such a cache (Vulkan: wgpu's `PIPELINE_CACHE` feature).
@@ -14,18 +14,27 @@
 //!    a name of its own (process id, a count) beside it and renames it over the old one: a reader finds the old file
 //!    or the new one, whole, and a process stopped halfway leaves the old one. The last save wins; what the other
 //!    process compiled meanwhile is compiled once more, by whoever misses it, and saved then.
+//!  - **It can be saved while the program runs** (`settle`): once nothing is being compiled and nothing has been for a
+//!    moment, away from the thread that draws. A program that is stopped or crashes keeps what it has compiled.
 //!  - **It may be deleted** at any time, and is not read past `MAX_BYTES` (a cache nobody cleared starts again).
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"3RTPIPE1";
 const HEADER: usize = 8 + 8 + 32;
 /// The largest file read: past it the cache starts empty (every kernel variant of every game ever opened adds to it).
 pub const MAX_BYTES: u64 = 256 << 20;
 /// A save's own file that old was left by a process that stopped: removed when the cache is opened.
-const STALE: std::time::Duration = std::time::Duration::from_secs(600);
+const STALE: Duration = Duration::from_secs(600);
+/// `settle` saves once no pipeline has been compiled for this long.
+const QUIET: Duration = Duration::from_secs(2);
+/// But never this soon after another save. The data of a large game is hundreds of megabytes, and to read, hash and write
+/// all of it for every late pipeline would slow the frames.
+const REST: Duration = Duration::from_secs(60);
 
 /// The file's bytes for a cache's data.
 pub fn seal(data: &[u8]) -> Vec<u8> {
@@ -104,14 +113,83 @@ fn load(path: &Path) -> Option<Vec<u8>> {
     unseal(&file).map(|d| d.to_vec())
 }
 
+/// What is made with a cache, on any thread.
+#[derive(Default)]
+struct Work {
+    making: AtomicUsize,
+    made: AtomicU64,
+}
+
+/// The cache, for as long as one pipeline is being made with it. It counts as made when this is dropped, so keep it until
+/// then: a save in between would miss it.
+pub struct Making {
+    cache: wgpu::PipelineCache,
+    work: Option<Arc<Work>>,
+}
+
+impl Making {
+    /// With a cache that somebody else saves.
+    pub fn elsewhere(cache: wgpu::PipelineCache) -> Self {
+        Self { cache, work: None }
+    }
+}
+
+impl std::ops::Deref for Making {
+    type Target = wgpu::PipelineCache;
+    fn deref(&self) -> &wgpu::PipelineCache {
+        &self.cache
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        if let Some(work) = &self.work {
+            // In this order: who sees that nothing is being made sees all that was.
+            work.made.fetch_add(1, Ordering::Relaxed);
+            work.making.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// When to save, from what is seen at each look.
+#[derive(Default)]
+pub struct Pace {
+    seen: u64,
+    changed: Option<Instant>,
+    asked: u64,
+    last: Option<Instant>,
+}
+
+impl Pace {
+    fn due(&mut self, making: usize, made: u64, now: Instant) -> bool {
+        if making > 0 || made != self.seen {
+            self.seen = made;
+            self.changed = Some(now);
+            return false;
+        }
+        let past = |t: Option<Instant>, d| t.is_none_or(|t| now.duration_since(t) >= d);
+        let due = made != self.asked && past(self.changed, QUIET) && past(self.last, REST);
+        if due {
+            (self.asked, self.last) = (made, Some(now));
+        }
+        due
+    }
+}
+
+/// What the file has.
+struct Saved {
+    /// How many pipelines had been made.
+    made: u64,
+    /// The SHA-256 of the data: a save of the same data writes nothing.
+    hash: [u8; 32],
+}
+
 /// A device's pipeline cache and its file.
 pub struct PipelineCache {
     cache: wgpu::PipelineCache,
     path: PathBuf,
-    /// A pipeline was made with the cache since the last save.
-    dirty: AtomicBool,
-    /// The SHA-256 of the data last read or written: a save of the same data writes nothing.
-    saved: std::sync::Mutex<[u8; 32]>,
+    work: Arc<Work>,
+    saved: Mutex<Saved>,
 }
 
 impl PipelineCache {
@@ -139,34 +217,63 @@ impl PipelineCache {
                 fallback: true,
             })
         };
-        let saved = data.map_or([0; 32], |d| Sha256::digest(&d).into());
+        let hash = data.map_or([0; 32], |d| Sha256::digest(&d).into());
         Some(PipelineCache {
             cache,
             path,
-            dirty: AtomicBool::new(false),
-            saved: std::sync::Mutex::new(saved),
+            work: Arc::default(),
+            saved: Mutex::new(Saved { made: 0, hash }),
         })
     }
 
-    /// The cache, for the descriptor of a pipeline about to be made (the next `save` writes it).
+    /// The cache, for the descriptor of a pipeline about to be made here (the next `save` writes it).
     pub fn for_pipeline(&self) -> &wgpu::PipelineCache {
-        self.dirty.store(true, Ordering::Relaxed);
+        self.work.made.fetch_add(1, Ordering::Relaxed);
         &self.cache
     }
 
+    /// The same for a pipeline that takes a while, or that another thread makes later.
+    pub fn making(&self) -> Making {
+        self.work.making.fetch_add(1, Ordering::Relaxed);
+        Making {
+            cache: self.cache.clone(),
+            work: Some(self.work.clone()),
+        }
+    }
+
+    /// Saves if it is time to. For a thread that looks about once a second.
+    pub fn settle(&self, pace: &mut Pace) {
+        let making = self.work.making.load(Ordering::Acquire);
+        if pace.due(
+            making,
+            self.work.made.load(Ordering::Relaxed),
+            Instant::now(),
+        ) {
+            self.save();
+        }
+    }
+
     /// The cache to its file, if a pipeline was made since the last save and the data changed (a pipeline the cache
-    /// already had changes nothing). A failure to write is not an error: the next run compiles again.
+    /// already had changes nothing). A failure to write is not an error: the next save tries again, or the next run
+    /// compiles again.
     pub fn save(&self) {
-        if !self.dirty.swap(false, Ordering::Relaxed) {
+        self.save_data(|| self.cache.get_data());
+    }
+
+    fn save_data(&self, data: impl FnOnce() -> Option<Vec<u8>>) {
+        // Held for all of it: of two saves at once, the one with the older data could write last.
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        // Before the data is read. What is made meanwhile may not be in it.
+        let made = self.work.made.load(Ordering::Acquire);
+        if made == saved.made {
             return;
         }
-        let Some(data) = self.cache.get_data() else {
+        let Some(data) = data() else {
             return;
         };
         let hash: [u8; 32] = Sha256::digest(&data).into();
-        let mut saved = self.saved.lock().unwrap();
-        if *saved != hash && write_whole(&self.path, &seal(&data)).is_ok() {
-            *saved = hash;
+        if hash == saved.hash || write_whole(&self.path, &seal(&data)).is_ok() {
+            *saved = Saved { made, hash };
         }
     }
 }
@@ -298,6 +405,151 @@ mod tests {
         std::fs::write(&path, &whole[..whole.len() - 3]).unwrap();
         assert_eq!(load(&path), None);
         assert_eq!(load(&dir.join("missing.bin")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache on a device that makes nothing. Its data is what a test gives `save_data`.
+    fn fixture(dir: &Path) -> PipelineCache {
+        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        });
+        let info = wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Vulkan);
+        PipelineCache::open(&device, dir, &info).unwrap()
+    }
+
+    fn give(data: &[u8]) -> impl FnOnce() -> Option<Vec<u8>> {
+        let data = data.to_vec();
+        || Some(data)
+    }
+
+    fn unread() -> Option<Vec<u8>> {
+        panic!("there is nothing to save")
+    }
+
+    #[test]
+    fn it_is_time_to_save_after_a_pause_but_not_too_often() {
+        let start = Instant::now();
+        let mut pace = Pace::default();
+        let mut due = |making, made, ms| pace.due(making, made, start + Duration::from_millis(ms));
+        assert!(!due(0, 0, 0) && !due(0, 0, 100_000), "nothing was made");
+        // Some at once, then one that takes ten seconds. The pause begins when it is made.
+        assert!(!due(0, 5, 200_000) && !due(0, 5, 201_999));
+        assert!(!due(1, 5, 202_000) && !due(1, 5, 210_000));
+        assert!(!due(0, 6, 211_000) && !due(0, 6, 212_999));
+        assert!(due(0, 6, 213_000));
+        assert!(!due(0, 6, 214_000) && !due(0, 6, 400_000), "once");
+        assert!(!due(0, 7, 401_000) && due(0, 7, 403_000));
+        // A minute from one to the next, however long the pause is.
+        assert!(!due(0, 8, 404_000) && !due(0, 8, 462_999));
+        assert!(due(0, 8, 463_000));
+        // One that is made between two looks begins the pause again, too.
+        assert!(!due(0, 9, 600_000) && !due(0, 10, 602_000) && !due(0, 10, 603_999));
+        assert!(due(0, 10, 604_000));
+    }
+
+    #[test]
+    fn a_pipeline_that_another_thread_makes_later_is_in_the_next_save() {
+        let dir = scratch("later");
+        let cache = fixture(&dir);
+        let path = &cache.path;
+        let count = || {
+            (
+                cache.work.making.load(Ordering::Relaxed),
+                cache.work.made.load(Ordering::Relaxed),
+            )
+        };
+        cache.save_data(unread);
+        assert!(!path.exists());
+        // It waits in a queue while a save goes by.
+        let queued = cache.making();
+        cache.for_pipeline();
+        cache.save_data(give(b"one"));
+        assert_eq!((count(), load(path)), ((1, 1), Some(b"one".to_vec())));
+        std::thread::scope(|s| {
+            s.spawn(move || drop(queued));
+        });
+        assert_eq!(count(), (0, 2));
+        // And another is made while that data is written.
+        cache.save_data(|| {
+            drop(cache.making());
+            Some(b"two".to_vec())
+        });
+        cache.save_data(give(b"three"));
+        assert_eq!(load(path).as_deref(), Some(&b"three"[..]));
+        cache.save_data(unread);
+        // One that panics, and one that nobody wants any more, are not waited for.
+        let made = cache.making();
+        std::thread::scope(|s| {
+            let panics = s.spawn(move || {
+                let _made = made;
+                std::panic::resume_unwind(Box::new(()));
+            });
+            assert!(panics.join().is_err());
+        });
+        let unwanted: Box<dyn FnOnce()> = Box::new({
+            let making = cache.making();
+            move || drop(making)
+        });
+        assert_eq!(count(), (1, 4));
+        drop(unwanted);
+        assert_eq!(count(), (0, 5));
+        // What somebody else saves is not counted here.
+        drop(Making::elsewhere(cache.cache.clone()));
+        assert_eq!(count(), (0, 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn of_two_saves_at_once_the_newer_data_stays() {
+        let dir = scratch("order");
+        let cache = &fixture(&dir);
+        cache.for_pipeline();
+        let (reading, read) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                cache.save_data(|| {
+                    let _ = reading.send(());
+                    std::thread::sleep(Duration::from_millis(100));
+                    Some(b"old".to_vec())
+                })
+            });
+            read.recv().unwrap();
+            cache.for_pipeline();
+            cache.save_data(give(b"new"));
+        });
+        assert_eq!(load(&cache.path).as_deref(), Some(&b"new"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_is_made_up_for_and_the_same_data_is_not_written_again() {
+        let dir = scratch("retry");
+        let cache = fixture(&dir);
+        let path = &cache.path;
+        // A file where the directory should be.
+        std::fs::write(&dir, b"").unwrap();
+        cache.for_pipeline();
+        cache.save_data(give(b"data"));
+        cache.save_data(|| None);
+        assert!(!path.exists());
+        std::fs::remove_file(&dir).unwrap();
+        cache.save_data(give(b"data"));
+        assert_eq!(load(path).as_deref(), Some(&b"data"[..]));
+        // The next run finds all its pipelines in the file, and leaves it alone.
+        let next = fixture(&dir);
+        std::fs::remove_file(path).unwrap();
+        next.for_pipeline();
+        next.save_data(give(b"data"));
+        assert!(!path.exists());
+        next.save_data(unread);
+        // Nor does it write its own data twice.
+        next.for_pipeline();
+        next.save_data(give(b"more"));
+        std::fs::remove_file(path).unwrap();
+        next.for_pipeline();
+        next.save_data(give(b"more"));
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

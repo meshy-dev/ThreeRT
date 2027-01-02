@@ -197,7 +197,7 @@ node cli/threert.ts build webgpu/sample/material-lab.ts --renderer hybrid --qual
 
 Native WebGPU records explicit render bundles at `finish()` and reuses their GPU handles. Ordinary raster and hybrid passes can also reuse a complete sequence of at least 32 direct draws when the commands and attachment layout repeat exactly. Viewport and scissor setup may precede the draws. Changes to ordering, bindings, offsets or formats take the ordinary path. Buffer writes still execute in queue order. Each replay context retains up to 16 sequences and 1 MiB of command words. This limit excludes driver memory. Set `THREERT_WEBGPU_BUNDLES=off` before launch to disable automatic recording while keeping explicit bundles. The native counters `cachedDraws` and `bundleDraws` distinguish automatic reuse and explicit bundle draws.
 
-For a persistent Vulkan pipeline cache across desktop launches, set `THREERT_PIPELINE_CACHE` to an application cache directory. This cache is local to the adapter and driver. A rebuild after a native shader library change needs a matching executable. `rasterReason: "native-library"` means to rebuild without `--js-only`.
+On Vulkan, a game in a window keeps its compiled pipelines between launches, in `pipelines` beside its saves. They are written once nothing has been compiled for two seconds, at most once a minute, and when the page ends. `THREERT_PIPELINE_CACHE` names another directory, also for runs without a window, and turns this off if it is empty. The cache is local to the adapter and driver. A rebuild after a native shader library change needs a matching executable. `rasterReason: "native-library"` means to rebuild without `--js-only`.
 
 ### Materials at ray hits
 

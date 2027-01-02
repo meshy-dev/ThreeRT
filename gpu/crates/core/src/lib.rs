@@ -4,7 +4,7 @@
 
 pub mod pipeline_cache;
 
-use pipeline_cache::PipelineCache;
+use pipeline_cache::{Making, Pace, PipelineCache};
 use std::path::Path;
 use wgpu::{Adapter, Device, Features, Instance, Queue};
 
@@ -271,6 +271,19 @@ impl GpuContext {
         self.pipeline_cache
             .as_ref()
             .map(PipelineCache::for_pipeline)
+    }
+
+    /// The cache for a pipeline that takes a while, or that another thread makes. Keep it until the pipeline is made.
+    pub fn making(&self) -> Option<Making> {
+        self.pipeline_cache.as_ref().map(PipelineCache::making)
+    }
+
+    /// Saves the cache if it is time to (`PipelineCache::settle`). False: there is none.
+    pub fn settle_pipeline_cache(&self, pace: &mut Pace) -> bool {
+        self.pipeline_cache
+            .as_ref()
+            .map(|c| c.settle(pace))
+            .is_some()
     }
 
     pub fn save_pipeline_cache(&self) {
