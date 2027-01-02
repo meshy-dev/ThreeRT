@@ -1,0 +1,1 @@
+{"origin":[0,0.2,0],"inputs":[{"from":"luminance","scale":1},{"from":"color","scale":2},{"from":"albedo","scale":2},{"from":"normal","scale":2},{"from":"guide","scale":2},{"from":"roughness","scale":2},{"from":"metalness","scale":4},{"from":"position","scale":4},{"from":"view","scale":4},{"from":"conditions","scale":4,"count":5}]}

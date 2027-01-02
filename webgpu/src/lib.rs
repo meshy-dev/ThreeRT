@@ -74,6 +74,8 @@ mod raster_fsr;
 pub mod image;
 mod js;
 mod memory;
+#[cfg(neural)]
+mod neural;
 pub mod overlay;
 pub mod pace;
 mod pipelines;

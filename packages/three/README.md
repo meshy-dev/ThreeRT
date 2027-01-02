@@ -21,6 +21,7 @@ npm install three @threert/three
 | `@threert/three/hybrid` | Hybrid ray tracing: `HybridRenderer` is three.js's own `WebGPURenderer`, which draws the image, with ray-traced lighting added. `enableHybridRayTracing(renderer)` adds it to a `WebGPURenderer` that exists already. |
 | `@threert/three/virtual` | [Virtual geometry](#virtual-geometry): meshes of any size, streamed so that no error on the screen exceeds a pixel. |
 | `@threert/three/batching` | [Batching](#batching): objects with the same geometry and alike materials become one draw, and the shadows of what stands still are kept. |
+| `@threert/three/neural` | [Neural shading](#neural-shading): a network, taught on path-traced pictures of a scene, shades what three.js draws of it, on the Neural Engine of a Mac. |
 | `@threert/three/tessellation` | [Adaptive tessellation](#adaptive-tessellation): the GPU makes the triangles that a height or normal map stands for, as many as the view needs, for the camera and for rays alike. |
 | `@threert/three/preview` | [Bounded previews](#bounded-previews), verified downloads, loading progress, camera limits and a still panorama. |
 | `@threert/three/preview/build` | Node tools to package a finite set of content-addressed files. |
@@ -206,6 +207,32 @@ applySurface(wall.material, maps);
 `height` is in the units of the scene, and `width` is how many of them one repeat of the uv covers. For maps that repeat, the nodes have to as well. `depth` and `level` are the Scale and the Midlevel of Blender's Displacement node. TSL's `mx_` noises come from MaterialX and play the part of Blender's Noise, Voronoi and mix nodes, so a node tree can be written again here by hand; displacement maps that were baked in Blender go straight into `displacementMap`. Scanned textures can be sampled in the same function, and mixed.
 
 A `displacementMap` moves borders and seams as in three.js, where faces with different normals or heights come apart; `seam` keeps them together. `tessellation.wireframe = true` shows the triangles, `await tessellation.prepare(scene, camera)` makes everything before the first frame, and `stats.skipped` counts by reason the meshes that asked and stay as they are: skinned, morphed, instanced and batched meshes, several materials on one mesh, virtual or other geometry from the GPU, a `positionNode`, and node materials on a geometry with attributes of its own, which rays could not read any more. Rays also see no light map on a second uv there. One camera decides for a frame. In browsers without ray queries all of it works for the camera.
+
+## Neural shading
+
+Light that goes from hair to hair, under the skin of a fruit or into marble takes a path tracer seconds for a picture. `@threert/three/neural` has a network do it that has seen such pictures of the scene. On a Mac it runs on the Neural Engine, which every Apple silicon chip has beside its GPU, while the GPU draws the next frame. In a browser the same network runs in compute shaders:
+
+```ts
+import { enableNeuralShading, NEURAL_LIMITS } from "@threert/three/neural";
+
+const renderer = new THREE.WebGPURenderer({ requiredLimits: NEURAL_LIMITS });   // or ThreeRT's HybridRenderer
+const shading = enableNeuralShading(renderer, {
+  model: "still-life.neural",
+  conditions: () => [...sun.toArray(), Math.sin(bear.rotation.y), Math.cos(bear.rotation.y)],
+});
+```
+
+The application goes on calling `renderer.render(scene, camera)`. Where nothing can run the network, and until it is loaded, that draws what three.js draws. `shading.enabled = false` does so too.
+
+- **What the network gets.** Each view is drawn once into five textures: colour, base colour, normal and roughness, position, and a guide of four numbers that a material can set with `neuralGuide(material, node)`, such as the direction of a hair. A compute shader packs them, 4 x 4 pixels to a cell, straight into the memory that the Neural Engine reads. Nothing is copied, and nothing is read back.
+- **What it gives.** Light in linear HDR: some of it takes the base colour of every pixel, and some is added as it is. So textures stay as sharp as they were drawn, and tone mapping comes after it as always.
+- **When.** The Neural Engine starts by a Metal event, as soon as the GPU has packed the view. Its picture is shown with the next frame, so it is one frame late. `await shading.renderAsync(scene, camera)` waits for the picture of this very view, for stills and recordings.
+- **Where it runs.** `stats.placement` has the shares of the network's estimated cost by where Core ML plans to run it, and `stats.networkMs` how long it took. `units: "gpu"` has Core ML run it on the GPU, which then has less time for everything else.
+- **Without a Neural Engine.** Compute shaders run the same file, in every browser with WebGPU (`stats.units` is `"shaders"`). They take the GPU's time. A GPU that needs more than `maxShaderMs` (40) for a picture goes without the network.
+- **Which view.** One: that of the first scene and camera that are drawn to the screen, or of `scene` and `camera` in the options. Overlays, mirrors and a second player's view stay as three.js draws them.
+- **What it knows.** One scene, from the places, lights and poses that it was taught with. A new scene needs its own network, and one command makes it: [neural shading for your own scene](../../docs/NEURAL.md). [`examples/jade`](../../examples/jade) and [`examples/still-life`](../../examples/still-life) have one that is done.
+
+The Neural Engine needs the host that `threert build --renderer hybrid` makes, on a Mac with Apple silicon; the `threert` CLI's own macOS apps do not have it yet, and a web page cannot reach it. `shading.ready` resolves to `false` where the network does not run at all, and `stats.reason` says why.
 
 ## Virtual geometry
 

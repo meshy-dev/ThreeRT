@@ -144,6 +144,52 @@ fn elements<'a, T: Copy>(c: Ctx, v: Value, kind: TypedArrayType) -> Option<&'a m
     Some(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size_of::<T>()) })
 }
 
+/// Networks on the Neural Engine (neural.rs).
+#[cfg(neural)]
+fn install_neural(c: Ctx, o: Value) {
+    use crate::neural::{self, Model};
+    let models = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<Model>>::new()));
+    fn of(models: &mut [Option<Model>], i: usize) -> Result<&mut Model, String> {
+        models.get_mut(i).and_then(Option::as_mut).ok_or_else(|| "no such model".into())
+    }
+    let m = models.clone();
+    // (spec, weights, units) → number of the model
+    o.set(c, "neuralOpen", c.function(move |c, _, a| {
+        let bytes = |i| args::view(c, arg(a, i)).map(|b| b.to_vec()).ok_or("neuralOpen: expected bytes");
+        let model = neural::open(gpu()?.as_ref(), bytes(0)?, bytes(1)?, u(c, a, 2) as i32);
+        m.borrow_mut().push(Some(model));
+        Ok(id_val(c, m.borrow().len() as u32 - 1))
+    }));
+    let m = models.clone();
+    // (model) → null while it opens, or [shapes (6), strides (2), buffer and its size (6 times), shares of the cost (3)]
+    o.set(c, "neuralPoll", c.function(move |c, _, a| {
+        let mut m = m.borrow_mut();
+        let model = of(&mut m, u(c, a, 0) as usize)?;
+        let Some(f) = with(|st| model.poll(gpu()?.as_ref(), st))? else { return Ok(args::null(c)) };
+        let all: Vec<f64> = f.shapes.iter().map(|&n| n as f64).chain(f.strides.iter().map(|&n| n as f64))
+            .chain(f.buffers.iter().flat_map(|&(id, size)| [id as f64, size as f64])).chain(f.share).collect();
+        Ok(c.array(&all.iter().map(|&n| args::num_val(c, n)).collect::<Vec<_>>()))
+    }));
+    let m = models.clone();
+    // (model, slot) → number of the run, zero if the slot is busy
+    o.set(c, "neuralRun", c.function(move |c, _, a| {
+        let mut m = m.borrow_mut();
+        let model = of(&mut m, u(c, a, 0) as usize)?;
+        Ok(args::num_val(c, with(|st| model.run(gpu()?.as_ref(), st, u(c, a, 1)))? as f64))
+    }));
+    let m = models.clone();
+    // (model) → for each slot: busy, number of its last run, milliseconds
+    o.set(c, "neuralState", c.function(move |c, _, a| {
+        let mut m = m.borrow_mut();
+        let state = of(&mut m, u(c, a, 0) as usize)?.state()?;
+        Ok(c.array(&state.map(|n| args::num_val(c, n))))
+    }));
+    o.set(c, "neuralClose", c.function(move |c, _, a| {
+        if let Some(m) = models.borrow_mut().get_mut(u(c, a, 0) as usize) { *m = None; }
+        Ok(args::undef(c))
+    }));
+}
+
 /// Files of the page's folder on their way to the GPU (stream.rs), for a host that has them on a drive. Call after
 /// `install`. A request returns a ticket. `streamPoll` hands over what has arrived, one request a call.
 pub fn install_streams(c: Ctx, native: Value, directory: std::path::PathBuf) {
@@ -378,6 +424,8 @@ pub fn install(c: Ctx, native: Value) {
     }
     #[cfg(feature = "native-raster")]
     o.set(c, "raster", c.num(1.));
+    #[cfg(neural)]
+    install_neural(c, o);
     #[cfg(feature = "ray-query")]
     if let Some(g) = gpu::get().filter(|g| g.device.features().contains(crate::ray::FEATURES)) {
         o.set(c, "rayLibrary", c.str(crate::ray::SHADER_LIBRARY));
