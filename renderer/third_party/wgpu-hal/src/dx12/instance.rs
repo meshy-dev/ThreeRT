@@ -138,6 +138,7 @@ impl crate::Instance for super::Instance {
                     target,
                     supports_allow_tearing: self.supports_allow_tearing,
                     swap_chain: RwLock::new(None),
+                    provider: RwLock::new(None),
                     options: self.options.clone(),
                     hdr_source: Some(auxil::dxgi::hdr::DxgiHdrSource::new(handle)),
                 })

@@ -1,6 +1,6 @@
 // Passes and views, the size they are rendered at, and how a picture is put together from it.
 import { strict as assert } from "node:assert";
-import { capture, captureFrame, check, checkFsr, compare, entry, equivalent, file, fixture, picture, readings, requireDLSS, requireOIDN, run, say, sequence, split, uncached, vendor } from "./harness.ts";
+import { capture, captureFrame, check, checkFsr, compare, entry, equivalent, file, fixture, near, picture, rasterStats, readings, requireDLSS, requireFSR, requireOIDN, run, say, sequence, split, uncached, vendor } from "./harness.ts";
 
 fixture("pass-node", /pass node checks passed/, () => {
   split("pass-reference","pass-traced",true,false);
@@ -150,6 +150,16 @@ check("fsr", async () => {
   assert.partialDeepStrictEqual(fsr, { renderWidth: 428, renderHeight: 268 });
   checkFsr(await capture("studio", "fsr-no-filter", ...sr, "--denoiser", "off", "--upscaler", "fsr"));
 });
+if (requireFSR) check("raster-fsr", async () => {
+  const draw = async (name: string, ...args: string[]) => rasterStats(await run(["--script", await entry("raster-fsr"),
+    "--mode", "raster", "--frames", "40", "--shot", file(name), ...args], true));
+  assert.ok((await draw("raster-native")).every(s => s.upscale === 0));
+  const shown = await draw("raster-fsr", "--upscaler", "fsr", "--render-scale", "0.5");
+  assert.ok(shown.at(-1)!.upscale >= 40);
+  assert.match(shown.at(-1)!.provider ?? "", /^(3\.1\.|4\.)/);
+  compare("raster-native", "raster-fsr");
+  near("raster-native", "raster-fsr", 7);
+}, { rays: false });
 check("temporal", async () => {
   await capture("studio", "temporalSR", ...sr, "--script", await uncached(), "--upscaler", "temporal");
   // What a machine does not have is replaced by it.

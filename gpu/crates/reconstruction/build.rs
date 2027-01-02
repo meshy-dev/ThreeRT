@@ -28,7 +28,14 @@ fn main() {
             "cargo:rerun-if-changed={}",
             kit.join("upscalers/include").display()
         );
+        println!(
+            "cargo:rerun-if-changed={}",
+            kit.join("framegeneration/include").display()
+        );
         println!("cargo:rerun-if-changed=src/fsr_sdk.cpp");
+        println!("cargo:rerun-if-changed=src/fsr_sdk/frame_generation.h");
+        println!("cargo:rerun-if-changed=src/fsr_sdk/common.h");
+        println!("cargo:rerun-if-changed=src/fsr_sdk/dx12.cpp");
         cc::Build::new()
             .cpp(true)
             .std("c++17")
@@ -36,6 +43,7 @@ fn main() {
             .include(kit)
             .include(vk.join("include"))
             .file("src/fsr_sdk.cpp")
+            .file("src/fsr_sdk/dx12.cpp")
             .compile("threert_fsr");
         println!("cargo:rustc-cfg=fsr_sdk");
     }

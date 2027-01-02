@@ -278,3 +278,36 @@ test("failed writes, partial viewports and nonzero subresources never seed a pre
   );
   assert.ok(!views.matches(source, world, camera));
 });
+
+test("raster reconstruction finds the world before tone mapping and ignores a smaller layer and HUD", () => {
+  const views = new HybridViews();
+  const camera = new T.PerspectiveCamera();
+  const world = pass(new T.Scene(), camera);
+  const particles = pass(new T.Scene(), camera).setResolutionScale(.5);
+  const hud = pass(new T.Scene(), new T.PerspectiveCamera()).getTextureNode();
+  const tone = renderOutput(world.getTextureNode().add(particles.getTextureNode()), T.ACESFilmicToneMapping);
+  const material = new T.NodeMaterial();
+  material.fragmentNode = vec4(tone.rgb.mul(hud.a.oneMinus()).add(renderOutput(hud, T.NoToneMapping).rgb), 1);
+  const view = views.rasterSource({} as T.WebGPURenderer, new T.QuadMesh(material));
+  assert.equal(view?.pass, world);
+  assert.equal(view?.camera, camera);
+  assert.equal(view?.output, tone);
+  assert.equal(world.getMRT(), null);
+});
+
+test("raster reconstruction leaves split views, depthless, orthographic and custom-size passes alone", () => {
+  const views = new HybridViews();
+  const scene = new T.Scene();
+  const first = pass(scene, new T.PerspectiveCamera());
+  const second = pass(scene, new T.PerspectiveCamera());
+  const small = pass(scene, first.camera).setResolutionScale(.5);
+  const large = pass(scene, first.camera).setResolutionScale(1.5);
+  const flat = pass(scene, new T.OrthographicCamera());
+  const depthless = pass(scene, first.camera, { depthBuffer: false });
+  for (const node of [first.getTextureNode().add(second.getTextureNode()), small, large, flat, depthless]) {
+    const material = new T.NodeMaterial();
+    material.fragmentNode = node;
+    const source = views.rasterSource({} as T.WebGPURenderer, new T.QuadMesh(material));
+    assert.equal(source, undefined);
+  }
+});

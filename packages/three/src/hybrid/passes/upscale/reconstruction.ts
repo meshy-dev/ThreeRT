@@ -11,12 +11,7 @@ import { displayResolve } from "./resolve.ts";
 import { AttachmentResolve, canResolveAttachments } from "./attachments.ts";
 import { directPlan, type FramePlan } from "../../view/frame-plan.ts";
 import { displayBias } from "../surfaces/texture-bias.ts";
-
-function halton(i: number, b: number) {
-  let f = 1, s = 0;
-  while (i > 0) { f /= b; s += f * (i % b); i = Math.floor(i / b); }
-  return s - 0.5;
-}
+import { displayPeriod, subpixel } from "./view-input.ts";
 
 // PassNode attaches a sampled depth texture by default. Reading the resolved
 // beauty after Three has drawn is safe even when redirecting the draw would
@@ -178,10 +173,7 @@ export class Reconstruction {
     if (!provider) return [0,0];
     const { method, input: [iw] } = provider;
     if (method === "temporal" && own) return [own.x,own.y];
-    // Eight samples for every pixel of the display.
-    const period = method === "fsr" || method === "temporal" ? Math.floor(8 * (w / iw) ** 2) : 32;
-    const i = frame % period + 1;
-    return [halton(i,2),halton(i,3)];
+    return subpixel(frame, method === "fsr" || method === "temporal" ? displayPeriod(w / iw) : 32);
   }
 
   /** What the camera draws into with this plan. Its programs can be made without the images of the view. */

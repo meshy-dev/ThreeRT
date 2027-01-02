@@ -32,7 +32,8 @@ let chosen = option("--only")?.split(",").flatMap(name => {
 const probe = await run(["--script", await entry("still")], true);
 console.log(probe.split("\n")[0]);
 if (!probe.includes("hardware ray queries: true")) {
-  if (flag("--require-rt") || requireFSR || requireDLSS || requireOIDN) throw new Error("No hardware ray queries");
+  // (D3D12 has none, and FSR works there for a view without rays.)
+  if (chosen.some(check => check.rays) && (flag("--require-rt") || requireFSR || requireDLSS || requireOIDN)) throw new Error("No hardware ray queries");
   chosen = chosen.filter(check => !check.rays);
   console.log("[hybrid] Fallback only. GPU assertions skipped.");
 }

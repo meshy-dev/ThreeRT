@@ -2,11 +2,13 @@
 // bundle. The normal Three.js build, the app's files and the renderer
 // prototype are untouched. Only presentation sources and explicit opt-ins enter the RT pass.
 import { installDrawingPipeline } from "../js/admission.ts";
-import { StandardDrawingPipeline, Scene, type Object3D, type Camera } from "three/webgpu";
+import { StandardDrawingPipeline, QuadMesh, Scene, type Object3D, type Camera, type Vector2 } from "three/webgpu";
 import { type ReflectionDebugView, createExposureMeter, createMotionResolve, createWhiteBalance, HybridRenderer, type HybridRendererParameters, createHybridPass, drawLamps, renderRasterView } from "@threert/three/hybrid";
 import { drawsAgain } from "./frames.ts";
 import { lightingOptions } from "./lighting.ts";
 import { bindWindow, unbindWindow, sys } from "./platform.ts";
+import { RasterReconstruction, rasterCapabilities } from "./raster.ts";
+import { RasterOptionsState, type RasterOptions } from "./raster-options.ts";
 import { CoverageTimeline } from "./timeline.ts";
 export * from "three/webgpu";
 
@@ -21,6 +23,22 @@ export class WebGPURenderer extends HybridRenderer {
   get rayTracingEnabled() {
     return !this.released && sys.mode !== "raster" && sys.mode !== "maps";
   }
+
+  private readonly rasterOptions = new RasterOptionsState(sys, () =>
+    sys.mode === "raster" && !this.released ? rasterCapabilities() : 0);
+  private reconstruction?: RasterReconstruction;
+
+  /** Upscaling and frame generation of a view without rays: what was asked for, and what this host has. */
+  getRasterOptions() { return this.rasterOptions.get(); }
+
+  /** Counts from the next picture on. */
+  setRasterOptions(update: Partial<RasterOptions>) { return this.rasterOptions.set(update); }
+
+  override getDrawingBufferSize(target: Vector2) {
+    const size = super.getDrawingBufferSize(target);
+    return this.reconstruction?.inputSize(size) ?? size;
+  }
+
   private auxScenes?: WeakSet<Scene>;
   private readonly explicit: boolean;
   private rayScale?: number;
@@ -100,6 +118,10 @@ export class WebGPURenderer extends HybridRenderer {
     if (this.drawing || this.released || !this.initialized) return super.render(scene,camera);
     if (sys.mode === "raster") {
       this.skipped = true;
+      if (scene instanceof QuadMesh && !this.getRenderTarget() && rasterCapabilities()) {
+        this.reconstruction ??= new RasterReconstruction(this, this.views, this.rasterOptions);
+        return this.reconstruction.draw(scene, () => this.renderBase(scene, camera));
+      }
       if (!(scene instanceof Scene)) return this.renderBase(scene, camera);
       const target = this.getRenderTarget();
       this.drawing = true;
@@ -118,6 +140,8 @@ export class WebGPURenderer extends HybridRenderer {
         this.drawing = false;
       }
     }
+    // Traced views have a reconstruction of their own.
+    this.reconstruction?.detach();
     super.render(scene, camera);
     if (sys.analyze && sys.frameIndex === sys.frames - 1 && this.views.viewFailure) {
       console.warn("ThreeRT", this.views.viewFailure);
@@ -164,6 +188,7 @@ export class WebGPURenderer extends HybridRenderer {
   }
 
   override dispose() {
+    this.reconstruction?.detach();
     this.auxScenes = undefined;
     unbindWindow(this.domElement);
     return super.dispose();

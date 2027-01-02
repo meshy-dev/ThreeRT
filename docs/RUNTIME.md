@@ -1730,7 +1730,7 @@ between what a frame affords and what is shown (renderer/src/live/rendering.rs):
 |---|---|---|---|
 | `quality` | rays: the render resolution every later stage works from | dynamic resolution | (a budget, not a technique) |
 | `reconstruction` | noise, then pixels | denoiser + the output composed from its own guides, or a temporal upscaler | DLSS SR / RR, MetalFX, FSR, XeSS |
-| `frameGeneration` | frames shown per frame rendered | none | MetalFX frame interpolation (`2x` on macOS 26+ / iOS 26+ Apple silicon); DLSS FG, FSR FG, XeSS FG not yet integrated |
+| `frameGeneration` | frames shown per frame rendered | none | MetalFX frame interpolation (`2x` on macOS 26+ / iOS 26+ Apple silicon); DLSS FG, FSR FG, XeSS FG not yet integrated (FSR FG runs in the [hybrid host's raster windows](FSR-RASTER.md)) |
 | `latency` | input to photon | one frame queued instead of two | Reflex, Anti-Lag 2, XeLL |
 
 Each is a request: the renderer runs what the device supports, and the status says what ran and why not the rest

@@ -9,6 +9,7 @@
 //!   threert-hybrid --offscreen-bench [--frames 660] [--script <scene.js>] [--size 1280x720]
 //!   threert-hybrid [--window | --shot <out.png>] [--scene circuit|gallery|kaleido|studio|orrery]
 //!                  [--mode raster|maps|shadows|ao|visibility|reflection|indirect|hybrid]
+//!                  [--frame-generation off|ready|fsr]
 //!                  [--quality low|medium|high|ultra] [--render-scale <1/3..1>] [--target-fps N] [--max-render-pixels N]
 //!                  [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1]
 //!                  [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--sampling-counters]
@@ -365,6 +366,8 @@ fn main() {
     let o = opts();
     let script = std::fs::read_to_string(&o.script).unwrap_or_else(|e| panic!("read {}: {e}", o.script));
     let gpu_options = webgpu::GpuOptions {
+        #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+        frame_generation: o.demo.frame_generation.is_some(),
         #[cfg(feature = "dlss")]
         allow_dlss: o.demo.allow_dlss(&script),
         // The hybrid view retains several HDR and temporal images. Prefer

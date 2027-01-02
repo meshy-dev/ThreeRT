@@ -69,6 +69,8 @@ pub mod gpu;
 pub mod ray;
 #[cfg(feature = "ray-query")]
 mod reconstruction;
+#[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+mod raster_fsr;
 pub mod image;
 mod js;
 mod memory;
@@ -380,6 +382,8 @@ pub fn begin_bridge_profile() {
 
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    pub raster_fsr: threert_reconstruction::raster::RasterView,
     pub tuned: bool,
     /// The host asked for the replay worker on this page, see [`set_threaded`].
     pub threaded: bool,

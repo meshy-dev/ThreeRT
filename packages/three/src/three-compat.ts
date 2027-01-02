@@ -380,6 +380,7 @@ export type LightingHooks = {
   /** What builds in place of a node, or null for a node that stays as it is. */
   overrideNodes?: Map<T.Node, ((b: Builder) => T.Node) | null>;
   getTextureBias?: GetTextureBias;
+  getFragmentOutput?: GetFragmentOutput;
   getOutput?(input: T.Node<"vec4">, builder: Builder): T.Node<"vec4">;
 };
 
@@ -411,6 +412,34 @@ export function allowTextureBias() {
       for (const axis of ["gradNodeX", "gradNodeY"]) sample[axis] = (sample[axis] as T.Node<"vec2">).mul(bias.exp2());
     } else sample.biasNode = sample.biasNode ? bias.add(sample.biasNode as T.Node<"float">) : bias;
     return result;
+  };
+}
+
+/** The outputs of a material that writes its own color. */
+export type GetFragmentOutput = (color: T.Node, builder: T.NodeBuilder) => T.Node;
+let fragments = false;
+
+/** r188 asks neither `getOutput` nor the renderer's MRT about a material with a `fragmentNode`: the other attachments of
+ * its target stay empty. Let a context add them while such a material is built. Without the hook nothing changes. */
+export function allowFragmentOutputs() {
+  if (fragments) return;
+  fragments = true;
+  const { prototype } = T.NodeMaterial, { setup } = prototype;
+  prototype.setup = function (this: T.NodeMaterial, builder: T.NodeBuilder) {
+    const add = this.fragmentNode && (builder as unknown as { context: LightingHooks }).context.getFragmentOutput;
+    if (!add) return setup.call(this, builder);
+    // The last step of the color, with its fog and alpha. It may be the material's own.
+    const own = Object.getOwnPropertyDescriptor(this, "setupOutput"), { setupOutput } = this;
+    this.setupOutput = function (b, node) {
+      const color = setupOutput.call(this, b, node);
+      return "isOutputStructNode" in color ? color : add(color, b) as typeof color;
+    };
+    try {
+      return setup.call(this, builder);
+    } finally {
+      if (own) Object.defineProperty(this, "setupOutput", own);
+      else Reflect.deleteProperty(this, "setupOutput");
+    }
   };
 }
 

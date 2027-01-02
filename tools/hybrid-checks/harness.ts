@@ -183,6 +183,13 @@ export function equivalent(a: string, b: string, mean = 0.01, limit = 2, strays 
   }
   expect(over <= strays && total/x.data.length < mean,a+" vs "+b+" peak "+peak+" over "+over+" sum "+total);
 }
+/** The mean difference of two pictures of the same thing that were made in different ways. */
+export function near(a: string, b: string, limit: number) {
+  const [x, y] = pair(a, b);
+  const mean = x.data.reduce((sum, v, i) => sum + Math.abs(v - y.data[i]), 0) / (x.data.length * .75);
+  say(`${a} / ${b}: ${mean.toFixed(2)} levels apart`);
+  expect(mean < limit, `${a} is ${mean} levels from ${b}`);
+}
 // Compare noisy captures by the mean of 40 pixel blocks in each half.
 export function halves(a: string, b: string, left: boolean, right: boolean) {
   const [x, y] = pair(a, b);
@@ -246,6 +253,11 @@ export function checkFsr(stats: { upscaler: string; upscalerVersion: string | nu
     assert.ok(stats.reconstructionFallback);
     assert.equal(stats.upscalerVersion, null);
   }
+}
+
+/** What the host counted of a view without rays (`raster-fsr`). */
+export function rasterStats(log: string): { upscale: number; generated: number; errors: number; provider: string | null }[] {
+  return [...log.matchAll(/\[log\] raster (\{[^\n]+\})/g)].map(m => JSON.parse(m[1]));
 }
 
 if (!existsSync(bin)) throw new Error("Run node tools/build.ts --renderer hybrid first");

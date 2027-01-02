@@ -16,6 +16,7 @@ type Sources = {
   version: number;
   revision: number;
   passes: T.PassNode[];
+  outputs: T.RenderOutputNode[];
   producers: T.PassNode[];
   textures: Link[];
   overlays: Link[];
@@ -65,6 +66,7 @@ function sources(root: T.Node, revision: number): Sources {
     textures: Link[] = [],
     overlays: Link[] = [];
   const producers = new Set<T.PassNode>();
+  const outputs: T.RenderOutputNode[] = [];
   const seen = new Set<T.Node>(),
     todo = [root];
   while (todo.length) {
@@ -77,6 +79,7 @@ function sources(root: T.Node, revision: number): Sources {
       todo.push(blend.background);
       continue;
     }
+    if (node instanceof T.RenderOutputNode && node.colorNode) outputs.push(node);
     const link = node as Link;
     if (node instanceof T.PassNode) {
       producers.add(node);
@@ -96,7 +99,7 @@ function sources(root: T.Node, revision: number): Sources {
       for (const child of node.getChildren()) todo.push(child);
     }
   }
-  return { version: root.version, revision, passes: [...passes], producers: [...producers], textures, overlays };
+  return { version: root.version, revision, outputs, passes: [...passes], producers: [...producers], textures, overlays };
 }
 
 // A single owner per renderer. A PassNode draws *inside* the final QuadMesh
@@ -235,6 +238,23 @@ export class HybridViews {
     return view;
   }
 
+  // Raster reconstruction needs one unambiguous full-size color pass.
+  // Lower-resolution auxiliaries (particles, AO, etc.) and foreground
+  // layers are not the camera. Never guess between two full views.
+  rasterSource(renderer: T.WebGPURenderer, quad: T.QuadMesh) {
+    const graph = this.graph(renderer, quad);
+    if (!graph) return;
+    let main: T.PassNode | undefined;
+    for (const pass of graph.passes) {
+      if (pass.renderTarget.texture.userData.threeRTMainView === false || pass.getResolutionScale() < 1) continue;
+      if (main || pass.getResolutionScale() !== 1) return;
+      main = pass;
+    }
+    if (!main || !main.renderTarget.depthBuffer || !(main.camera instanceof T.PerspectiveCamera)) return;
+    const output = graph.outputs.length === 1 ? graph.outputs[0] : undefined;
+    return { pass: main, camera: main.camera, output };
+  }
+
   private graph(renderer: T.WebGPURenderer, quad: T.QuadMesh) {
     const material = quad.material;
     if (Array.isArray(material)) return;
@@ -264,6 +284,7 @@ export class HybridViews {
         version: 0,
         revision: material.version,
         passes: [],
+        outputs: [],
         producers: [],
         textures: [{ value: material.map }],
         overlays: [],

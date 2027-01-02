@@ -9,6 +9,8 @@ pub mod dlss;
 pub mod fsr;
 #[cfg(fsr_sdk)]
 mod fsr_sdk;
+#[cfg(fsr_sdk)]
+pub mod raster;
 #[cfg(feature = "hybrid")]
 pub mod hybrid;
 #[cfg(metalfx)]
@@ -25,6 +27,8 @@ pub struct Context {
     dlss_sdk: Option<DlssSdk>,
     #[cfg(dlss)]
     dlss_rr: bool,
+    #[cfg(fsr_sdk)]
+    presentation: Option<fsr_sdk::Output>,
     pub gpu: GpuContext,
 }
 
@@ -78,6 +82,8 @@ impl Context {
                         return Ok(Self {
                             dlss_sdk: Some(sdk),
                             dlss_rr: rr,
+                            #[cfg(fsr_sdk)]
+                            presentation: None,
                             gpu: GpuContext::new(instance, adapter, device, queue, cache_dir),
                         });
                     }
@@ -88,11 +94,43 @@ impl Context {
         #[cfg(not(dlss))]
         let _ = allow_dlss;
         Ok(Self {
+            #[cfg(fsr_sdk)]
+            presentation: None,
             gpu: GpuContext::request(instance, adapter, desc, optional, cache_dir).await?,
             #[cfg(dlss)]
             dlss_sdk: None,
             #[cfg(dlss)]
             dlss_rr: false,
+        })
+    }
+
+    /// Try the optional presentation queues on the selected adapter. A
+    /// failed attempt leaves the host free to request its normal device.
+    #[cfg(fsr_sdk)]
+    pub async fn request_frame_generation(
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        desc: &wgpu::DeviceDescriptor<'_>,
+        cache_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let mut desc = desc.clone();
+        desc.required_features |= adapter.features() & wgpu::Features::SHADER_F16;
+        let (device, queue, presentation) = if adapter.get_info().backend == wgpu::Backend::Dx12 {
+            // AMD's DXGI proxy uses the ordinary D3D12 direct queue.
+            let provider = fsr_sdk::dx12::Presentation::new()?;
+            let (device, queue) = adapter.request_device(&desc).await?;
+            (device, queue, fsr_sdk::Output::Dx12(provider))
+        } else {
+            let (device, queue, provider) = fsr_sdk::presentation::open(adapter, &desc)?;
+            (device, queue, fsr_sdk::Output::Vulkan(provider))
+        };
+        Ok(Self {
+            #[cfg(dlss)]
+            dlss_sdk: None,
+            #[cfg(dlss)]
+            dlss_rr: false,
+            presentation: Some(presentation),
+            gpu: GpuContext::new(instance.clone(), adapter.clone(), device, queue, cache_dir),
         })
     }
 

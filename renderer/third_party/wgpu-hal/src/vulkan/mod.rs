@@ -33,11 +33,13 @@ mod drm;
 mod instance;
 mod memory;
 mod pnext_chain;
+mod presentation;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
+pub use presentation::{SwapchainProvider, SwapchainProxy};
 pub(crate) use pnext_chain::PnextChain;
 
 use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
@@ -278,15 +280,26 @@ impl Surface {
     /// Get the raw Vulkan swapchain associated with this surface.
     ///
     /// Returns [`None`] if the surface is not configured or if the swapchain
-    /// is a DXGI swapchain.
+    /// is a DXGI or replacement swapchain.
     pub fn raw_native_swapchain(&self) -> Option<vk::SwapchainKHR> {
-        let read = self.swapchain.read();
-        Some(
-            read.as_ref()?
-                .as_any()
-                .downcast_ref::<swapchain::NativeSwapchain>()?
-                .as_raw(),
-        )
+        self.swapchain.read().as_ref()?
+            .as_any()
+            .downcast_ref::<swapchain::NativeSwapchain>()?
+            .as_raw()
+    }
+
+    /// Set a presentation extension before configuring a native surface.
+    /// Returns false for an already configured surface or a DXGI surface.
+    pub fn set_native_swapchain_provider(&self, provider: Arc<dyn SwapchainProvider>) -> bool {
+        let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() else {
+            return false;
+        };
+        let guard = self.swapchain.read();
+        if guard.is_some() {
+            return false;
+        }
+        *surface.provider.lock() = Some(provider);
+        true
     }
 
     /// Set the present timing information which will be used for the next [presentation](crate::Queue::present()) of this surface,

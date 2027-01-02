@@ -355,6 +355,27 @@ fn install_crowds(c: Ctx, o: Value) {
 pub fn install(c: Ctx, native: Value) {
     let o = c.object();
     native.set(c, "gpu", o);
+    #[cfg(all(feature = "fsr", windows, target_arch = "x86_64"))]
+    {
+        o.set(c, "rasterCapabilities", c.function(|c, _, _| {
+            let gpu = gpu()?;
+            let sr = gpu.context.raster_fsr_available();
+            let fg = gpu.context.frame_generation_active();
+            Ok(c.num((u8::from(sr) | (u8::from(fg) << 1)) as f64))
+        }));
+        o.set(c, "rasterFrameStats", c.function(|c, _, _| {
+            let gpu = gpu()?;
+            Ok(c.str(&with(|st| crate::raster_fsr::stats(gpu.as_ref(), st))))
+        }));
+        o.set(c, "rasterFrame", c.function(|c, _, a| {
+            let gpu = gpu()?;
+            let textures = std::array::from_fn(|i| u(c, a, i));
+            let data = ids(c, arg(a, 4), 22);
+            let generate = u(c, a, 5) != 0;
+            with(|st| crate::raster_fsr::record(gpu.as_ref(), st, textures, &data, generate))?;
+            Ok(c.num(1.0))
+        }));
+    }
     #[cfg(feature = "native-raster")]
     o.set(c, "raster", c.num(1.));
     #[cfg(feature = "ray-query")]
