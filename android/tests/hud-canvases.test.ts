@@ -114,3 +114,31 @@ test('a canvas is encoded when something was drawn on it, and at once where the 
   input({type:'hud-ready'});
   assert.equal(messages[0].images.length,3);
 });
+
+test('a view that fetches pixels hears of a canvas after every frame, and the bitmap is the size of its element',async()=>{
+  const versions=new Map<number,number>(),sizes:number[][]=[];
+  const drawn=(id:number)=>{versions.set(id,(versions.get(id)??0)+1);};
+  const c2d:any={create(w:number,h:number){const id=sizes.push([w,h]);drawn(id);return id;},resize:drawn,fillRect:drawn,version:(id:number)=>versions.get(id)??0};
+  const host:any={__native:{sys:{now:()=>performance.now()},c2d:new Proxy(c2d,{get:(natives,name)=>natives[name]??(()=>1)})},atob,btoa,performance,innerWidth:960,innerHeight:540,addEventListener:()=>{},dispatchEvent:()=>true,_fire:()=>true,navigator:{},location:{href:'https://example.test/'}};
+  runInNewContext(bundle+';Object.assign(globalThis,api);',host);
+  host.installCanvas2D();
+  const messages:any[]=[],dom=host.installDocument('<html><body><p>1</p><canvas id="dial" width="480" height="548"></canvas></body></html>',
+    {post:(message:any)=>messages.push(JSON.parse(JSON.stringify(message))),surfaces:host.surfaces,hudCanvases:['dial'],canvasPixels:true});
+  const dial=dom.doc.querySelector('canvas'),ctx=dial.getContext('2d');
+  assert.deepEqual(sizes,[[480,548]]);
+  dom.drawn();
+  assert.equal(messages.length,0,'the view has no element yet');
+  dom.flush(100);
+  assert.deepEqual(messages.pop().canvases,[[dial.__trtKey,1]]);
+  dom.drawn();
+  ctx.fillRect(0,0,9,9);
+  dom.doc.querySelector('p').textContent='2';
+  dom.drawn();
+  assert.deepEqual(messages.splice(0),[{type:'overlay',canvases:[[dial.__trtKey,1]]}],'without the rest of the page, which waits');
+  // A size that the view does not know yet: said at once, and again with the element.
+  dial.width=300;
+  dom.drawn();
+  await Promise.resolve();
+  dom.flush(200);
+  assert.deepEqual(messages.map(m=>m.canvases),[[[dial.__trtKey,1]],[[dial.__trtKey,1]]]);
+});

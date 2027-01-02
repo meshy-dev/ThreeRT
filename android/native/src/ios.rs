@@ -470,6 +470,15 @@ pub extern "C" fn threert_covered(covered: bool) -> *mut c_char {
     })
 }
 
+/// What a 2D canvas of the page shows by now, as the pixels of its ImageData, for the view that draws the page's elements
+/// (runtime/dom/canvases.ts). `done` is called once, as a rule on another thread, and must not wait for the page. `length`
+/// is 0 when there is no such canvas. The bytes are there until it returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn threert_canvas(canvas: u32, done: extern "C" fn(*mut c_void, *const u8, usize), context: *mut c_void) {
+    let context = context as usize;
+    canvas2d::read(canvas, move |pixels| done(context as *mut c_void, pixels.as_ptr(), pixels.len()));
+}
+
 /// Closes the page and releases the layer.
 #[unsafe(no_mangle)]
 pub extern "C" fn threert_stop() {

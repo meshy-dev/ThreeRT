@@ -62,6 +62,8 @@ async function start(modules:Modules, coarsePointer:boolean){
     dom.flush(performance.now());
     checkTrial();
   },84);
+  const {frame}=host.__rt;
+  host.__rt.frame=(now:number)=>{frame.call(host.__rt,now);dom.drawn();};
   // The boot record belongs to the host. Publisher pages may legitimately
   // use the same global for their own startup state.
   const hasHUD=!!host.__boot.deviceProfile;

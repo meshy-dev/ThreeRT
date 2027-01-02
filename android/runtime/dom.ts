@@ -32,6 +32,7 @@ export function installDocument(html:string,coarse=true){
     pointer:coarse?'coarse':'fine',
     hudCanvases:sessionBoot?.adaptive&&!sessionBoot.generic&&sessionBoot.tune!=='stock'
       ?sessionBoot.game.quality?.hudCanvases:undefined,
+    canvasPixels:sessionBoot?.canvasPixels,
     post:message=>g.__androidPost(JSON.stringify(message)),
     optimize:sessionBoot?.tune!=='stock',
   });

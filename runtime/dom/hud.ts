@@ -248,7 +248,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   const node=(id:number)=>id===BODY?document.body:id===ROOT?document.documentElement:nodes.get(id);
   const id=(el:Node|null)=>el===document.body?BODY:el===document.documentElement?ROOT:el instanceof Element?Number(el.getAttribute(patchKey)??0):0;
   const plays=installPlays({node,id,send,files});
-  const redrawn=stage?undefined:installCanvases();
+  const redrawn=installCanvases();
   const measures=stage?undefined:installMeasures({node,id,send,plain,animations:plays.found});
   // The page asks when it wants to know. It does not have to be told of every place.
   let exact=false;
@@ -503,7 +503,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
     }
     for(const [id,bitmap] of msg.canvases??[]){
       const canvas=first<HTMLCanvasElement>('canvas[data-trt-id="'+Number(id)+'"]');
-      if(canvas)redrawn?.(canvas,bitmap);
+      if(canvas)redrawn(canvas,bitmap);
     }
   }
   const remeasure=()=>{if(!stage)hold();measure(true);};

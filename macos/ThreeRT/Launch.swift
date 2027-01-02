@@ -126,9 +126,9 @@ extension Notification.Name {
     static let pagePresented = Notification.Name("ThreeRT.pagePresented")
 }
 
-/// Style sheets, pictures and fonts of the HUD in an app that carries its game, and of a project in a folder of a Mac: a web
-/// view asks for https addresses itself, and nobody answers at this one. So the HUD's document is in another scheme, and
-/// what the page names from its own place is found there too.
+/// What the HUD asks for. A web view asks for https addresses itself. So the HUD's document is in another scheme, and the app
+/// answers there: with the style sheets, pictures and fonts that the page names from its own place, which in an app that
+/// carries its game are nowhere else, and with what the page's 2D canvases show (runtime/dom/canvases.ts).
 final class CarriedFiles: NSObject, WKURLSchemeHandler {
     static let scheme = "threert-game"
     private let resources: Resources
@@ -143,23 +143,51 @@ final class CarriedFiles: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let asked = task.request.url, var parts = URLComponents(url: asked, resolvingAgainstBaseURL: true) else { return task.didFailWithError(URLError(.badURL)) }
-        parts.scheme = "https"
         next += 1
         let id = -next, key = ObjectIdentifier(task)
         open[key] = id
-        resources.fetch(id: id, method: "GET", url: parts.url?.absoluteString ?? "") { [weak self] event, data in
-            guard let self, self.open[key] == id else { return }
-            self.open[key] = nil
-            guard let data, event["status"] as? Int == 200 else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
-            task.didReceive(URLResponse(url: asked, mimeType: event["mime"] as? String, expectedContentLength: data.count, textEncodingName: nil))
+        func answer(_ data: Data?, _ response: URLResponse?) {
+            guard open[key] == id else { return }
+            open[key] = nil
+            guard let data, let response else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
+            task.didReceive(response)
             task.didReceive(data)
             task.didFinish()
+        }
+        if parts.path.hasPrefix("/.canvas/") {
+            return CarriedFiles.pixels(UInt32(asked.lastPathComponent) ?? 0) { data in
+                answer(data, HTTPURLResponse(url: asked, statusCode: 200, httpVersion: nil, headerFields: ["Cache-Control": "no-store"]))
+            }
+        }
+        parts.scheme = "https"
+        resources.fetch(id: id, method: "GET", url: parts.url?.absoluteString ?? "") { event, data in
+            answer(event["status"] as? Int == 200 ? data : nil,
+                   URLResponse(url: asked, mimeType: event["mime"] as? String, expectedContentLength: data?.count ?? 0, textEncodingName: nil))
+        }
+    }
+    /// The page's thread has the canvases, and another one draws on them. `done` runs on the main thread.
+    private static func pixels(_ canvas: UInt32, done: @escaping (Data) -> Void) {
+        final class Asked { let done: (Data) -> Void; init(_ done: @escaping (Data) -> Void) { self.done = done } }
+        PageThread.shared.post {
+            threert_canvas(canvas, { asked, pixels, length in
+                let asked = Unmanaged<Asked>.fromOpaque(asked!).takeRetainedValue(), data = Data(bytes: pixels!, count: length)
+                DispatchQueue.main.async { asked.done(data) }
+            }, Unmanaged.passRetained(Asked(done)).toOpaque())
         }
     }
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { open[ObjectIdentifier(task)] = nil }
 }
 
 extension HUDView {
+    /// The HUD's document, with its script alone.
+    static func document(_ script: String) -> String {
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: ""), files = "https: \(CarriedFiles.scheme):"
+        return "<html><head><meta name='viewport' content='width=960,user-scalable=no'>"
+            + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src \(files) data: blob:; style-src 'unsafe-inline' \(files); font-src \(files) data:; connect-src \(CarriedFiles.scheme):; script-src 'nonce-\(nonce)'; base-uri 'none'\">"
+            + "<style>html,body{margin:0;background:transparent}</style>"
+            + "</head><body><script nonce='\(nonce)'>\(script)</script></body></html>"
+    }
+
     /// Blocks every request outside the title's hosts (Resources.allowed in spirit; CSP already limits schemes).
     static func rules(for scope: Resources.Scope, done: @escaping (WKContentRuleList?) -> Void) {
         let hosts: [String]
