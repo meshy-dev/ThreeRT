@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import * as T from "three/webgpu";
-import { pass, renderOutput } from "three/tsl";
+import { context, pass, renderOutput } from "three/tsl";
 import { HybridViews } from "../../../packages/three/src/hybrid/views.ts";
 import { RasterOptionsState } from "../../../webgpu/entry/raster-options.ts";
 import { RasterReconstruction } from "../../../webgpu/entry/raster.ts";
@@ -41,7 +41,7 @@ test("one wrong value leaves all of them as they were", () => {
 });
 
 function scene(settings = { upscaler: "fsr" }, parameters: object = {}) {
-  const renderer = { domElement: { width: 2944, height: 1440 }, contextNode: undefined, ...parameters } as unknown as T.WebGPURenderer;
+  const renderer = { domElement: { width: 2944, height: 1440 }, contextNode: context({}), samples: 4, ...parameters } as unknown as T.WebGPURenderer;
   const options = new RasterOptionsState(settings, () => 3), raster = new RasterReconstruction(renderer, new HybridViews(), options);
   const world = pass(new T.Scene(), new T.PerspectiveCamera()), tone = renderOutput(world.getTextureNode(), T.ACESFilmicToneMapping);
   const material = new T.NodeMaterial();
@@ -73,12 +73,14 @@ test("a world that is no longer fit has its own targets back, and can come again
     assert.ok(world.getMRT());
     assert.equal(world.renderTarget.textures.length, start.length + 1);
     assert.notEqual(quad.material, material);
+    assert.equal(world.renderTarget.samples, 0);
   };
   const detached = () => {
     assert.equal(world.getMRT(), null);
     assert.deepEqual(world.renderTarget.textures, start);
     assert.equal(quad.material, material);
     assert.equal(tone.colorNode, color);
+    assert.equal(world.renderTarget.samples, 4);
   };
   raster.draw(quad, attached);
   world.setResolutionScale(.5);
@@ -115,9 +117,23 @@ test("a host that refuses loses one picture, not the game", () => {
   const { options, raster, world, quad } = scene({ upscaler: "off" }, { backend: { get: () => undefined } });
   world.renderTarget.depthTexture ??= new T.DepthTexture(1, 1);
   options.set({ frameGeneration: true });
+  world.updateBefore = () => undefined;
   let drawn = 0;
-  raster.draw(quad, () => { drawn++; });
+  raster.draw(quad, () => { drawn++; world.updateBefore(undefined as never); });
   assert.equal(options.get().frameGenerationAvailable, false);
   raster.draw(quad, () => { drawn++; assert.equal(world.getMRT(), null); });
   assert.equal(drawn, 2);
+});
+
+test("a canvas that is drawn twice in a frame has one frame generated from it", () => {
+  let sent = 0;
+  host(() => { sent++; });
+  const { options, raster, world, quad } = scene({ upscaler: "off" }, { backend: { get: () => undefined } });
+  world.renderTarget.depthTexture ??= new T.DepthTexture(1, 1);
+  world.updateBefore = () => undefined;
+  options.set({ frameGeneration: true });
+  raster.draw(quad, () => { world.updateBefore(undefined as never); });
+  // Three leaves the world out of the second draw.
+  raster.draw(quad, () => {});
+  assert.equal(sent, 1);
 });

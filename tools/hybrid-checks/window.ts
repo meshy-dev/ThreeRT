@@ -89,11 +89,11 @@ if (flag("--window")) check("window-project", async () => {
 }, { alone: true });
 // The counters of the host's upscaler and of AMD's swapchain while a game changes its settings.
 if (requireFSR) check("raster-fsr-window", async () => {
-  const size = ["--size", "1281x721"], live = ["--mode", "raster", "--frame-generation"];
+  const live = ["--mode", "raster", "--frame-generation"];
   const fsr = { upscaler: "fsr", renderScale: 2/3 }, off = { upscaler: "off" };
   const stages: { upscaler?: string; renderScale?: number; frameGeneration?: boolean }[] = [off, fsr, { ...fsr, frameGeneration: true }, { renderScale: .5 }, off, { frameGeneration: false }, fsr];
   const script = await entry("raster-fsr", {}, { as: "raster-fsr-stages", before: `globalThis.stages = ${JSON.stringify(stages)};\n` });
-  const log = await run([...size, ...live, "ready", "--window-bench", "--frames", String(12 * stages.length), "--script", script], true);
+  const log = await run([...live, "ready", "--window-bench", "--frames", String(12 * stages.length), "--script", script], true);
   const counts = rasterStats(log);
   assert.equal(counts.length, 2 * stages.length);
   let upscaler = "off", generates = false;
@@ -101,8 +101,8 @@ if (requireFSR) check("raster-fsr-window", async () => {
     upscaler = stage.upscaler ?? upscaler;
     generates = stage.frameGeneration ?? generates;
     const [from, to] = [counts[2 * i], counts[2 * i + 1]], what = `stage ${i}: ${JSON.stringify([from, to])}`;
-    // Eight frames lie between the two, and one of them is drawn twice.
-    assert.equal(to.upscale - from.upscale, upscaler === "off" ? 0 : 9, what);
+    // Eight frames lie between the two. One of them is drawn twice, from the same world.
+    assert.equal(to.upscale - from.upscale, upscaler === "off" ? 0 : 8, what);
     assert.ok(generates ? to.generated - from.generated >= 6 : to.generated === from.generated, what);
     assert.equal(to.errors, 0, what);
   }

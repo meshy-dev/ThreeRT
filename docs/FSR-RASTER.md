@@ -43,11 +43,11 @@ Each setting is a request, and a game makes the same ones on every device. Where
 
 ## What is enlarged
 
-The view is the one perspective `pass()` of a RenderPipeline that is drawn to the canvas. The upscaler takes its HDR picture right before the tone mapping. Everything that feeds this picture, such as bloom, is drawn at the size of the input, and a `setResolutionScale` of its own counts from there. What comes after the tone mapping, the canvas and the HTML overlay have the size of the display. (A [traced view](../webgpu/HYBRID.md#quality-and-reconstruction) is enlarged before its post effects.)
+The view is the one perspective `pass()` of a RenderPipeline that is drawn to the canvas. The upscaler takes its HDR picture right before the tone mapping. Everything that feeds this picture, such as bloom, is drawn at the size of the input, and a `setResolutionScale` of its own counts from there. The world is drawn without MSAA meanwhile, since the upscaler smooths its edges. What comes after the tone mapping, the canvas and the HTML overlay have the size of the display. (A [traced view](../webgpu/HYBRID.md#quality-and-reconstruction) is enlarged before its post effects.)
 
 The view is drawn as usual, with a line in the console that says why, if it
 
-- has outputs of its own (`setMRT`), or there are several worlds or several tone mappings,
+- has outputs of its own (`setMRT`), which usually feed a temporal pass of the game, or there are several worlds or several tone mappings,
 - already has a resolution scale,
 - uses reversed or logarithmic depth, a view offset or XR.
 
@@ -74,4 +74,4 @@ Generated frames are shown by a worker of the SDK. Before the next frame is prep
 npm run check:hybrid -- --window --require-fsr --only raster-fsr,raster-fsr-window
 ```
 
-This needs a device with ray queries, as `--require-fsr` does for the rest. Run it for both backends. `JSON.parse(__native.gpu.rasterFrameStats())` has the counters of the running window: `upscale` pictures enlarged, `generated` frames made, `presented` by the SDK and `provider`, its version. Compare them over a stretch without a resize, since a new swapchain starts from zero. They count what was handed over, not what the monitor showed.
+Run it for both backends. `JSON.parse(__native.gpu.rasterFrameStats())` has the counters of the running window: `upscale` pictures enlarged, `generated` frames made, `presented` by the SDK and `provider`, its version. Compare them over a stretch without a resize, since a new swapchain starts from zero. They count what was handed over, not what the monitor showed.

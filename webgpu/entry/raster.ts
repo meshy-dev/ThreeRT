@@ -55,7 +55,9 @@ export class RasterReconstruction {
   private attached?: T.Texture;
   private resolved?: ReturnType<typeof rtt>;
   private enlarged?: T.Material;
+  private passOptions?: Source["pass"]["options"];
   private phase = 0;
+  private drawn = false;
   private reset = true;
   private active = false;
   private renderingInput = false;
@@ -132,6 +134,7 @@ export class RasterReconstruction {
   /** Draws the world with what a reconstruction reads, and with its samples off the middle of the pixels if it is enlarged. */
   private drawWorld<R>({ camera }: Source, run: () => R): R {
     const { renderer, scale } = this;
+    this.drawn = true;
     if (!scale) return this.input.draw(renderer, 0, run);
     const { width, height } = renderer.domElement, { x: w, y: h } = renderer.getDrawingBufferSize(this.size);
     const [dx, dy] = subpixel(this.phase++, displayPeriod(width / w));
@@ -199,6 +202,10 @@ export class RasterReconstruction {
     }
     if (!hadMotion) this.attached = velocity;
     if (!this.scale || !color) return;
+    // The upscaler smooths the edges itself, from samples that are not yet averaged over a pixel of the input.
+    this.passOptions = pass.options;
+    pass.options = { ...pass.options, samples: 0 };
+    target.samples = 0;
     const resolved = this.resolved = this.upscale(view, color);
     // The quad keeps its own compiled graph. Three caches the nodes that run before a program with it, ours too.
     const material = this.enlarged = shown.clone(), key = material.customProgramCacheKey.bind(material);
@@ -222,6 +229,7 @@ export class RasterReconstruction {
         shown !== this.shown || shown.version !== this.version) this.attach(view, shown, color);
     const update = pass.updateBefore;
     this.active = true;
+    this.drawn = false;
     try {
       pass.updateBefore = frame => this.drawWorld(view, () => update.call(pass, frame));
       if (this.resolved && tone) {
@@ -229,7 +237,8 @@ export class RasterReconstruction {
         quad.material = this.enlarged!;
       }
       render();
-      if (!this.resolved) this.send(view);
+      // (Three draws the world once a frame, however often the page draws the canvas.)
+      if (!this.resolved && this.drawn) this.send(view);
     } finally {
       pass.updateBefore = update;
       if (this.resolved && tone && color) {
@@ -250,8 +259,12 @@ export class RasterReconstruction {
       const target = pass.renderTarget, index = this.attached ? target.textures.indexOf(this.attached) : -1;
       target.dispose();
       if (index >= 0) target.textures.splice(index, 1);
+      if (this.passOptions) {
+        pass.options = this.passOptions;
+        target.samples = pass.options.samples ?? this.renderer.samples;
+      }
     }
-    this.enlarged = this.shown = this.attached = this.resolved = this.view = this.color = undefined;
+    this.enlarged = this.shown = this.attached = this.resolved = this.passOptions = this.view = this.color = undefined;
     this.reset = true;
     this.phase = 0;
   }

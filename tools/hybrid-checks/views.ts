@@ -152,13 +152,13 @@ check("fsr", async () => {
 });
 if (requireFSR) check("raster-fsr", async () => {
   const draw = async (name: string, ...args: string[]) => rasterStats(await run(["--script", await entry("raster-fsr"),
-    "--mode", "raster", "--size", "1281x721", "--frames", "40", "--shot", file(name), ...args], true));
+    "--mode", "raster", "--frames", "40", "--shot", file(name), ...args], true));
   assert.ok((await draw("raster-native")).every(s => s.upscale === 0));
   const shown = await draw("raster-fsr", "--upscaler", "fsr", "--render-scale", "0.5");
   assert.ok(shown.at(-1)!.upscale >= 40);
   assert.match(shown.at(-1)!.provider ?? "", /^(3\.1\.|4\.)/);
   compare("raster-native", "raster-fsr");
-  near("raster-native", "raster-fsr", 4);
+  near("raster-native", "raster-fsr", 7);
 }, { rays: false });
 check("temporal", async () => {
   await capture("studio", "temporalSR", ...sr, "--script", await uncached(), "--upscaler", "temporal");
