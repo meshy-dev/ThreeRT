@@ -26,6 +26,8 @@ To test a specific desktop device, set `WGPU_ADAPTER_NAME` to part of its name a
 
 On Windows the script heap may grow to about twice what the page keeps before JavaScriptCore collects all of it. The engine's own rule for computers with 16 GB of memory or more is close to four times. A value of `JSC_aggressiveHeapThresholdInMB` in the environment takes the place of ours.
 
+The `threert-hybrid` (`webgpu/sample`) and `path/sample` desktop hosts and the Windows native client (`android/native/src/win.rs`) also cap JavaScriptCore's reoptimization backoff and lower the FTL tier-up threshold so long-running pages keep their optimized code. Values of `JSC_thresholdForOptimizeAfterLongWarmUp` or `JSC_thresholdForFTLOptimizeAfterWarmUp` in the environment take the place of ours.
+
 | Keys | Action |
 | --- | --- |
 | 1, 2, 3, 4, 5 | Neon circuit, porcelain gallery, Kaleido, original TSL studio, solar orrery |

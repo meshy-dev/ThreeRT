@@ -11,6 +11,7 @@ use std::sync::Mutex;
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn init() {
+    jsc::tune_for_long_runs();
     jsc::limit_heap();
     // A SwapChainPanel takes a DirectX 12 swap chain only: never pick a Vulkan
     // adapter for its ray queries. WGPU_BACKEND, if set, still narrows the choice.

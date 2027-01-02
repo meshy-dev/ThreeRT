@@ -720,6 +720,7 @@ impl ApplicationHandler for WindowApp {
 }
 
 fn main() {
+    jsc::tune_for_long_runs();
     jsc::limit_heap();
     let o = parse_opts();
     if !o.windowed {
