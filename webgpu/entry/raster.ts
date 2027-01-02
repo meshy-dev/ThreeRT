@@ -249,8 +249,8 @@ export class RasterReconstruction {
     }
   }
 
-  /** Gives the world its own targets back. */
-  private detach() {
+  /** Gives the world its own targets back. The next `draw` takes them again. */
+  detach() {
     this.enlarged?.dispose();
     this.resolved?.dispose();
     const pass = this.view?.pass;
@@ -268,6 +268,4 @@ export class RasterReconstruction {
     this.reset = true;
     this.phase = 0;
   }
-
-  dispose() { this.detach(); }
 }

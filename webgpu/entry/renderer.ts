@@ -140,6 +140,8 @@ export class WebGPURenderer extends HybridRenderer {
         this.drawing = false;
       }
     }
+    // Traced views have a reconstruction of their own.
+    this.reconstruction?.detach();
     super.render(scene, camera);
     if (sys.analyze && sys.frameIndex === sys.frames - 1 && this.views.viewFailure) {
       console.warn("ThreeRT", this.views.viewFailure);
@@ -186,7 +188,7 @@ export class WebGPURenderer extends HybridRenderer {
   }
 
   override dispose() {
-    this.reconstruction?.dispose();
+    this.reconstruction?.detach();
     this.auxScenes = undefined;
     unbindWindow(this.domElement);
     return super.dispose();

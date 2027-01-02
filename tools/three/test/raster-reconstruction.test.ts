@@ -89,7 +89,6 @@ test("a world that is no longer fit has its own targets back, and can come again
   raster.draw(quad, attached);
   options.set({ upscaler: "off" });
   raster.draw(quad, detached);
-  raster.dispose();
 });
 
 test("a quad over the finished picture does not take the world apart", () => {
