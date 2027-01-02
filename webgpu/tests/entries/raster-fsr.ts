@@ -1,13 +1,17 @@
 // A view without rays for the host's upscaler and generated frames: a fine pattern far away, a material that writes its own
-// color, smoke that writes no depth, and a bloom. `stages`, from the check, changes the settings every 12 frames.
+// color, smoke that writes no depth, light from an environment map, and a bloom. `stages`, from the check, changes the
+// settings every 12 frames. With `standIn`, a device without an upscaler has a plain one.
 import * as T from "three/webgpu";
 import { pass, positionLocal, sin, time, vec4 } from "three/tsl";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
+import { addUpscaler } from "../upscaler.ts";
 
 type Options = { upscaler: string; renderScale: number; frameGeneration: boolean };
 declare const stages: Partial<Options>[] | undefined;
+declare const standIn: boolean | undefined;
 declare const __native: { gpu: { rasterFrameStats?(): string } };
 const LENGTH = 12;
+if (typeof standIn !== "undefined") addUpscaler();
 
 const renderer = new T.WebGPURenderer({ antialias: true }) as T.WebGPURenderer & {
   setRasterOptions(update: Partial<Options>): object;
@@ -18,7 +22,11 @@ await renderer.init();
 const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 200);
 scene.background = new T.Color(0x20283a);
 camera.position.set(0, 1.4, 6);
-scene.add(new T.HemisphereLight(0xccddff, 0x403830, 2));
+const sky = new T.DataTexture(new Float32Array([.05, .04, .03, 1, .6, .75, 1, 1]), 1, 2, T.RGBAFormat, T.FloatType);
+sky.mapping = T.EquirectangularReflectionMapping;
+sky.needsUpdate = true;
+scene.environment = sky;
+scene.environmentIntensity = 2;
 const sun = new T.DirectionalLight(0xfff0dd, 3);
 sun.position.set(3, 5, 2);
 scene.add(sun);

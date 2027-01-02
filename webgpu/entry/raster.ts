@@ -44,9 +44,11 @@ export class RasterReconstruction {
   private readonly velocity = new RasterVelocity();
   private readonly motion = mrt({ output, velocity: vec4(this.velocity, 0, 1) })
     .setBlendMode("velocity", new T.BlendMode(T.NormalBlending));
-  // Smoke and glass that write no depth leave the motion of what is behind them.
-  private readonly input = new ViewInput((color, { renderer, material }) => renderer.getMRT() !== this.motion ? color :
-    mrt({ output: color, velocity: material!.depthWrite ? this.motion.get("velocity") : vec4(0) }));
+  // Smoke and glass that write no depth leave the motion of what is behind them. Three filters an environment map while it
+  // draws the world, with our outputs still set. That has a target of its own.
+  private readonly input = new ViewInput((color, { renderer, material }) =>
+    renderer.getMRT() !== this.motion || renderer.getRenderTarget() !== this.view?.pass.renderTarget ? color :
+      mrt({ output: color, velocity: material!.depthWrite ? this.motion.get("velocity") : vec4(0) }));
   /** The world that has our motion output, and the quad that shows it. */
   private view?: Source;
   private color?: T.Node;

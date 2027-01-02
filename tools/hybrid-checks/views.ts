@@ -160,6 +160,14 @@ if (requireFSR) check("raster-fsr", async () => {
   compare("raster-native", "raster-fsr");
   near("raster-native", "raster-fsr", 7);
 }, { rays: false });
+// What an upscaler is given, on every device: one that only stretches takes the place of the host's.
+check("raster-input", async () => {
+  const draw = async (name: string, ...args: string[]) => run(["--script", await entry("raster-fsr", {}, { as: "raster-input", before: "globalThis.standIn = true;\n" }),
+    "--mode", "raster", "--frames", "40", "--shot", file(name), ...args], true);
+  await draw("raster-input-native");
+  assert.match(await draw("raster-input", "--upscaler", "fsr", "--render-scale", "0.5"), /stand-in upscaler/);
+  near("raster-input-native", "raster-input", 9);
+}, { rays: false });
 check("temporal", async () => {
   await capture("studio", "temporalSR", ...sr, "--script", await uncached(), "--upscaler", "temporal");
   // What a machine does not have is replaced by it.
