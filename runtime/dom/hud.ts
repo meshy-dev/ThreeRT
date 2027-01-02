@@ -4,9 +4,10 @@ import {BODY,ROOT,SHEETS,rootSelector,patchKey,type Patch} from './changes.ts';
 import {target} from './actions.ts';
 import {installMeasures} from './measure.ts';
 import {installPlays} from './plays.ts';
+import {installCanvases} from './canvases.ts';
 import {toView} from './address.ts';
 import type {Asked} from './layout.ts';
-interface HUD extends Asked {pointer?:'coarse'|'fine';bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;asked?:number;still?:boolean;modals?:number[];exact?:boolean;}
+interface HUD extends Asked {pointer?:'coarse'|'fine';bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;canvases?:Array<[number,number]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;asked?:number;still?:boolean;modals?:number[];exact?:boolean;}
 // Only the handheld uses a fixed stage. Desktop CSS coordinates follow
 // the window, including changes to the monitor backing scale.
 export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:number}){
@@ -247,6 +248,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   const node=(id:number)=>id===BODY?document.body:id===ROOT?document.documentElement:nodes.get(id);
   const id=(el:Node|null)=>el===document.body?BODY:el===document.documentElement?ROOT:el instanceof Element?Number(el.getAttribute(patchKey)??0):0;
   const plays=installPlays({node,id,send,files});
+  const redrawn=stage?undefined:installCanvases();
   const measures=stage?undefined:installMeasures({node,id,send,plain,animations:plays.found});
   // The page asks when it wants to know. It does not have to be told of every place.
   let exact=false;
@@ -498,6 +500,10 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         ctx?.drawImage(img,0,0,canvas.width,canvas.height);
       };
       img.src=src;
+    }
+    for(const [id,bitmap] of msg.canvases??[]){
+      const canvas=first<HTMLCanvasElement>('canvas[data-trt-id="'+Number(id)+'"]');
+      if(canvas)redrawn?.(canvas,bitmap);
     }
   }
   const remeasure=()=>{if(!stage)hold();measure(true);};

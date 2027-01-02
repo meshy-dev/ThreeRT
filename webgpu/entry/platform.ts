@@ -32,6 +32,8 @@ declare const __native: { sys: PointerLockHost & FullscreenHost & GamepadHost & 
   hudOpen?(): boolean;
   /** Tells the view something at once. With a number it waits for the answers, which come under that number. */
   hudSend?(message: string, turn?: number): string | undefined;
+  /** The view can fetch the pixels of a 2D canvas from the host. */
+  canvasPixels?: boolean;
   key(code: string, key: string, down: number, repeat: number, modifiers: number): void;
   pointerMotion(dx: number, dy: number): void;
   pointer(type: string, x: number, y: number, button: number, buttons: number,
@@ -67,7 +69,7 @@ const view: View | undefined = sys.hudOpen && sys.hudSend && {
   tell(message) { sys.hudSend!(JSON.stringify(focused(message))); },
 };
 const dom = installDocument(sys.html ?? "<html><head></head><body></body></html>", {
-  surfaces: sys.surfaces, desktop: true, read, view, post(message) { update = message; },
+  surfaces: sys.surfaces, desktop: true, canvasPixels: sys.canvasPixels, read, view, post(message) { update = message; },
 });
 const lock = installPointerLock(sys, dom.primary, dom.captures);
 const fullscreen = installFullscreen(dom.doc, Element.prototype, sys);

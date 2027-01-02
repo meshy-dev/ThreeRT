@@ -50,8 +50,9 @@ async function attach<Model extends { g: any }>(browser: Browser, model: Model, 
     },
   };
 }
-export function joined(browser: Browser, html: string, prepare?: (view: Page) => Promise<unknown>) {
-  const model = page(html), { sys } = model;
+/** `more` and `natives` go to the page (`page`). */
+export function joined(browser: Browser, html: string, prepare?: (view: Page) => Promise<unknown>, more?: object, natives?: object) {
+  const model = page(html, more, natives), { sys } = model;
   return attach(browser, model, "webgpu/entry/hud.ts", false, sys.hudEvent, (time, reset) => [sys.hudFlush(time, reset)].filter(Boolean), prepare);
 }
 export function joinedPhone(browser: Browser, html: string) {
