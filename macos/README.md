@@ -10,6 +10,9 @@ and indirect light. The HUD of a title is a WKWebView over the game, as the Andr
   (`threert://github.com/owner/repo`) or with **Add from GitHub** ([docs/PROJECTS.md](../docs/PROJECTS.md)). The
   Meshy Land titles that the Android catalog checked (`android/catalog`, with their module plans) show only when
   **Settings › Meshy Land games** is on (off by default).
+- **Projects on this Mac.** **New project** (⌘N) makes a folder with a small ray traced scene, and **Open project** (⌘O)
+  takes one that has a `threert.json`. Both play it from the folder and start it again on every save
+  ([below](#projects-on-this-mac)).
 - **Player.** 960 × 540 stage scaled to the window, keyboard and mouse with pointer lock (click to look, Esc to
   release), game controllers for Meshy Land titles, Restart (⌘R), Back (⌘[).
 - **Ray tracing.** [docs/RAY-TRACING-SWITCH.md](../docs/RAY-TRACING-SWITCH.md), in
@@ -54,7 +57,8 @@ cd macos && xcodebuild -project ThreeRT.xcodeproj -scheme ThreeRT -configuration
 
 | Variable | |
 | --- | --- |
-| `THREERT_OPEN` | A title (`lockdown`) or a project (`github.com/threert/EdinburghRT`, downloaded if needed) |
+| `THREERT_OPEN` | A title (`lockdown`), a project (`github.com/threert/EdinburghRT`, downloaded if needed) or a folder with one (`/path/to/project`) |
+| `THREERT_NEW` | A folder to make a new project in, which is then played |
 | `THREERT_DRIVE` | `[[ms, event], …]` from the first frame: page events (`key`, `touch`, `motion`, `pointerLock`, …), `{"type":"rayTracing","enabled":false}` (the switch), `{"type":"back"}`, `{"type":"open","id":"…"}`, `{"type":"settings"}`, `{"type":"click","x":…,"y":…,"window":"…"}` (a click in window points, negative from the right), `{"type":"fail","message":"…"}` (the page fails, as for the lock), `{"type":"report","enabled":…,"available":…,"reason":"hardware"}` (a ray tracing report as the page's), `{"type":"compatibilityReport"}` (opens the [compatibility report](../docs/DIAGNOSTICS.md); `"shown":false` closes it) |
 | `THREERT_STATE` | A JSON file written every second: screen, stage, presented, drawn, failure, ray tracing (`ray`: the switch's case, `rayNotice`, `rayReason`, `gpu`), window numbers by title, package sizes, bytes over the network, the compatibility report (`report`) |
 | `THREERT_RAY_STATE` | Holds the switch in one case for screenshots: `on`, `off`, `switching-on`, `switching-off`, `no-hardware`, `locked-on`, `waiting-on`, `waiting-off`, with `+notice` or `+explainer` |
@@ -69,6 +73,26 @@ the app (⌘T) need a real keystroke (System Events) with the app in front: a te
 Launch with `open -n macos/build/ThreeRT.app --env …` rather than from an agent's shell: a child of a background
 shell runs at background priority, with throttled I/O and GPU time. Capture the window with
 `screencapture -x -l<window number from THREERT_STATE>`.
+
+## Projects on this Mac
+
+[Local.swift](ThreeRT/Local.swift) keeps the folders a person opened and plays one of them at a time. The app carries the
+part of [`threert`](../cli/README.md) that makes a project (`init`) and serves one (`serve`), with esbuild and the addons of
+three.js, in `Contents/Resources/tools` ([tools/project-tools.ts](../tools/project-tools.ts) stages it from this
+repository: the client and the command line build a project with the same code). That is about 6 MB of the download.
+
+- **Node.js** runs it. The app downloads the version of [cli/node.json](../cli/node.json) from nodejs.org when a project is
+  first made or opened (28 MB), checks its SHA-256 and keeps it in `~/Library/Application Support/ThreeRT/tools`. Whoever
+  only plays never needs it. To move to another version, change its three fields.
+- **Playing.** `threert serve` builds the package of the project ([docs/PROJECTS.md](../docs/PROJECTS.md)) in a temporary
+  folder, serves it on a port of the loopback interface and prints a line when it is ready or does not build. The player
+  opens it as it opens a downloaded package, under the same restrictions: a project that plays here finds its files as it
+  will when it is published. The server ends with its standard input, so it cannot outlive the app.
+- **A save** of the code, the page, an asset or `threert.json` opens the game again. A build error is shown over the game,
+  which goes on as it was.
+- **A project of Vite** is built by its own Vite and needs its `node_modules`. This runs the project's build code, like
+  `npm run build`: open only folders you trust.
+- A project of ThreeRT 0.5 (`threert.config.json`, `@threert/scene`) does not play in this version, and the app says so.
 
 ## Preview a trusted local package
 

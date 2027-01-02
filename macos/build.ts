@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import sharp from "sharp";
 import { nativeThree } from "../android/tools/three-plugin.ts";
 import { appIcon } from "../brand/draw.ts";
+import { stageProjectTools } from "../tools/project-tools.ts";
 
 const here = import.meta.dirname;
 const root = resolve(here, "..");
@@ -55,6 +56,8 @@ if (!flag("--skip-js")) {
 }
 
 run("node", [join(root, "tools/check-package-compat.ts"), join(page, "three-hybrid.js")]);
+// What the client runs for a project in a folder (Local.swift).
+await stageProjectTools(join(out, "tools"), "darwin-arm64");
 
 // 2. The native page: a static library for Apple silicon.
 const lib = join(out, "lib");
@@ -110,6 +113,7 @@ const entitlements = join(here, "ThreeRT/ThreeRT.entitlements");
 const sparkle = join(app, "Contents/Frameworks/Sparkle.framework");
 // Inside out: Sparkle's helpers keep their own entitlements, then the framework, then the app.
 for (const [f, extra] of [
+  [join(app, "Contents/Resources/tools/node_modules/@esbuild/darwin-arm64/bin/esbuild"), []],
   [join(sparkle, "Versions/B/XPCServices/Installer.xpc"), []],
   [join(sparkle, "Versions/B/XPCServices/Downloader.xpc"), ["--preserve-metadata=entitlements"]],
   [join(sparkle, "Versions/B/Autoupdate"), []],

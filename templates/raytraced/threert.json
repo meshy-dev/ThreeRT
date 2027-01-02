@@ -15,6 +15,7 @@
   },
   "resolution": 720,
   "input": {
-    "touch": { "needs": ["input.touch"], "controls": "direct" }
+    "touch": { "needs": ["input.touch"], "controls": "direct" },
+    "keyboard": { "needs": ["input.pointer"] }
   }
 }

@@ -172,6 +172,7 @@ build, catalog and download commands.
 | `threert check [--host H]` | `threert.json`, and which hosts it fits ([docs/HOSTS.md](../docs/HOSTS.md)) |
 | `threert bundle` | Only the script and files, staged in `.threert/bundle` |
 | `threert package [--out D]` | The package ThreeRT for macOS, Windows and iPhone downloads to play the project from GitHub: `.threert/package` ([docs/PROJECTS.md](../docs/PROJECTS.md)) |
+| `threert serve` | What ThreeRT for macOS runs for a project that is opened in it ([macos/README.md](../macos/README.md#projects-on-this-mac)): its package on a free port of `127.0.0.1`, built again on every save. It prints a JSON line when the package is ready or does not build, and ends with its standard input |
 | `threert doctor` | Checks the tools for each platform |
 
 Options: `--project <dir>` (default: the current folder), `--release`, `--device <adb serial | simulator UDID or name>`,
@@ -214,6 +215,8 @@ package. `threert package` builds that package (`index.html`, one `game.js` modu
 its address, and the project opens from `threert://github.com/<owner>/<repo>`. `renderer: "hybrid"` turns on
 ThreeRT's hardware ray tracing where the GPU has it. The fields and the publishing rules are in
 [docs/PROJECTS.md](../docs/PROJECTS.md); [EdinburghRT](https://github.com/threert/EdinburghRT) is a complete example.
+
+While you work on it, **Open project** in ThreeRT for macOS plays the project from its folder, again after every save.
 
 ## What the game can use
 

@@ -185,12 +185,15 @@ final class Resources {
     static var ownGame: Bool { server != nil || !Blobs.carried.isEmpty }
 
     let scope: Scope
+    private let server: URL?
     /// "host/path" → sha256.
     private var pins: [String: String] = [:]
     private var tasks: [Int: URLSessionTask] = [:]
 
-    init(scope: Scope, pins: [URL: String]) {
+    /// `server`: who has the files of this page alone (Launch.server).
+    init(scope: Scope, pins: [URL: String], server: URL? = nil) {
         self.scope = scope
+        self.server = server ?? Resources.server
         for (url, sha) in pins { self.pins[Resources.key(url)] = sha }
     }
 
@@ -237,7 +240,7 @@ final class Resources {
                 answer(["type": "net", "id": id, "url": from == url ? http?.url?.absoluteString ?? text : text, "status": http?.statusCode ?? 200, "mime": type], data)
             }
         }
-        if let server = Resources.server, var at = URLComponents(url: url, resolvingAgainstBaseURL: true) {
+        if let server, var at = URLComponents(url: url, resolvingAgainstBaseURL: true) {
             (at.scheme, at.host, at.port) = (server.scheme, server.host, server.port)
             guard let there = at.url else { return answer(["type": "net", "id": id, "error": "Invalid address \(text)"], nil) }
             return load(URLRequest(url: there, cachePolicy: .reloadIgnoringLocalCacheData), from: there)

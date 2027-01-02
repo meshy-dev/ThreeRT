@@ -11,7 +11,7 @@ import { createServer, type Server } from "node:http";
 import { createHash } from "node:crypto";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, statSync, watch as watchFiles, writeFileSync, mkdirSync, createReadStream, type FSWatcher } from "node:fs";
-import { join, resolve, relative } from "node:path";
+import { basename, dirname, join, resolve, relative } from "node:path";
 import { REPO, watch } from "./bundle.ts";
 import { shellConfig, type AppManifest } from "./manifest.ts";
 import { beyond, excluded, watchPackage, type Built } from "./package.ts";
@@ -81,6 +81,47 @@ export function serve(site: Site, port: number): Promise<Server> {
   });
 }
 
+/** Hears of every save of one file, also of an editor that puts a new file in its place. */
+export function watchFile(file: string, saved: () => void): FSWatcher {
+  return watchFiles(dirname(file), (_event, name) => { if (name === basename(file)) saved(); });
+}
+
+/**
+ * Builds the game into `site`, again at every change to its code, and follows its other files. `changed` hears when the
+ * game can be started (again) and why, or what is wrong with the build; the site then still has the last good one. Returns
+ * what ends it.
+ */
+export async function follow(site: Site, m: AppManifest, paged: boolean, changed: (why: string, error?: string) => void): Promise<() => Promise<void>> {
+  const { project, out } = site;
+  let timer: NodeJS.Timeout | undefined, builds = false;
+  const ready = (why: string) => {
+    clearTimeout(timer);
+    // A build that failed leaves no script to start with. The game that runs goes on.
+    if (builds) timer = setTimeout(() => changed(why), 120);
+  };
+  const assets = new Map<string, FSWatcher>();
+  const folders = () => {
+    for (const { from } of site.folders) if (!assets.has(from)) assets.set(from, watchFiles(from, { recursive: true }, (_e, name) => {
+      if (name && !String(name).split(/[\\/]/).some(p => p.startsWith("."))) ready(`${relative(project, from)}/${name} changed`);
+    }));
+  };
+  folders();
+  const built = (error?: string, build?: Built) => {
+    builds = !error;
+    if (build) { Object.assign(site, build); folders(); }
+    if (error) { clearTimeout(timer); changed("Code changed", error); } else ready("Code changed");
+  };
+  const ctx = await (paged ? watchPackage(project, m, out, built) : watch(project, m, out, built));
+  // (A build that fails has said so above.)
+  const page = paged && m.html ? watchFile(resolve(project, m.html), () => { ctx.rebuild().catch(() => {}); }) : undefined;
+  return async () => {
+    clearTimeout(timer);
+    for (const watcher of assets.values()) watcher.close();
+    page?.close();
+    await ctx.dispose();
+  };
+}
+
 /** What the installed development shell was built from. */
 function shellStamp(project: string, m: AppManifest, platform: string, paged: boolean) {
   // A package's player is in the app, and so is three.js, with ray tracing or without.
@@ -113,44 +154,22 @@ export async function dev(project: string, m: AppManifest, target: Target, opts:
   console.log(`Serving ${relative(process.cwd(), project) || "."} at http://127.0.0.1:${opts.port}`);
   const logs = target.logs(id);
 
-  let timer: NodeJS.Timeout | undefined, launches = 0, builds = false;
-  const reload = (why: string) => {
-    clearTimeout(timer);
-    // A build that failed leaves no script to start with. The game that runs goes on.
-    if (!builds) return;
-    timer = setTimeout(() => {
-      console.log(launches++ ? `\n${why}: reloading ${m.name}` : `Starting ${m.name}`);
-      try { target.launch(id, m, project, url); } catch (e) { console.error(`  could not launch: ${(e as Error).message}`); }
-    }, 120);
-  };
-  const assets = new Map<string, FSWatcher>();
-  const follow = () => {
-    for (const { from } of site.folders) if (!assets.has(from)) assets.set(from, watchFiles(from, { recursive: true }, (_e, name) => {
-      if (name && !String(name).split(/[\\/]/).some(p => p.startsWith("."))) reload(`${relative(project, from)}/${name} changed`);
-    }));
-  };
-  follow();
-  const built = (error?: string, build?: Built) => {
-    builds = !error;
-    if (error) console.error(`\nThe game does not build:\n${error}\n(waiting for the next save)`);
-    if (build) { Object.assign(site, build); follow(); }
-    reload("Code changed");
-  };
-  const ctx = await (paged ? watchPackage(project, m, out, built) : watch(project, m, out, built));
-  // (A build that fails has said so above.)
-  const page = paged && m.html ? watchFiles(resolve(project, m.html), () => { ctx.rebuild().catch(() => {}); }) : undefined;
-  const manifest = watchFiles(join(project, "threert.json"), () =>
+  let launches = 0;
+  const stop = await follow(site, m, paged, (why, error) => {
+    if (error) return console.error(`\nThe game does not build:\n${error}\n(waiting for the next save)`);
+    console.log(launches++ ? `\n${why}: reloading ${m.name}` : `Starting ${m.name}`);
+    try { target.launch(id, m, project, url); } catch (e) { console.error(`  could not launch: ${(e as Error).message}`); }
+  });
+  const manifest = watchFile(join(project, "threert.json"), () =>
     console.log("\nthreert.json changed. Restart threert dev to rebuild the app with it."));
 
   console.log("Save a file to reload. Ctrl+C stops.");
   await new Promise<void>(done => process.once("SIGINT", () => done()));
-  clearTimeout(timer);
-  for (const watcher of assets.values()) watcher.close();
-  page?.close(); manifest.close();
+  manifest.close();
   logs?.kill();
   target.stopLogs();
   try { target.unforward(id, opts.port); } catch { /* the device went away */ }
-  await ctx.dispose();
+  await stop();
   server.close();
   process.exit(0);
 }

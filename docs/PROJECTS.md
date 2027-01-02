@@ -13,6 +13,15 @@ threert://github.com/<owner>/<repo>
 Open that link (or paste the repository address into **Add from GitHub** in the app) to add a project. A web page can
 offer the same link as an "Open in ThreeRT" button next to its browser version.
 
+## Work on one in ThreeRT for macOS
+
+**New project** (⌘N) makes a folder with a small ray traced scene to start from. **Open project** (⌘O) takes any folder with
+a `threert.json`, whether it is on GitHub or not. The app builds the package from the folder and plays it, and starts it
+again whenever you or a coding agent save a file. A build error shows with its file and line. The first time, the app downloads Node.js, which
+builds projects. Nothing has to be published for this: `package` can wait until the project is ready for others.
+
+From a terminal, [`threert init`](../cli/README.md) makes the same project.
+
 ## threert.json
 
 The same file configures [`threert` app builds](../cli/README.md). The fields the clients read:
