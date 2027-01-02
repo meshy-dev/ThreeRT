@@ -31,3 +31,20 @@ function mute(object: THREE.Object3D, proto: THREE.Object3D) {
   }
   return () => { for (const reset of restore) reset(); };
 }
+
+/** Leaves out the walk through the scene for its matrices with which Three starts a render, if they are up to date. That
+ * walk comes before all callbacks of the application, and whatever those render places the scene as ever. The result takes
+ * it back where there was no render. */
+export function skipPlacing(scene: THREE.Scene) {
+  const own = Object.getOwnPropertyDescriptor(scene, "updateMatrixWorld");
+  if (!scene.matrixWorldAutoUpdate || own?.configurable === false) return;
+  let waits = true;
+  const restore = () => {
+    if (!waits) return;
+    waits = false;
+    if (own) Object.defineProperty(scene, "updateMatrixWorld", own);
+    else Reflect.deleteProperty(scene, "updateMatrixWorld");
+  };
+  Object.defineProperty(scene, "updateMatrixWorld", { value: restore, configurable: true });
+  return restore;
+}

@@ -43,7 +43,7 @@ import { EmitterFeedback, supportsEmitterFeedback } from "./passes/reflections/e
 import type { HybridInspector } from "./tables/diagnostics.ts";
 import { displaySurface, fitsSurface, normalTarget, surfaceLayout, type NormalTarget, type SurfaceLayout } from "./passes/surfaces/gbuffer.ts";
 import { NormalMaterials, SurfaceContext } from "./passes/surfaces/prepass.ts";
-import { mutePrepassCallbacks } from "./scene/callbacks.ts";
+import { mutePrepassCallbacks, skipPlacing } from "./scene/callbacks.ts";
 import { steadyVelocity } from "./passes/surfaces/steady.ts";
 import { RayChunks } from "./tables/rays/chunks.ts";
 import { MAX_INSTANCES } from "./passes/prepare/crowds.ts";
@@ -1358,6 +1358,8 @@ export class VisibilityPass {
     const target = renderer.getRenderTarget();
     const isolate = this.meshes.batched && target && !renderer.getMRT();
     const enabled = renderer.shadowMap.enabled, { backgroundNode } = scene;
+    // SceneDraws.collect() has placed the scene, and the rays and the G-buffer show it there. A compile has not.
+    const restore = view.collect ? undefined : skipPlacing(scene);
     try {
       if (stats.lights) renderer.shadowMap.enabled = true;
       const variant = view.variant ?? this.current!.variant;
@@ -1378,6 +1380,7 @@ export class VisibilityPass {
     } finally {
       // The shaders of a compile are built later, as if it still drew.
       this.lighting.state.drawing = !!view.collect;
+      restore?.();
       scene.backgroundNode = backgroundNode;
       if (isolate) renderer.setMRT(null);
       renderer.contextNode = original;
