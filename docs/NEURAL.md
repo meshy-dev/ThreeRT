@@ -21,10 +21,41 @@ One command does the left side. One call is the right side, and it is the same i
 | A product, a character, a room, a configurator, a title screen: one scene, looked at from a range of places | An open world, scenes that users upload, things that come and go |
 | Light and things that move within limits which a few numbers describe | More than a handful of independent changes: every one needs more views |
 | Materials that three.js cannot light in real time: translucent, hairy, lit from around a corner | A scene whose look three.js gets right already: then only the cost is left |
+| Light or things that move while one looks | Nothing moves but the camera: [bake it](#why-not-bake-the-light) |
 
 **Every scene needs its own network.** A network that was only taught the still life makes another scene worse than three.js
 does alone: the numbers are [below](#how-many-views-how-long). The tools, the file format and the call in the application are
 what scenes have in common.
+
+## Why not bake the light?
+
+If nothing moves, bake it: a light map is sharper, costs next to nothing to draw and needs no training.
+
+A light map keeps the light of **one** moment. The network has learned how the light changes, so that the sun, the bear and
+the camera may move while the application runs.
+
+![The still life three times over: baked light, neural shading, path tracer. In the first row all three agree. In the next two the sun has moved and the bear has turned, and the baked light is still the old one.](images/neural-baked.jpg)
+
+The left column is better than any real light map. It is the path tracer's own light of the first row, kept on every surface.
+
+| Against the path tracer, PSNR | Baked light | Neural shading |
+| --- | --- | --- |
+| The moment that was baked | 53.3 dB | 33.9 dB |
+| The sun has moved, the bear has turned | 15.7 dB | 30.4 dB |
+| Both have gone further | 11.3 dB | 33.4 dB |
+
+What that comes from:
+
+| | Light maps | Neural shading |
+| --- | --- | --- |
+| What is stored | The light, for one arrangement of things | How the light follows from what three.js draws, for a range of arrangements |
+| The sun moves, or the bear turns | Old light and old shadows stay until somebody bakes again | Right in the next frame |
+| Each frame costs | A texture read | 12 to 14 ms of the Neural Engine, or part of the GPU |
+| Made in | One bake | `examples/jade`: 26 minutes. The still life: about 7 hours on one computer |
+
+Many bakes do not add up to it. The sun's direction, its height and the bear's turn in ten steps each are 1,000 sets of light
+maps, and a shadow between two steps is still in the wrong place. The network's file has 12 MB for all of them. Light maps with
+a live sun on top move the sun's own shadow, but the light that it throws from wall to wall and through the fur stays baked.
 
 ## 1. Say what can be seen
 
