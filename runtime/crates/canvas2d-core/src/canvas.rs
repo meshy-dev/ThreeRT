@@ -1,5 +1,5 @@
 //! A 2D canvas: `CanvasRenderingContext2D`'s state and drawing, by Skia into pixels in memory.
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use skia_safe::{
@@ -14,6 +14,8 @@ use crate::filter::{self, color4f, Filter};
 use crate::fonts::{self, Font, ParsedFont};
 use crate::path::{finite, rect};
 pub use crate::path::{Mat, Path, IDENTITY};
+use crate::sheet::Sheet;
+pub use crate::sheet::Source;
 use crate::text::{self, Line, Setting};
 
 /// Pixels that do not change: a decoded picture, or a canvas's as they were when it was taken. (A canvas's are only
@@ -294,7 +296,7 @@ pub struct Canvas {
     /// Its pixels may have changed since this was last cleared.
     pub dirty: bool,
     /// None: no pixels (an empty size, or one that cannot be allocated), and nothing is drawn.
-    surface: Option<skia_safe::Surface>,
+    sheet: Option<Sheet>,
 }
 
 /// The largest canvas a browser allows, by side and by area.
@@ -312,26 +314,38 @@ impl Canvas {
         let fits = width > 0 && height > 0 && width <= MAX_SIDE && height <= MAX_SIDE && width as u64 * height as u64 <= MAX_AREA;
         // (How strongly text is drawn: a browser's contrast and gamma.)
         let props = SurfaceProps::new_with_text_properties(SurfacePropsFlags::empty(), PixelGeometry::Unknown, 1.0, 2.2);
-        let mut surface = fits.then(|| surfaces::raster(&premultiplied(width, height), width as usize * 4, Some(&props))).flatten();
-        if let Some(s) = &mut surface {
+        let surface = fits.then(|| surfaces::raster(&premultiplied(width, height), width as usize * 4, Some(&props))).flatten();
+        let sheet = surface.map(|mut s| {
             // (Kept below everything the page saves: `reset` goes back to it.)
             s.canvas().save();
-        }
-        Canvas { state: State::default(), stack: Vec::new(), path: Path::default(), dirty: false, surface }
+            Sheet::new(s)
+        });
+        Canvas { state: State::default(), stack: Vec::new(), path: Path::default(), dirty: false, sheet }
     }
 
     /// Premultiplied RGBA8, rows from the top, without gaps; empty when the canvas has no pixels.
     pub fn pixels(&self) -> &[u8] {
-        let Some(mut surface) = self.surface.clone() else { return &[] };
+        let Some(mut surface) = self.sheet.as_ref().map(Sheet::seen) else { return &[] };
         let Some(bytes) = surface.peek_pixels().and_then(|p| p.bytes()) else { return &[] };
         // SAFETY: the pixels are the surface's, which `self` holds as well as this second reference to it. They are
-        // written or moved only by drawing, which takes `self` mutably.
+        // written or moved only by drawing, which takes `self` mutably, and all of that is done (`Sheet::seen`).
         unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) }
     }
 
     /// The canvas as it is now.
     pub fn image(&self) -> Option<Image> {
-        Some(self.surface.clone()?.image_snapshot())
+        Some(self.sheet.as_ref()?.seen().image_snapshot())
+    }
+
+    /// The canvas to draw another from, in its turn.
+    pub fn source(&self) -> Option<Source> {
+        self.sheet.clone().map(Source::Canvas)
+    }
+
+    fn step(&self, step: impl FnOnce(&skia_safe::Canvas) + 'static) {
+        if let Some(sheet) = &self.sheet {
+            sheet.draw(step);
+        }
     }
 
     /// Back to a new canvas's state, cleared.
@@ -340,27 +354,26 @@ impl Canvas {
         self.stack.clear();
         self.path.clear();
         self.dirty = true;
-        if let Some(s) = &mut self.surface {
-            let c = s.canvas();
+        self.step(|c| {
             c.restore_to_count(1);
             c.save();
             c.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-        }
+        });
     }
 
     pub fn save(&mut self) {
         self.stack.push(self.state.clone());
-        if let Some(s) = &mut self.surface {
-            s.canvas().save();
-        }
+        self.step(|c| {
+            c.save();
+        });
     }
 
     pub fn restore(&mut self) {
         if let Some(state) = self.stack.pop() {
             self.state = state;
-            if let Some(s) = &mut self.surface {
-                s.canvas().restore();
-            }
+            self.step(|c| {
+                c.restore();
+            });
         }
     }
 
@@ -413,22 +426,22 @@ impl Canvas {
     /// The one way everything is drawn: its shadow, then `shape` itself, each put on the canvas by the blend mode.
     /// Straight on it, or, where a filter, the shadow or the blend mode reaches past the shape, by way of a layer.
     /// `bounds`: the shape's box, in the units it is drawn in, without what a stroke adds.
-    fn draw(&mut self, mut paint: skia_safe::Paint, bounds: impl FnOnce() -> Rect, shape: impl Fn(&skia_safe::Canvas, &skia_safe::Paint)) {
+    fn draw(&mut self, mut paint: skia_safe::Paint, bounds: impl FnOnce() -> Rect, shape: impl Fn(&skia_safe::Canvas, &skia_safe::Paint) + 'static) {
         let s = &self.state;
-        let Some(surface) = &mut self.surface else { return };
-        if s.ctm.invert().is_none() {
+        if self.sheet.is_none() || s.ctm.invert().is_none() {
             return;
         }
-        self.dirty = true;
-        let ctm = s.ctm.skia();
-        let canvas = surface.canvas();
-        let shadow = s.blend != BlendMode::Src && s.shadow_color[3] > 0.0 && (s.shadow_blur > 0.0 || s.shadow_x != 0.0 || s.shadow_y != 0.0);
-        let everywhere = reaches_everywhere(s.blend);
+        let (blend, ctm) = (s.blend, s.ctm.skia());
+        let shadow = blend != BlendMode::Src && s.shadow_color[3] > 0.0 && (s.shadow_blur > 0.0 || s.shadow_x != 0.0 || s.shadow_y != 0.0);
+        let everywhere = reaches_everywhere(blend);
         let straight = !everywhere && s.filter.is_empty();
         if straight && !shadow {
-            paint.set_blend_mode(s.blend);
-            canvas.set_matrix(&M44::from(&ctm));
-            shape(canvas, &paint);
+            paint.set_blend_mode(blend);
+            self.step(move |canvas| {
+                canvas.set_matrix(&M44::from(&ctm));
+                shape(canvas, &paint);
+            });
+            self.dirty = true;
             return;
         }
         let mut around = bounds();
@@ -438,9 +451,9 @@ impl Canvas {
         }
         let mut around = ctm.map_rect(around).0;
         around.outset((1.0, 1.0));
-        let through = |paint: &skia_safe::Paint, effect| {
+        let through = move |canvas: &skia_safe::Canvas, paint: &skia_safe::Paint, effect, shape: &dyn Fn(&skia_safe::Canvas, &skia_safe::Paint)| {
             let mut layer = skia_safe::Paint::default();
-            layer.set_blend_mode(s.blend).set_image_filter(effect);
+            layer.set_blend_mode(blend).set_image_filter(effect);
             // (Opened in canvas pixels: neither a shadow's offset and blur nor a filter's turn with the transform.)
             canvas.save();
             canvas.reset_matrix();
@@ -451,7 +464,7 @@ impl Canvas {
             canvas.restore();
             canvas.restore();
         };
-        if shadow {
+        let shadow = shadow.then(|| {
             let blur = (s.shadow_blur / 2.0) as f32;
             // (In the shadow's colour from the start: how strongly text is drawn depends on it.)
             let mut shade = paint.clone();
@@ -459,15 +472,22 @@ impl Canvas {
                 let [r, g, b, _] = s.shadow_color;
                 shade.set_color4f(color4f([r, g, b, paint.color4f().a as f64]), None);
             }
-            through(&shade, image_filters::drop_shadow_only((s.shadow_x as f32, s.shadow_y as f32), (blur, blur), color4f(s.shadow_color), None, filter::chain(&s.filter), None));
-        }
-        if straight {
-            paint.set_blend_mode(s.blend);
-            canvas.set_matrix(&M44::from(&ctm));
-            shape(canvas, &paint);
-        } else {
-            through(&paint, filter::chain(&s.filter));
-        }
+            (shade, image_filters::drop_shadow_only((s.shadow_x as f32, s.shadow_y as f32), (blur, blur), color4f(s.shadow_color), None, filter::chain(&s.filter), None))
+        });
+        let effect = filter::chain(&s.filter);
+        self.step(move |canvas| {
+            if let Some((shade, effect)) = shadow {
+                through(canvas, &shade, effect, &shape);
+            }
+            if straight {
+                paint.set_blend_mode(blend);
+                canvas.set_matrix(&M44::from(&ctm));
+                shape(canvas, &paint);
+            } else {
+                through(canvas, &paint, effect, &shape);
+            }
+        });
+        self.dirty = true;
     }
 
     /// A `Path2D`, or the current path (which is in canvas pixels), in the units of the transform.
@@ -481,7 +501,8 @@ impl Canvas {
 
     fn draw_path(&mut self, path: Option<skia_safe::Path>, use_: Use2) {
         if let Some(path) = path {
-            self.draw(self.paint(use_), || *path.bounds(), |c, p| {
+            let bounds = *path.bounds();
+            self.draw(self.paint(use_), || bounds, move |c, p| {
                 c.draw_path(&path, p);
             });
         }
@@ -500,11 +521,10 @@ impl Canvas {
             Some(p) => p.skia(evenodd).make_transform(&self.state.ctm.skia()),
             None => self.path.skia(evenodd),
         };
-        if let Some(s) = &mut self.surface {
-            let c = s.canvas();
+        self.step(move |c| {
             c.reset_matrix();
             c.clip_path(&path, None, true);
-        }
+        });
     }
 
     /// (x, y) in canvas pixels, whatever the transform.
@@ -523,7 +543,7 @@ impl Canvas {
     pub fn fill_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
         if finite(&[x, y, w, h]) && w != 0.0 && h != 0.0 {
             let r = rect(x, y, w, h);
-            self.draw(self.paint(Use2::Fill), || r, |c, p| {
+            self.draw(self.paint(Use2::Fill), || r, move |c, p| {
                 c.draw_rect(r, p);
             });
         }
@@ -548,21 +568,21 @@ impl Canvas {
         if !finite(&[x, y, w, h]) || self.state.ctm.invert().is_none() {
             return;
         }
-        if let Some(s) = &mut self.surface {
+        let ctm = self.state.ctm.skia();
+        self.step(move |c| {
             let mut p = skia_safe::Paint::default();
             // (To whole pixels: the default paint does not smooth edges, and browsers do not here.)
             p.set_blend_mode(BlendMode::Clear);
-            let c = s.canvas();
-            c.set_matrix(&M44::from(&self.state.ctm.skia()));
+            c.set_matrix(&M44::from(&ctm));
             c.draw_rect(rect(x, y, w, h), &p);
-            self.dirty = true;
-        }
+        });
+        self.dirty |= self.sheet.is_some();
     }
 
     /// `text` (UTF-16) at (x, y), filled or stroked, under the state's font, alignment and baseline; pressed together
     /// where it is wider than `max_width`.
     pub fn draw_text(&mut self, text: &[u16], x: f64, y: f64, max_width: Option<f64>, use_: Use2) {
-        if !finite(&[x, y]) || text.is_empty() || max_width.is_some_and(|m| !(m > 0.0 && m.is_finite())) || self.surface.is_none() {
+        if !finite(&[x, y]) || text.is_empty() || max_width.is_some_and(|m| !(m > 0.0 && m.is_finite())) || self.sheet.is_none() {
             return;
         }
         let s = &self.state;
@@ -575,11 +595,13 @@ impl Canvas {
         if k < 1.0 {
             self.state.ctm = saved.times(&Mat { a: k, ..IDENTITY });
         }
-        self.draw(self.paint(use_), || line.ink().unwrap_or_default().with_offset(at), |c, p| {
-            for run in &line.runs {
+        let ink = line.ink().unwrap_or_default();
+        let Line { runs, dots, .. } = line;
+        self.draw(self.paint(use_), || ink.with_offset(at), move |c, p| {
+            for run in &runs {
                 c.draw_glyphs_at(&run.glyphs, &run.at[..], at, &run.font, p);
             }
-            if let Some(dots) = &line.dots {
+            if let Some(dots) = &dots {
                 c.draw_path(&dots.with_offset(at), p);
             }
         });
@@ -616,12 +638,14 @@ impl Canvas {
     /// reaches outside the image is cut to it, and the destination shrinks with it (the specification's rule); nothing
     /// is drawn of one that lies outside.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_image(&mut self, image: &Image, sx: f64, sy: f64, sw: f64, sh: f64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    pub fn draw_image(&mut self, image: impl Into<Source>, sx: f64, sy: f64, sw: f64, sh: f64, dx: f64, dy: f64, dw: f64, dh: f64) {
         if !finite(&[sx, sy, sw, sh, dx, dy, dw, dh]) || !(sw > 0.0 && sh > 0.0) {
             return;
         }
+        let image = image.into();
+        let (wide, high) = image.size();
         let cut = |at: f64, size: f64, whole: i32| (at.max(0.0), (at + size).min(whole as f64));
-        let ((x0, x1), (y0, y1)) = (cut(sx, sw, image.width()), cut(sy, sh, image.height()));
+        let ((x0, x1), (y0, y1)) = (cut(sx, sw, wide), cut(sy, sh, high));
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -631,7 +655,10 @@ impl Canvas {
         let mut p = skia_safe::Paint::default();
         p.set_anti_alias(true).set_alpha_f(self.state.alpha as f32);
         let sampling = self.sampling((kx, ky));
-        self.draw(p, || to, |c, p| {
+        // (Taken once: a canvas that is drawn on itself with a shadow is not drawn from what it has become.)
+        let pixels = OnceCell::new();
+        self.draw(p, || to, move |c, p| {
+            let image = pixels.get_or_init(|| image.now());
             c.draw_image_rect_with_sampling_options(image, Some((&from, SrcRectConstraint::Fast)), to, sampling, p);
         });
     }
@@ -642,7 +669,7 @@ impl Canvas {
         let out = &mut out[..sw * sh * 4];
         out.fill(0);
         let far = |v: i64| v.clamp(-(1 << 30), 1 << 30) as i32;
-        if let Some(mut s) = self.surface.clone().filter(|_| !out.is_empty()) {
+        if let Some(mut s) = self.sheet.as_ref().filter(|_| !out.is_empty()).map(Sheet::seen) {
             s.read_pixels(&unpremultiplied(sw, sh), out, sw * 4, (far(sx), far(sy)));
         }
     }
@@ -653,8 +680,9 @@ impl Canvas {
         let (x0, y0) = (dirty.0.clamp(0, sw as i64), dirty.1.clamp(0, sh as i64));
         let (x1, y1) = (dirty.2.clamp(x0, sw as i64), dirty.3.clamp(y0, sh as i64));
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        let Some(s) = self.surface.as_mut().filter(|_| w > 0 && h > 0 && src.len() >= sw * sh * 4) else { return };
+        let Some(sheet) = self.sheet.as_ref().filter(|_| w > 0 && h > 0 && src.len() >= sw * sh * 4) else { return };
         let far = |v: i64| v.clamp(-(1 << 30), 1 << 30) as i32;
-        self.dirty |= s.canvas().write_pixels(&unpremultiplied(w, h), &src[(y0 as usize * sw + x0 as usize) * 4..], sw * 4, (far(dx + x0), far(dy + y0)));
+        // (At once: to leave it to the other thread the pixels would have to be copied.)
+        self.dirty |= sheet.seen().canvas().write_pixels(&unpremultiplied(w, h), &src[(y0 as usize * sw + x0 as usize) * 4..], sw * 4, (far(dx + x0), far(dy + y0)));
     }
 }

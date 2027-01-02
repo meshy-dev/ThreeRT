@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::canvas::{image_from_premul, image_pixels, Canvas, Gradient, Image, Path, Pattern};
+use crate::canvas::{Source, image_from_premul, image_pixels, Canvas, Gradient, Image, Path, Pattern};
 use crate::{codec, Bitmap};
 
 pub struct Surface {
@@ -225,6 +225,17 @@ pub fn snapshot(id: u32) -> Option<Image> {
         match &surface.canvas {
             Some(canvas) => canvas.image(),
             None => surface.held().cloned(),
+        }
+    })
+}
+
+/// What a bitmap is drawn from: a canvas as it is when the drawing's turn has come.
+pub fn source(id: u32) -> Option<Source> {
+    SURFACES.with_borrow(|s| {
+        let surface = s.get(&id)?;
+        match &surface.canvas {
+            Some(canvas) => canvas.source(),
+            None => surface.held().map(Source::from),
         }
     })
 }

@@ -15,6 +15,7 @@ pub mod textblock;
 
 mod bitfont;
 mod path;
+mod sheet;
 mod text;
 
 pub use codec::Decoded;

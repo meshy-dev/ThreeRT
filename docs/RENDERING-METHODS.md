@@ -77,7 +77,9 @@ webgpu/                        threert-webgpu        WebGPU (`navigator.gpu`) ov
 - **One Canvas 2D rasterizer.** `threert-canvas2d-core` rasterizes, decodes images and lays out text
   and has no script engine in it. **Skia** draws, on the CPU, on every system: it is what the browsers
   three.js games are written in draw a canvas with, so the same calls give the same pixels
-  (`tests/pictures.rs` holds it to a browser's, drawing by drawing). `harfrust`, HarfBuzz's port to
+  (`tests/pictures.rs` holds it to a browser's, drawing by drawing). All canvases are drawn on one thread of their
+  own, in the order of the page's calls (`sheet.rs`): a call returns at once, and only what looks at a canvas's pixels
+  waits for them. `harfrust`, HarfBuzz's port to
   Rust, shapes the text, and the system's font manager answers for its fonts, through Skia. Two bind it
   to an engine: `threert-canvas2d` is the runtime's `__native.c2d` for JavaScriptCore, and `renderer/src/canvas2d.rs` runs the command lists of the path tracer's
   script host (QuickJS or JavaScriptCore) and draws the play window's HUD. The path tracer links the
