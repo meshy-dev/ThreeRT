@@ -509,7 +509,7 @@ fn split_writes(bytes: &[u8], mut ops: &[WriteOp], limit: u64, mut encode: impl 
 
 /// Encode explicit `(staging, ops)` writes into `enc` as copies from mapped staging memory
 /// without clearing the caller's slices.
-pub(crate) fn encode_writes_slice(
+fn encode_writes_slice(
     slab: &Slab,
     writes: &mut Writes,
     stats: &mut Stats,

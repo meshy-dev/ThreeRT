@@ -7,7 +7,7 @@ use crate::canvas::{Blitter, Canvas};
 use crate::res::Change;
 use crate::timing::{Timer, ViewScope};
 use crate::{
-    Gpu, State, Stats, SubmitMode, cmd, encode_writes_device, encode_writes_slice, flush_inline,
+    Gpu, State, Stats, SubmitMode, cmd, encode_writes_device, flush_inline,
     frame_encoder, gpu,
 };
 use std::{
@@ -364,15 +364,9 @@ impl SavedStreams {
     }
 }
 
-struct SavedSubmit {
-    staging: Vec<u8>,
-    ops: Vec<(u32, u64, u32, u32)>,
-    streams: SavedStreams,
-}
-
-/// Coalesces consecutive worker-thread submits into a single wgpu `CommandEncoder`
-/// and a single `Validation` error scope. Retains the owned inputs of each submit
-/// in the batch so that on the rare validation or decode error, the batch is dropped
+/// Coalesces consecutive worker-thread submits without writes between them into a single
+/// wgpu `CommandEncoder` and a single `Validation` error scope. Retains the streams of each
+/// submit in the batch so that on the rare validation or decode error, the batch is dropped
 /// and each submit is replayed individually with full WebGPU per-submit error isolation.
 struct BatchEncoder {
     encoder: wgpu::CommandEncoder,
@@ -380,9 +374,7 @@ struct BatchEncoder {
     used_canvases: Vec<u32>,
     counts: cmd::Counts,
     bundles: crate::cmd::cache::Cache,
-    entries: Vec<SavedSubmit>,
-    upload_ops_start: u64,
-    upload_bytes_start: u64,
+    entries: Vec<SavedStreams>,
 }
 
 impl BatchEncoder {
@@ -398,28 +390,20 @@ impl BatchEncoder {
             counts: cmd::Counts::default(),
             bundles,
             entries: Vec::new(),
-            upload_ops_start: st.stats.upload_ops,
-            upload_bytes_start: st.stats.upload_bytes,
         }
     }
 }
 
 fn replay_fallback(
-    entries: Vec<SavedSubmit>,
-    upload_ops_start: u64,
-    upload_bytes_start: u64,
+    entries: Vec<SavedStreams>,
     st: &mut State,
     device: &wgpu::Device,
     clears: &mut Vec<u32>,
     recycle_tx: &SyncSender<Recycled>,
 ) {
-    st.stats.upload_ops = upload_ops_start;
-    st.stats.upload_bytes = upload_bytes_start;
-    for mut entry in entries {
-        st.writes.staging = entry.staging;
-        st.writes.ops = entry.ops;
-        encode(st, device, entry.streams.as_slice(), clears);
-        send_recycled(recycle_tx, st, entry.streams.take_recyclable());
+    for mut streams in entries {
+        encode(st, device, streams.as_slice(), clears);
+        send_recycled(recycle_tx, st, streams.take_recyclable());
     }
 }
 
@@ -434,15 +418,7 @@ fn finish_batch(
     let invalid = pollster::block_on(batch.scope.pop());
     if invalid.is_some() {
         drop(cb);
-        replay_fallback(
-            batch.entries,
-            batch.upload_ops_start,
-            batch.upload_bytes_start,
-            st,
-            device,
-            clears,
-            recycle_tx,
-        );
+        replay_fallback(batch.entries, st, device, clears, recycle_tx);
         return;
     }
     st.slab.bundles = batch.bundles;
@@ -460,13 +436,8 @@ fn finish_batch(
     st.stats.cached_draws += batch.counts.cached_draws as u64;
     st.stats.bundle_builds += batch.counts.bundle_builds as u64;
     st.finished.push(cb);
-    for mut entry in batch.entries {
-        recycle_buffers(
-            recycle_tx,
-            entry.staging,
-            entry.ops,
-            entry.streams.take_recyclable(),
-        );
+    for mut streams in batch.entries {
+        send_recycled(recycle_tx, st, streams.take_recyclable());
     }
 }
 
@@ -497,56 +468,25 @@ fn handle_submit(
     recycle_tx: &SyncSender<Recycled>,
 ) {
     // Preserve strict ordering before pre-encoded native work (e.g. ray builds or
-    // reconstruction), and preserve prior slab handles for error fallback if any
-    // live slot is removed or replaced.
+    // reconstruction) and writes, and preserve prior slab handles for error fallback
+    // if any live slot is removed or replaced.
     if batch.is_some()
         && (packet.frame.is_some()
             || !packet.finished.is_empty()
+            || !packet.ops.is_empty()
             || st.slab.changes_modify_live(&packet.changes))
     {
         flush_batch(batch, st, device, clears, recycle_tx);
     }
     st.slab.apply(mem::take(&mut packet.changes));
     clears.append(&mut packet.clears);
-    st.pending_uploads |= packet.uploads;
-    st.finished.extend(packet.finished);
-    if let Some(enc) = packet.frame {
-        st.finished.push(enc.finish());
-    }
-    // Most of what a frame writes comes before its first pass. It gets a command buffer of its own, as `encode` gives
-    // it one: with the passes behind it in the same one, a ray traced frame takes up to 1.3 ms longer on an M6. Later
-    // writes are small, and to part those from their passes as well costs a raster frame 2 %.
-    if batch.is_none() && st.finished.is_empty() && !packet.ops.is_empty() {
-        let mut enc =
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        encode_writes_slice(
-            &st.slab,
-            &mut st.writes,
-            &mut st.stats,
-            device,
-            &mut enc,
-            &packet.staging,
-            &packet.ops,
-        );
-        st.finished.push(enc.finish());
-        packet.staging.clear();
-        packet.ops.clear();
-    }
-    if packet.ops.is_empty() && streams.as_slice().is_empty() {
+    packet.restore(st);
+    finish_writes(st, device);
+    send_recycled(recycle_tx, st, None);
+    if streams.as_slice().is_empty() {
         return;
     }
     let b = batch.get_or_insert_with(|| BatchEncoder::open(st, device));
-    if !packet.ops.is_empty() {
-        encode_writes_slice(
-            &st.slab,
-            &mut st.writes,
-            &mut st.stats,
-            device,
-            &mut b.encoder,
-            &packet.staging,
-            &packet.ops,
-        );
-    }
     let mut hooks = CanvasHooks {
         canvases: &st.canvases,
         pending: clears,
@@ -570,11 +510,7 @@ fn handle_submit(
         }
     }
     b.used_canvases = hooks.used;
-    b.entries.push(SavedSubmit {
-        staging: packet.staging,
-        ops: packet.ops,
-        streams,
-    });
+    b.entries.push(streams);
     if decoded.is_err() {
         let b = batch.take().unwrap();
         let _ = b.encoder.finish();
@@ -582,15 +518,7 @@ fn handle_submit(
         if let Some(scope) = &mut st.view_scope {
             scope.timer.rollback(0); // Its passes went with the encoder.
         }
-        replay_fallback(
-            b.entries,
-            b.upload_ops_start,
-            b.upload_bytes_start,
-            st,
-            device,
-            clears,
-            recycle_tx,
-        );
+        replay_fallback(b.entries, st, device, clears, recycle_tx);
     } else if b.counts.draws >= BATCH_FLUSH_DRAWS || b.counts.passes >= BATCH_FLUSH_PASSES {
         flush_batch(batch, st, device, clears, recycle_tx);
     }
@@ -1254,9 +1182,9 @@ fn clock<'a>(view: &'a mut Option<ViewScope>, timer: &'a mut Option<Timer>) -> O
     }
 }
 
-/// Single-submit path: one encoder and validation scope per WebGPU submit.
-fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: &mut Vec<u32>) {
-    gpu::before_commands();
+/// The page's native work and then its writes, in a command buffer of their own. With the passes behind them in the
+/// same one, a ray traced frame takes up to 1.3 ms longer on an M6.
+fn finish_writes(st: &mut State, device: &wgpu::Device) {
     let mut writes = st.frame.take();
     if !st.writes.ops.is_empty() {
         let enc = writes.get_or_insert_with(|| {
@@ -1267,6 +1195,12 @@ fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: 
     if let Some(enc) = writes {
         st.finished.push(enc.finish());
     }
+}
+
+/// Single-submit path: one encoder and validation scope per WebGPU submit.
+fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: &mut Vec<u32>) {
+    gpu::before_commands();
+    finish_writes(st, device);
     // its command buffers in an encoder of their own: an invalid one is dropped (and its error
     // reported), so it cannot fail the frame's other command buffers in the batched submit
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -1846,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_submits_share_one_command_buffer_behind_the_first_writes_and_recycle() {
+    fn writes_part_the_command_buffers_that_submits_share() {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let mut producer = State::default();
         let buf_id = producer.slab.insert(make_buffer(
@@ -1876,13 +1810,13 @@ mod tests {
             &mut clears,
             &recycle_tx,
         );
-        // The frame's first writes have a command buffer of their own, and a second try of the batch leaves them out.
+        assert!(batch.is_some());
+        // The writes have a command buffer of their own.
         assert_eq!(worker_st.finished.len(), 1);
-        assert!(batch.as_ref().unwrap().entries[0].ops.is_empty());
         // Clear is not consumed until the batch finishes cleanly.
         assert_eq!(clears, [tex_id]);
 
-        // Submit 2: uses canvas texture and writes buffer; coalesced into the SAME batch encoder.
+        // Submit 2: uses canvas texture and writes buffer, which ends the batch of submit 1.
         let mut p2 = empty_packet();
         p2.staging = vec![5, 6, 7, 8];
         p2.ops = vec![(buf_id, 4, 0, 4)];
@@ -1896,7 +1830,9 @@ mod tests {
             &recycle_tx,
         );
 
-        // Submit 3: another render pass on the same canvas in the SAME batch.
+        assert_eq!(worker_st.finished.len(), 3);
+
+        // Submit 3: another render pass on the same canvas, coalesced into the batch of submit 2.
         handle_submit(
             &mut batch,
             &mut worker_st,
@@ -1906,13 +1842,13 @@ mod tests {
             &mut clears,
             &recycle_tx,
         );
-        assert_eq!(worker_st.finished.len(), 1);
+        assert_eq!(worker_st.finished.len(), 3);
         assert_eq!(clears, [tex_id]);
 
-        // Finish batch: all 3 submits produce ONE more CommandBuffer, consume clear once, recycle all 3.
+        // Finish batch: submits 2 and 3 produce ONE CommandBuffer, consume clear once. All 3 are recycled.
         flush_batch(&mut batch, &mut worker_st, &device, &mut clears, &recycle_tx);
         assert!(batch.is_none());
-        assert_eq!(worker_st.finished.len(), 2);
+        assert_eq!(worker_st.finished.len(), 4);
         assert!(clears.is_empty());
         assert_eq!(worker_st.stats.passes, 3);
         assert_eq!(worker_st.stats.upload_ops, 2);
@@ -2158,10 +2094,12 @@ mod tests {
         let mut batch: Option<BatchEncoder> = None;
         let (recycle_tx, recycled) = mpsc::sync_channel(128);
 
-        // Submit 1: INVALID (uses canvas view AND invalid copy_b2b -> must NOT consume clear).
+        // Submit 1: VALID write + INVALID commands (canvas view AND invalid copy_b2b -> must NOT consume clear).
         let mut p1 = empty_packet();
         p1.changes = producer.slab.changes();
         p1.clears = vec![tex_id];
+        p1.staging = vec![9, 10, 11, 12];
+        p1.ops = vec![(src_ok, 0, 0, 4)];
         let mut bad_stream = render_pass_stream(view_id);
         bad_stream.extend_from_slice(&[cmd::op::COPY_B2B, src_no_copy, 0, src_ok, 0, 16]);
         handle_submit(
@@ -2174,15 +2112,12 @@ mod tests {
             &recycle_tx,
         );
 
-        // Submit 2: VALID write + valid render pass on the same canvas (MUST consume clear).
-        let mut p2 = empty_packet();
-        p2.staging = vec![9, 10, 11, 12];
-        p2.ops = vec![(src_ok, 0, 0, 4)];
+        // Submit 2: valid render pass on the same canvas (MUST consume clear).
         handle_submit(
             &mut batch,
             &mut worker_st,
             &device,
-            p2,
+            empty_packet(),
             SavedStreams::One(render_pass_stream(view_id)),
             &mut clears,
             &recycle_tx,
@@ -2193,7 +2128,7 @@ mod tests {
             flush_batch(&mut batch, &mut worker_st, &device, &mut clears, &recycle_tx);
         });
         assert!(err.is_some(), "validation error from submit 1 must be reported");
-        // Submit 1 dropped (0 cb); Submit 2 writes (1 cb) + Submit 2 valid render pass (1 cb).
+        // Submit 1 writes (1 cb, not repeated) and is dropped; Submit 2 valid render pass (1 cb).
         assert_eq!(worker_st.finished.len(), 2);
         assert!(clears.is_empty(), "valid submit 2 must consume canvas clear");
         assert_eq!(worker_st.stats.upload_ops, 1);
