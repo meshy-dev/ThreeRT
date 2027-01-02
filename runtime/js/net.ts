@@ -20,6 +20,8 @@ interface NativeNet {
   dispatch(kind: number, id: number, ...args: any[]): void;
   fetch(id: number, method: string, url: string, headers: string[], body: string | Uint8Array | null, redirect: number): void;
   fetchAbort(id: number): void;
+  /** On a thread of its own. `null` and a reason for what is not one whole stream of that format. */
+  unpack?(format: string, data: Uint8Array, done: (out: ArrayBuffer | null, why?: string) => void): void;
   wsOpen(id: number, url: string, protocols: string[], origin: string, acceptLanguage: string): void;
   wsSend(id: number, data: string | ArrayBuffer | Uint8Array): void;
   wsClose(id: number, code: number, reason: string): void;
@@ -156,14 +158,26 @@ cloneable("File", File, file => [file[BYTES], file.name, file.type, file.lastMod
 type Codec = (src: Uint8Array, decode: number) => ArrayBuffer;
 const gzip = (__native.sys as NativeSys & { gzip?: Codec }).gzip;
 class CompressionStream {
-  /** @internal */ _decode = 0;
   /** @internal */ _used = false;
   constructor(format: string) {
     if (format !== "gzip" || !gzip) throw new TypeError("Unsupported compression format");
   }
+  /** @internal */ _run(bytes: Uint8Array): Uint8Array | Promise<Uint8Array> { return new Uint8Array(gzip!(bytes, 0)); }
 }
-class DecompressionStream extends CompressionStream {
-  /** @internal */ override _decode = 1;
+class DecompressionStream {
+  /** @internal */ _used = false;
+  /** @internal */ _format: string;
+  constructor(format: string) {
+    this._format = String(format);
+    if (!(native?.unpack ? ["gzip", "deflate", "deflate-raw"] : gzip ? ["gzip"] : []).includes(this._format))
+      throw new TypeError("Unsupported compression format");
+  }
+  /** @internal */ _run(bytes: Uint8Array): Uint8Array | Promise<Uint8Array> {
+    // Pages unpack megabytes while they load, and go on drawing meanwhile.
+    if (native?.unpack) return new Promise((resolve, reject) =>
+      native.unpack!(this._format, bytes, (out, why) => out ? resolve(new Uint8Array(out)) : reject(new TypeError(why))));
+    return new Uint8Array(gzip!(bytes, 1));
+  }
 }
 
 /** `Response.body` / `Blob.stream()`: one chunk holding the whole body. Enough for readers and
@@ -179,11 +193,11 @@ class ByteStream {
     this._locked = this._done = true;
     return this._bytes;
   }
-  pipeThrough(transform: CompressionStream) {
-    if (!(transform instanceof CompressionStream) || transform._used) throw new TypeError("Invalid or used transform");
+  pipeThrough(transform: CompressionStream | DecompressionStream) {
+    if (!(transform instanceof CompressionStream || transform instanceof DecompressionStream) || transform._used) throw new TypeError("Invalid or used transform");
     const source = this._take();
     transform._used = true;
-    return new ByteStream(source.then(bytes => new Uint8Array(gzip!(bytes, transform._decode))));
+    return new ByteStream(source.then(bytes => transform._run(bytes)));
   }
   getReader() {
     if (this._locked) throw new TypeError("ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader");
@@ -994,7 +1008,8 @@ export function installNet() {
   installBlobs();
   Object.assign(g, { fetch, Request, Response, Headers, Blob, File, FormData });
   if (!native) return;
-  if (gzip) Object.assign(g, { CompressionStream, DecompressionStream });
+  if (gzip) g.CompressionStream = CompressionStream;
+  if (gzip || native.unpack) g.DecompressionStream = DecompressionStream;
   native.setHandler((kind, id, a, b, c, d, e, f) => {
     switch (kind) {
       case FETCH_HEAD: onFetchHead(id, a, b, c, d, e, f); break;

@@ -14,6 +14,7 @@ mod own;
 #[cfg(test)]
 mod tests;
 mod types;
+mod unpack;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use jsc::{Ctx, Value};
+use jsc::{Ctx, Persistent, Value};
 
 #[cfg(target_os = "ios")]
 use apple as carrier;
@@ -217,6 +218,26 @@ pub(crate) fn install(c: Ctx, net: Value) {
         if let Some(cancel) = FETCHES.with(|f| f.borrow_mut().remove(&id)) {
             cancel.cancel();
         }
+        Ok(c.undefined())
+    }));
+
+    // unpack(format, bytes, done(buffer | null, why)): on a thread of its own
+    def("unpack", c.function(|c, _, a| {
+        let format = arg(a, 0, c).to_string(c);
+        let packed = arg(a, 1, c).bytes(c).ok_or("TypeError: unpack needs bytes")?.to_vec();
+        let done = Persistent::new(rt::ctx().unwrap_or(c), arg(a, 2, c));
+        rt::spawn(
+            move || unpack::unpack(&format, &packed),
+            move |c, unpacked| {
+                let answer = match unpacked {
+                    Ok(bytes) => [jsc::array_buffer(c, bytes), c.undefined()],
+                    Err(why) => [c.null(), c.str(&why)],
+                };
+                if let Err(e) = c.call(done.get(), None, &answer) {
+                    rt::report("unpack", &e);
+                }
+            },
+        );
         Ok(c.undefined())
     }));
 

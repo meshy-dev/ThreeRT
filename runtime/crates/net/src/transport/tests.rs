@@ -642,3 +642,34 @@ fn a_peer_that_does_not_answer_is_given_up<C: Carrier>() {
     assert!(waited > Duration::from_secs(4) && waited < Duration::from_secs(8), "{waited:?}");
     hold.wait();
 }
+
+#[test]
+fn a_page_goes_on_while_a_thread_unpacks() {
+    let cx = jsc::Context::new("unpack");
+    let c = cx.ctx();
+    rt::begin_page(c);
+    let net = c.object();
+    super::install(c, net);
+    c.global().set(c, "net", net);
+    // zlib.gzipSync('hello hello hello')
+    c.eval(
+        "said = [];
+         const packed = new Uint8Array([31,139,8,0,0,0,0,0,0,19,203,72,205,201,201,87,200,64,144,0,128,136,249,229,17,0,0,0]);
+         net.unpack('gzip', packed, (out, why) => said.push(String.fromCharCode(...new Uint8Array(out)), why));
+         net.unpack('gzip', packed.subarray(1), (out, why) => said.push(out, typeof why));
+         packed.fill(0); // (it has a copy)
+         said.push('went on');",
+        "page.js",
+    )
+    .unwrap();
+    let start = Instant::now();
+    let mut answers = 0;
+    while answers < 2 {
+        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        answers += rt::drain();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let said = c.eval("[said[0], said.slice(1).map(String).sort()].join()", "page.js").unwrap().to_string(c);
+    rt::reset_page();
+    assert_eq!(said, "went on,hello hello hello,null,string,undefined");
+}

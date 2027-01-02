@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { deflateRawSync, deflateSync, gunzipSync, gzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import { build } from "esbuild";
 
 const bundle = (await build({
@@ -61,6 +62,40 @@ test("a range of a page's own file is read off its thread", async () => {
   assert.equal((await ranged("bytes=9-12")).status, 416);
   // Other forms of a range get the whole file, as the standard allows.
   assert.equal((await ranged("bytes=-2")).status, 200);
+});
+
+test("a page unpacks on a thread of the host, in all formats of the standard", async () => {
+  const { g } = page(), { net } = g.__native, asked: string[] = [];
+  assert.equal(g.DecompressionStream, undefined, "a host that cannot unpack does not say it can");
+  const unpackers: Record<string, (b: Uint8Array) => Uint8Array> = { gzip: gunzipSync, deflate: inflateSync, "deflate-raw": inflateRawSync };
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  net.unpack = (format: string, bytes: Uint8Array, done: (out: ArrayBuffer | null, why?: string) => void) => {
+    asked.push(format);
+    void held.then(() => {
+      try { done(new Uint8Array(unpackers[format](bytes)).buffer); } catch { done(null, "not valid"); }
+    });
+  };
+  runInNewContext(bundle, g);
+  assert.equal(g.CompressionStream, undefined, "only what the host has");
+
+  const text = "the same words ".repeat(5000);
+  const unpack = (format: string, bytes: Uint8Array) => new g.Response(new g.Blob([bytes]).stream().pipeThrough(new g.DecompressionStream(format)));
+  const reading = ([["gzip", gzipSync], ["deflate", deflateSync], ["deflate-raw", deflateRawSync]] as const)
+    .map(([format, pack]) => unpack(format, new Uint8Array(pack(text))).text());
+  let ready = false;
+  void Promise.race(reading).then(() => { ready = true; });
+  // The page goes on while the host works.
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual([asked, ready], [["gzip", "deflate", "deflate-raw"], false]);
+  release();
+  assert.deepEqual(await Promise.all(reading), [text, text, text]);
+
+  assert.equal(await failure(unpack("gzip", new Uint8Array([1, 2, 3])).arrayBuffer()), "TypeError: not valid");
+  assert.throws(() => new g.DecompressionStream("br"), (e: any) => e.name === "TypeError");
+  const once = new g.DecompressionStream("gzip"), stream = () => new g.Blob([new Uint8Array(gzipSync("a"))]).stream();
+  assert.equal(await new g.Response(stream().pipeThrough(once)).text(), "a");
+  assert.throws(() => stream().pipeThrough(once), (e: any) => e.name === "TypeError");
 });
 
 test("a failure reads as it does in a browser", async () => {
