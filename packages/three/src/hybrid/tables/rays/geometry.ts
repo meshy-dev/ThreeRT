@@ -218,7 +218,7 @@ export class RayGeometry {
   // UVs agree on primitive 0. The vertex attributes remain shared.
   align(mesh: object, g: THREE.BufferGeometry, parts: Range[]) {
     let whole = (g.index?.count ?? g.getAttribute("position").count) % 3 === 0;
-    for (const { start } of parts) whole &&= start % 3 === 0;
+    for (let i = 0; i < parts.length; i++) whole &&= parts[i].start % 3 === 0;
     return whole ? g : this.slice(mesh, g, parts);
   }
 

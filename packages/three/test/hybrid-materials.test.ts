@@ -53,6 +53,17 @@ test("misaligned draw starts share the original vertices and cache only the inde
     assert.equal(table.preparedBytes, 0);
     g.setDrawRange(2,6);
     assert.notEqual(table.align(o, g, sections(o)).index, slice.index);
+    // Multi-part ranges stay un-sliced when every start is triangle-aligned, and slice if any later part is misaligned.
+    const multi = new T.BoxGeometry();
+    multi.clearGroups();
+    multi.addGroup(0, 6, 0);
+    multi.addGroup(6, 6, 1);
+    const multiMesh = new T.Mesh(multi, [new T.MeshStandardMaterial(), new T.MeshStandardMaterial()]);
+    assert.equal(table.align(multiMesh, multi, sections(multiMesh)), multi);
+    multi.clearGroups();
+    multi.addGroup(0, 6, 0);
+    multi.addGroup(7, 6, 1);
+    assert.notEqual(table.align(multiMesh, multi, sections(multiMesh)), multi);
     table.dispose();
   }
 });

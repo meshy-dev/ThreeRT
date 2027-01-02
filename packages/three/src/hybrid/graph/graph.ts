@@ -405,7 +405,8 @@ export class RenderGraph {
   private groupsOf(program: Program, bound: readonly (Handle | Bindable)[]) {
     let entries = this.groups.get(program);
     if (!entries) this.groups.set(program, entries = []);
-    for (const entry of entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       if (!binds(entry, bound)) continue;
       entry.used = this.frame;
       return entry.groups;
