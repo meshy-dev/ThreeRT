@@ -429,6 +429,80 @@ mod tests {
         ]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_page_without_a_window_hears_which_of_its_objects_are_gone() {
+        #[link(name = "JavaScriptCore", kind = "framework")]
+        unsafe extern "C" {
+            fn JSSynchronousGarbageCollectForDebugging(c: jsc::JSContextRef);
+        }
+        let cx = jsc::Context::new("finalizers");
+        let c = cx.ctx();
+        c.eval(
+            "gone = 0; registry = new FinalizationRegistry(() => { gone++; });
+             (() => { for (let i = 0; i < 1000; i++) registry.register({ i }, i); })();",
+            "page.js",
+        )
+        .unwrap();
+        // SAFETY: a live context on its own thread.
+        unsafe { JSSynchronousGarbageCollectForDebugging(c.0) };
+        assert_eq!(c.eval("gone", "page.js").unwrap().to_num(c), 0.0, "not within the call");
+        let start = Instant::now();
+        jsc::chores(c);
+        assert!(start.elapsed().as_millis() < 500, "it does not wait");
+        // The stack can still hold one or two of them.
+        assert!(c.eval("gone", "page.js").unwrap().to_num(c) > 900.0);
+    }
+
+    /// The loop of an app calls the page. What else that loop has to do waits until the page returns.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_loop_that_turns_already_is_not_turned_from_inside() {
+        use std::cell::Cell;
+        use std::ffi::c_void;
+        type Fire = extern "C" fn(*const c_void, *mut c_void);
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFRunLoopDefaultMode: *const c_void;
+            fn CFRunLoopGetCurrent() -> *const c_void;
+            fn CFRunLoopTimerCreate(
+                allocator: *const c_void, at: f64, every: f64, flags: usize, order: isize, fire: Fire, context: *const c_void,
+            ) -> *const c_void;
+            fn CFRunLoopAddTimer(run_loop: *const c_void, timer: *const c_void, mode: *const c_void);
+            fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, after_one: u8) -> i32;
+            fn CFRelease(object: *const c_void);
+        }
+        thread_local! {
+            static INSIDE: Cell<bool> = const { Cell::new(false) };
+            static FIRED: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+        }
+        extern "C" fn page(_: *const c_void, _: *mut c_void) {
+            let cx = jsc::Context::new("inside");
+            INSIDE.set(true);
+            jsc::chores(cx.ctx());
+            INSIDE.set(false);
+        }
+        extern "C" fn other(_: *const c_void, _: *mut c_void) {
+            let (all, inside) = FIRED.get();
+            FIRED.set((all + 1, inside + u32::from(INSIDE.get())));
+        }
+        // SAFETY: two timers of this thread's loop, both long due, each fires once and then is gone.
+        unsafe {
+            for (order, fire) in [(0, page as Fire), (1, other as Fire)] {
+                let timer = CFRunLoopTimerCreate(std::ptr::null(), 0.0, 0.0, 0, order, fire, std::ptr::null());
+                CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
+                CFRelease(timer);
+            }
+            for _ in 0..100 {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0);
+                if FIRED.get().0 > 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(FIRED.get(), (1, 0));
+    }
+
     /// A window in the middle of an event cannot paint and asks for it again. That must not keep anybody waiting.
     #[cfg(windows)]
     #[test]

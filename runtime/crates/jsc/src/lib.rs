@@ -99,7 +99,8 @@ pub fn limit_heap() {
 /// Lets the engine do what it has put off: tell the page which objects are gone (`FinalizationRegistry`, which is how GPU
 /// resources, canvases, images and sounds are given back) and free what a collection found dead. Call it in every turn of
 /// the host's loop, outside of any script. It does not wait. JavaScriptCore does this work from the WebKit run loop of its
-/// thread. On Apple's systems the loop of the app turns that one, and on Windows and Android nobody else does.
+/// thread. On Apple's systems the loop of the app turns that one. A host without a window has no such loop on a Mac, and on
+/// Windows and Android nobody else does it.
 pub fn chores(c: Ctx) {
     #[cfg(feature = "v8")]
     c.pump_platform();
@@ -113,6 +114,28 @@ pub fn chores(c: Ctx) {
         }
         // SAFETY: runs the due timers of this thread's own loop.
         unsafe { ThreeRTCycleRunLoop() };
+    }
+    #[cfg(all(target_os = "macos", feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
+    {
+        use std::ffi::c_void;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFRunLoopDefaultMode: *const c_void;
+            fn CFRunLoopGetCurrent() -> *const c_void;
+            fn CFRunLoopCopyCurrentMode(run_loop: *const c_void) -> *const c_void;
+            fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, after_one: u8) -> i32;
+            fn CFRelease(object: *const c_void);
+        }
+        // SAFETY: this thread's own loop. It is turned once, without waiting, and only where nobody turns it already: from
+        // inside the loop of an app the rest of what that loop has to do would run in the middle of the page's turn.
+        unsafe {
+            let mode = CFRunLoopCopyCurrentMode(CFRunLoopGetCurrent());
+            if mode.is_null() {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 0);
+            } else {
+                CFRelease(mode);
+            }
+        }
     }
     #[cfg(all(windows, feature = "jsc", not(any(feature = "v8", feature = "tsn"))))]
     {
