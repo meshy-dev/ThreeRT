@@ -77,7 +77,7 @@ const [red, green, blue] = [1, 3, 5].map(i => (parseInt(launch.slice(i, i + 2), 
 writeFileSync(join(assets, "LaunchBackground.colorset/Contents.json"), JSON.stringify({ colors: [{ idiom: "universal", color: { "color-space": "srgb", components: { red, green, blue, alpha: "1.000" } } }], info }));
 
 // 4. The Xcode project. It stays in the build folder: opened there, Run, Profile and Archive work as in any other.
-const shared = ["Controls", "Hooks", "Input", "Launch", "MarkShape", "PackageFiles", "Preferences", "RayTracing", "Report", "Reports", "Resources", "Theme"].map(f => `../macos/ThreeRT/${f}.swift`);
+const shared = ["Controls", "Hooks", "Input", "Launch", "MarkShape", "PackageFiles", "PageThread", "Preferences", "RayTracing", "Report", "Reports", "Resources", "Theme"].map(f => `../macos/ThreeRT/${f}.swift`);
 const sideways = ["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"];
 const spec = {
   name: product,
