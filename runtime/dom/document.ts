@@ -3,6 +3,7 @@
 /// <reference path="./css-tree.d.ts" />
 import { OverlayChanges, SHEETS, rootAttributes } from './changes.ts';
 import { CanvasPreviews, widgetPixels, widgetSourcePixels, installHudBlobs } from './previews.ts';
+import { installLookups } from './lookups.ts';
 import { installTouch } from './touch.ts';
 import { pick, PRESS_EVENTS } from './hit.ts';
 import { svgPathProperties } from 'svg-path-properties';
@@ -234,11 +235,13 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       return result;
     }});
   }
+  const beforeInsert=desktop?installLookups(doc,g.MutationObserver):undefined;
   for(const fn of ['appendChild','insertBefore'] as const){
     const orig=both[fn];
     if(typeof orig==='function')both[fn]=function(this:any,...args:any[]){
       // (Looked for before: a fragment is empty once it has been put in.)
       const child=args[0],links=child?.localName==='link'?[child]:child?.firstElementChild?Array.from(child.getElementsByTagName('link')):[];
+      if(fn==='insertBefore')beforeInsert?.(this,child);
       const res=orig.apply(this,args);
       links.forEach(notifyLink);
       return res;
