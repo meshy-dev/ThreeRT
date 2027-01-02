@@ -513,6 +513,25 @@ fn handle_submit(
     if let Some(enc) = packet.frame {
         st.finished.push(enc.finish());
     }
+    // Most of what a frame writes comes before its first pass. It gets a command buffer of its own, as `encode` gives
+    // it one: with the passes behind it in the same one, a ray traced frame takes up to 1.3 ms longer on an M6. Later
+    // writes are small, and to part those from their passes as well costs a raster frame 2 %.
+    if batch.is_none() && st.finished.is_empty() && !packet.ops.is_empty() {
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        encode_writes_slice(
+            &st.slab,
+            &mut st.writes,
+            &mut st.stats,
+            device,
+            &mut enc,
+            &packet.staging,
+            &packet.ops,
+        );
+        st.finished.push(enc.finish());
+        packet.staging.clear();
+        packet.ops.clear();
+    }
     if packet.ops.is_empty() && streams.as_slice().is_empty() {
         return;
     }
@@ -1827,7 +1846,7 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_submits_share_one_command_buffer_and_recycle() {
+    fn coalesced_submits_share_one_command_buffer_behind_the_first_writes_and_recycle() {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let mut producer = State::default();
         let buf_id = producer.slab.insert(make_buffer(
@@ -1857,8 +1876,9 @@ mod tests {
             &mut clears,
             &recycle_tx,
         );
-        assert!(batch.is_some());
-        assert!(worker_st.finished.is_empty());
+        // The frame's first writes have a command buffer of their own, and a second try of the batch leaves them out.
+        assert_eq!(worker_st.finished.len(), 1);
+        assert!(batch.as_ref().unwrap().entries[0].ops.is_empty());
         // Clear is not consumed until the batch finishes cleanly.
         assert_eq!(clears, [tex_id]);
 
@@ -1886,13 +1906,13 @@ mod tests {
             &mut clears,
             &recycle_tx,
         );
-        assert!(worker_st.finished.is_empty());
+        assert_eq!(worker_st.finished.len(), 1);
         assert_eq!(clears, [tex_id]);
 
-        // Finish batch: all 3 submits produce ONE CommandBuffer, consume clear once, recycle all 3.
+        // Finish batch: all 3 submits produce ONE more CommandBuffer, consume clear once, recycle all 3.
         flush_batch(&mut batch, &mut worker_st, &device, &mut clears, &recycle_tx);
         assert!(batch.is_none());
-        assert_eq!(worker_st.finished.len(), 1);
+        assert_eq!(worker_st.finished.len(), 2);
         assert!(clears.is_empty());
         assert_eq!(worker_st.stats.passes, 3);
         assert_eq!(worker_st.stats.upload_ops, 2);
