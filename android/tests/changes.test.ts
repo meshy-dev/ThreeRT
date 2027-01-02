@@ -299,7 +299,7 @@ test('a recreated HUD receives styles again, preserves badges through patches an
     const doc=new DOMParser().parseFromString('<html><head></head><body></body></html>','text/html');
     const w=doc.defaultView;
     const overlay:any={document:doc,Node:w.Node,Element:w.Element,HTMLInputElement:w.HTMLInputElement,
-      HTMLElement:w.HTMLElement,HTMLSelectElement:w.HTMLSelectElement,HTMLTextAreaElement:w.HTMLTextAreaElement,requestAnimationFrame:()=>{},addEventListener:()=>{}};
+      HTMLElement:w.HTMLElement,HTMLSelectElement:w.HTMLSelectElement,HTMLTextAreaElement:w.HTMLTextAreaElement,requestAnimationFrame:()=>{},addEventListener:()=>{},IntersectionObserver:class{}};
     runInNewContext(hud,overlay);
     return overlay;
   }
@@ -495,7 +495,7 @@ test('a sheet that did not change keeps its place and its node in the view, so a
     platform:'browser',format:'iife',bundle:true,write:false}).outputFiles[0].text;
   const document=new DOMParser().parseFromString('<html><head></head><body></body></html>','text/html');
   const {Node,Element,HTMLElement,HTMLInputElement,HTMLSelectElement,HTMLTextAreaElement}=document.defaultView as any;
-  const view:any={document,Node,Element,HTMLElement,HTMLInputElement,HTMLSelectElement,HTMLTextAreaElement,requestAnimationFrame:()=>{},addEventListener:()=>{}};
+  const view:any={document,Node,Element,HTMLElement,HTMLInputElement,HTMLSelectElement,HTMLTextAreaElement,requestAnimationFrame:()=>{},addEventListener:()=>{},IntersectionObserver:class{}};
   runInNewContext(hud,view);
   const link=(n:string)=>`<link rel="stylesheet" href="${n}.css">`;
   const show=(...head:string[])=>{

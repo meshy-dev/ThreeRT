@@ -23,5 +23,9 @@ char *threert_resize(int width, int height, float scale);
 char *threert_visible(bool visible);
 // Behind other windows (or not any more): animation frames wait, timers and sound go on.
 char *threert_covered(bool covered);
+// What a 2D canvas of the page shows by now, as the pixels of its ImageData, for the view that draws the page's elements.
+// `done` is called once, as a rule on another thread, and must not wait for the page. `length` is 0 when there is no such
+// canvas. The bytes are there until it returns.
+void threert_canvas(uint32_t canvas, void (*done)(void *context, const uint8_t *pixels, size_t length), void *context);
 void threert_stop(void);
 void threert_free(char *message);

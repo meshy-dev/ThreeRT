@@ -512,6 +512,7 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         ]
         boot["openLink"] = launch.openLink
         if Resources.ownGame { boot["contentApp"] = true }
+        boot["canvasPixels"] = true
         if hybrid { boot["rayTracing"] = rayTracingWanted }
         if diagnostic { boot["diagnostic"] = true }
         // What it can cool away without a fan, with the display on: a game chooses the scene it loads by it (docs/STATS.md).
@@ -717,24 +718,18 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 document.documentElement.appendChild(s);})();
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             config.userContentController = content
-            if Resources.ownGame, let resources { config.setURLSchemeHandler(CarriedFiles(resources), forURLScheme: CarriedFiles.scheme) }
+            if let resources { config.setURLSchemeHandler(CarriedFiles(resources), forURLScheme: CarriedFiles.scheme) }
             let web = HUDView(frame: view.box, configuration: config)
             web.navigationDelegate = self
             view.hud = web
-            let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            let files = "https: \(CarriedFiles.scheme):"
-            let html = "<html><head><meta name='viewport' content='width=960,user-scalable=no'>"
-                + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src \(files) data: blob:; style-src 'unsafe-inline' \(files); font-src \(files) data:; script-src 'nonce-\(nonce)'; base-uri 'none'\">"
-                + "<style>html,body{margin:0;background:transparent}</style>"
-                + "</head><body><script nonce='\(nonce)'>\(hud)</script></body></html>"
             HUDView.rules(for: launch.scope) { rules in
                 if let rules { config.userContentController.add(rules) }
-                web.loadHTMLString(html, baseURL: Resources.ownGame ? URL(string: CarriedFiles.point(launch.url.absoluteString, launch.url)) : launch.url)
+                web.loadHTMLString(HUDView.document(hud), baseURL: URL(string: CarriedFiles.point(launch.url.absoluteString, launch.url)))
             }
             return
         }
         guard hudReady, let hud = view.hud else { return }
-        hud.evaluateJavaScript("window.applyHUD(\(Resources.ownGame ? CarriedFiles.point(raw, launch.url) : raw))", completionHandler: nil)
+        hud.evaluateJavaScript("window.applyHUD(\(CarriedFiles.point(raw, launch.url)))", completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

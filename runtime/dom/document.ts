@@ -567,7 +567,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const make=surfaces.contextFactories.get(kind);
     if(!make)return null;
     this._kind=kind;
-    if(kind==='2d'&&hudCanvases?.includes(this.id)&&this.isConnected&&!opts?.willReadFrequently){
+    if(kind==='2d'&&!canvasPixels&&hudCanvases?.includes(this.id)&&this.isConnected&&!opts?.willReadFrequently){
       const pixels=this.width*this.height;
       this._hudHalfSize=pixels>widgetPixels&&pixels<=widgetSourcePixels&&!(this.width%2||this.height%2);
     }
@@ -746,6 +746,16 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   }
   /** The canvases that were drawn on since the view heard of them. */
   const redrawn=()=>Array.from(widgets).filter(([c,shown])=>surfaces.version!(c)!==shown.version);
+  /** Those, for a view that fetches them. */
+  const fetched=()=>redrawn().map(([c,shown])=>{
+    shown.version=surfaces.version!(c);
+    return [c.__trtKey,c._context._surfaceId];
+  });
+  /** After every frame of a page whose `flush` comes less often. (`flush` says it again with an element that is new to the view.) */
+  function drawn(){
+    const canvases=canvasPixels?fetched():[];
+    if(canvases.length)post({type:'overlay',canvases});
+  }
   let sentHead:string|undefined,sentModals='';
   /** What there was when the fonts of a page without a view were last looked at. */
   let looked=0;
@@ -766,10 +776,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       previews.takeGpu(images);
     }
     // A game's 2D widgets (such as a radar) are independent of its GPU surface.
-    const canvases=canvasPixels?redrawn().map(([c,shown])=>{
-      shown.version=surfaces.version!(c);
-      return [c.__trtKey,c._context._surfaceId];
-    }):undefined;
+    const canvases=canvasPixels?fetched():undefined;
     if(dueCanvases)lastCanvasTime=time;
     if(!canvasPixels&&(blank||dueCanvases))for(const [c,shown] of widgets){
       if(!dueCanvases&&shown.data!==undefined||c.width*c.height>widgetSourcePixels)continue;
@@ -923,7 +930,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   return {
     /** What has the focus, also in a shadow tree. The desktop puts it here. */
     get focused(){return focus;},set focused(el:any){focus=el;},
-    doc,flush,changed:()=>mutations.dirty||animations.due(false),prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
+    doc,flush,drawn,changed:()=>mutations.dirty||animations.due(false),prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
     target:(id:number,key:number)=>id?active.get(id):mutations.node(key),
     track,bindWindow,unbindWindow,reset,
     /** Something has changed that is not in the document, such as the focus. */
